@@ -1,0 +1,7 @@
+- Build speed over Runtime performance
+- Built-in over External
+- Convention over Configuration
+- History in Git over History in Docs
+- No comments
+- Opt-in features over Default features
+- Prevention over Handling
