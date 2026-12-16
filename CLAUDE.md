@@ -1,1 +1,1 @@
-- Follow @PRINCIPLES.md
+- Follow @docs/PRINCIPLES.md
