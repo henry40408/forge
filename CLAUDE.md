@@ -1,1 +1,2 @@
 - Follow @docs/PRINCIPLES.md
+- Follow @docs/PIPELINE.md for every code change
