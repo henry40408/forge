@@ -1,0 +1,1054 @@
+use crate::auth::{self, Identity};
+use crate::users::{self, User};
+use crate::{cookies, html, password, sessions, setup_code};
+use axum::extract::{ConnectInfo, Request, State};
+use axum::handler::Handler;
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Redirect, Response};
+use axum::routing::{MethodRouter, get, post};
+use axum::{Form, Router};
+use rusqlite::Connection;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::{AcquireError, Semaphore};
+use tokio::task::{JoinError, spawn_blocking};
+
+const SEC_FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
+const DUMMY_PASSWORD: &str = "reader dummy password";
+const LOGIN_FAILED: &str = "使用者名稱或密碼錯誤";
+const SETUP_FAILED: &str = "無法建立使用者，請確認所有欄位與 setup code 都正確";
+
+type FormFields = HashMap<String, String>;
+
+#[derive(Clone)]
+pub struct AppState {
+    db: Arc<Mutex<Connection>>,
+    setup_code: Arc<Mutex<Option<String>>>,
+    trusted_proxies: Arc<Vec<IpAddr>>,
+    dummy_hash: Arc<String>,
+    hashing: Arc<Semaphore>,
+}
+
+impl AppState {
+    pub fn new(conn: Connection, trusted_proxies: Vec<IpAddr>, setup_code: Option<String>) -> Self {
+        Self {
+            db: Arc::new(Mutex::new(conn)),
+            setup_code: Arc::new(Mutex::new(setup_code)),
+            trusted_proxies: Arc::new(trusted_proxies),
+            dummy_hash: Arc::new(password::hash(DUMMY_PASSWORD)),
+            hashing: Arc::new(Semaphore::new(hashing_permits())),
+        }
+    }
+
+    fn lock_db(&self) -> MutexGuard<'_, Connection> {
+        lock_ignoring_poison(&self.db)
+    }
+
+    fn setup_code_is_set(&self) -> bool {
+        lock_ignoring_poison(&self.setup_code).is_some()
+    }
+
+    fn setup_code_matches(&self, input: &str) -> bool {
+        let guard = lock_ignoring_poison(&self.setup_code);
+        guard
+            .as_deref()
+            .is_some_and(|expected| setup_code::matches(expected, input))
+    }
+}
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/", get(home))
+        .route(
+            "/setup",
+            get(setup_form).merge(same_origin_post(setup_submit)),
+        )
+        .route(
+            "/login",
+            get(login_form).merge(same_origin_post(login_submit)),
+        )
+        .route("/logout", same_origin_post(logout))
+        .with_state(state)
+}
+
+fn same_origin_post<H, T>(handler: H) -> MethodRouter<AppState>
+where
+    H: Handler<T, AppState>,
+    T: 'static,
+{
+    post(handler).route_layer(middleware::from_fn(require_same_origin))
+}
+
+struct ServerError;
+
+impl From<rusqlite::Error> for ServerError {
+    fn from(error: rusqlite::Error) -> Self {
+        eprintln!("database error: {error}");
+        Self
+    }
+}
+
+impl From<JoinError> for ServerError {
+    fn from(error: JoinError) -> Self {
+        eprintln!("background task error: {error}");
+        Self
+    }
+}
+
+impl From<AcquireError> for ServerError {
+    fn from(error: AcquireError) -> Self {
+        eprintln!("hashing semaphore error: {error}");
+        Self
+    }
+}
+
+fn hashing_permits() -> usize {
+    thread::available_parallelism().map_or(1, |count| count.get())
+}
+
+fn lock_ignoring_poison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl IntoResponse for ServerError {
+    fn into_response(self) -> Response {
+        (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+    }
+}
+
+async fn require_same_origin(request: Request, next: Next) -> Response {
+    if is_same_origin(request.headers()) {
+        next.run(request).await
+    } else {
+        StatusCode::FORBIDDEN.into_response()
+    }
+}
+
+fn is_same_origin(headers: &HeaderMap) -> bool {
+    if headers.contains_key(SEC_FETCH_SITE) {
+        return headers
+            .get_all(SEC_FETCH_SITE)
+            .iter()
+            .all(is_same_origin_value);
+    }
+    let Some(origin) = headers.get(header::ORIGIN) else {
+        return true;
+    };
+    origin_matches_host(origin, headers)
+}
+
+fn is_same_origin_value(value: &HeaderValue) -> bool {
+    matches!(value.as_bytes(), b"same-origin" | b"none")
+}
+
+fn origin_matches_host(origin: &HeaderValue, headers: &HeaderMap) -> bool {
+    let Some(host) = headers
+        .get(header::HOST)
+        .and_then(|host| host.to_str().ok())
+    else {
+        return false;
+    };
+    let Ok(origin) = origin.to_str() else {
+        return false;
+    };
+    let Some(origin_host) = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    origin_host.eq_ignore_ascii_case(host)
+}
+
+struct Credentials {
+    username: String,
+    password: String,
+}
+
+fn now() -> i64 {
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock is before 1970");
+    elapsed.as_secs() as i64
+}
+
+fn field<'a>(fields: &'a FormFields, name: &str) -> &'a str {
+    fields.get(name).map_or("", String::as_str)
+}
+
+fn not_found() -> Response {
+    StatusCode::NOT_FOUND.into_response()
+}
+
+fn signed_in(token: &str) -> Response {
+    (
+        [(header::SET_COOKIE, cookies::set_session(token))],
+        Redirect::to("/"),
+    )
+        .into_response()
+}
+
+fn current_identity(
+    state: &AppState,
+    headers: &HeaderMap,
+    peer: SocketAddr,
+) -> rusqlite::Result<Option<Identity>> {
+    let conn = state.lock_db();
+    auth::resolve(&auth::Lookup {
+        conn: &conn,
+        setup_code: &state.setup_code,
+        headers,
+        peer: peer.ip(),
+        trusted_proxies: &state.trusted_proxies,
+        now: now(),
+    })
+}
+
+fn signed_out_destination(state: &AppState) -> rusqlite::Result<&'static str> {
+    if users::count(&state.lock_db())? == 0 {
+        return Ok("/setup");
+    }
+    Ok("/login")
+}
+
+fn setup_is_open(state: &AppState) -> rusqlite::Result<bool> {
+    if !state.setup_code_is_set() {
+        return Ok(false);
+    }
+    Ok(users::count(&state.lock_db())? == 0)
+}
+
+fn setup_credentials(state: &AppState, fields: &FormFields) -> Option<Credentials> {
+    let username = field(fields, "username").trim();
+    let password = field(fields, "password");
+    let passwords_match = password == field(fields, "password_confirmation");
+    let code_matches = state.setup_code_matches(field(fields, "setup_code"));
+    if username.is_empty() || password.is_empty() || !passwords_match || !code_matches {
+        return None;
+    }
+    Some(Credentials {
+        username: username.to_owned(),
+        password: password.to_owned(),
+    })
+}
+
+fn create_first_session(
+    state: &AppState,
+    username: &str,
+    password_hash: &str,
+) -> rusqlite::Result<Option<String>> {
+    let conn = state.lock_db();
+    if !users::create_first_with_password(&conn, username, password_hash)? {
+        return Ok(None);
+    }
+    sessions::create(&conn, conn.last_insert_rowid(), now()).map(Some)
+}
+
+fn start_session(state: &AppState, user_id: i64) -> rusqlite::Result<String> {
+    sessions::create(&state.lock_db(), user_id, now())
+}
+
+fn end_session(state: &AppState, headers: &HeaderMap) -> rusqlite::Result<()> {
+    let conn = state.lock_db();
+    let Some(Identity::Session { token, .. }) = auth::session_identity(&conn, headers, now())?
+    else {
+        return Ok(());
+    };
+    sessions::delete(&conn, &token)
+}
+
+fn find_user(state: &AppState, username: &str) -> rusqlite::Result<Option<User>> {
+    users::find_by_username(&state.lock_db(), username)
+}
+
+async fn run_hashing<T, F>(state: &AppState, work: F) -> Result<T, ServerError>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let permit = state.hashing.clone().acquire_owned().await?;
+    Ok(spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    })
+    .await?)
+}
+
+async fn hash_password(state: &AppState, password: String) -> Result<String, ServerError> {
+    run_hashing(state, move || password::hash(&password)).await
+}
+
+async fn verify_password(
+    state: &AppState,
+    password: String,
+    hash: String,
+) -> Result<bool, ServerError> {
+    run_hashing(state, move || password::verify(&password, &hash)).await
+}
+
+async fn authenticate(
+    state: &AppState,
+    credentials: Credentials,
+) -> Result<Option<User>, ServerError> {
+    let user = find_user(state, &credentials.username)?;
+    let candidate = user.and_then(|user| Some((user.password_hash.clone()?, user)));
+    let Some((hash, user)) = candidate else {
+        verify_password(state, credentials.password, state.dummy_hash.to_string()).await?;
+        return Ok(None);
+    };
+    let verified = verify_password(state, credentials.password, hash).await?;
+    Ok(verified.then_some(user))
+}
+
+async fn home(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<Response, ServerError> {
+    let Some(identity) = current_identity(&state, &headers, peer)? else {
+        return Ok(Redirect::to(signed_out_destination(&state)?).into_response());
+    };
+    let page = html::home_page(&identity.user().username, identity.can_log_out());
+    Ok(page.into_response())
+}
+
+async fn setup_form(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<Response, ServerError> {
+    if current_identity(&state, &headers, peer)?.is_some() {
+        return Ok(Redirect::to("/").into_response());
+    }
+    if !setup_is_open(&state)? {
+        return Ok(not_found());
+    }
+    Ok(html::setup_page(None).into_response())
+}
+
+async fn setup_submit(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Form(fields): Form<FormFields>,
+) -> Result<Response, ServerError> {
+    if current_identity(&state, &headers, peer)?.is_some() {
+        return Ok(Redirect::to("/").into_response());
+    }
+    if !setup_is_open(&state)? {
+        return Ok(not_found());
+    }
+    let Some(credentials) = setup_credentials(&state, &fields) else {
+        let page = html::setup_page(Some(SETUP_FAILED));
+        return Ok((StatusCode::BAD_REQUEST, page).into_response());
+    };
+    let password_hash = hash_password(&state, credentials.password).await?;
+    let Some(token) = create_first_session(&state, &credentials.username, &password_hash)? else {
+        return Ok(not_found());
+    };
+    auth::clear_setup_code(&state.setup_code);
+    Ok(signed_in(&token))
+}
+
+async fn login_form(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<Response, ServerError> {
+    if current_identity(&state, &headers, peer)?.is_some() {
+        return Ok(Redirect::to("/").into_response());
+    }
+    Ok(html::login_page(None).into_response())
+}
+
+async fn login_submit(
+    State(state): State<AppState>,
+    Form(fields): Form<FormFields>,
+) -> Result<Response, ServerError> {
+    let credentials = Credentials {
+        username: field(&fields, "username").trim().to_owned(),
+        password: field(&fields, "password").to_owned(),
+    };
+    let Some(user) = authenticate(&state, credentials).await? else {
+        let page = html::login_page(Some(LOGIN_FAILED));
+        return Ok((StatusCode::UNAUTHORIZED, page).into_response());
+    };
+    let token = start_session(&state, user.id)?;
+    Ok(signed_in(&token))
+}
+
+async fn logout(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ServerError> {
+    end_session(&state, &headers)?;
+    Ok((
+        [(header::SET_COOKIE, cookies::clear_session())],
+        Redirect::to("/login"),
+    )
+        .into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db;
+    use axum::body::{Body, to_bytes};
+    use axum::http::Request;
+    use axum::http::header::{CONTENT_TYPE, COOKIE, HOST, LOCATION, ORIGIN, SET_COOKIE};
+    use axum::http::request::Builder;
+    use tower::ServiceExt;
+
+    const TRUSTED_PEER: &str = "10.0.0.1:4000";
+    const OTHER_PEER: &str = "192.0.2.7:4000";
+    const SETUP_CODE: &str = "ABCD2345";
+    const FORM: &str = "application/x-www-form-urlencoded";
+    const SESSION_PREFIX: &str = "__Host-session=";
+
+    struct Reply {
+        status: StatusCode,
+        headers: HeaderMap,
+        body: String,
+    }
+
+    impl Reply {
+        fn header(&self, name: HeaderName) -> Option<&str> {
+            self.headers.get(name)?.to_str().ok()
+        }
+
+        fn location(&self) -> Option<&str> {
+            self.header(LOCATION)
+        }
+
+        fn set_cookie(&self) -> Option<&str> {
+            self.header(SET_COOKIE)
+        }
+
+        fn session_cookie(&self) -> String {
+            let set_cookie = self.set_cookie().expect("reply has no Set-Cookie");
+            let pair = set_cookie.split(';').next().unwrap();
+            assert!(pair.starts_with(SESSION_PREFIX), "unexpected cookie {pair}");
+            pair.to_owned()
+        }
+    }
+
+    struct TestApp {
+        state: AppState,
+        router: Router,
+    }
+
+    impl TestApp {
+        fn new(setup_code: Option<&str>) -> Self {
+            let trusted = vec![TRUSTED_PEER.parse::<SocketAddr>().unwrap().ip()];
+            let conn = db::open_in_memory().unwrap();
+            let state = AppState::new(conn, trusted, setup_code.map(str::to_owned));
+            Self {
+                router: router(state.clone()),
+                state,
+            }
+        }
+
+        fn awaiting_setup() -> Self {
+            Self::new(Some(SETUP_CODE))
+        }
+
+        async fn send(&self, builder: Builder, body: &str) -> Reply {
+            let request = builder.body(Body::from(body.to_owned())).unwrap();
+            let response = self.router.clone().oneshot(request).await.unwrap();
+            let (parts, body) = response.into_parts();
+            let bytes = to_bytes(body, usize::MAX).await.unwrap();
+            Reply {
+                status: parts.status,
+                headers: parts.headers,
+                body: String::from_utf8(bytes.to_vec()).unwrap(),
+            }
+        }
+
+        fn count(&self, table: &str) -> i64 {
+            self.state
+                .lock_db()
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap()
+        }
+
+        fn user_count(&self) -> i64 {
+            self.count("users")
+        }
+
+        fn session_count(&self) -> i64 {
+            self.count("sessions")
+        }
+
+        fn add_user_with_password(&self, username: &str, password: &str) {
+            let hash = password::hash(password);
+            let conn = self.state.lock_db();
+            let user = users::find_or_create_passwordless(&conn, username).unwrap();
+            conn.execute(
+                "UPDATE users SET password_hash = ?1 WHERE id = ?2",
+                rusqlite::params![hash, user.id],
+            )
+            .unwrap();
+        }
+
+        fn session_cookie_for(&self, username: &str) -> String {
+            let conn = self.state.lock_db();
+            let user = users::find_or_create_passwordless(&conn, username).unwrap();
+            let token = sessions::create(&conn, user.id, now()).unwrap();
+            format!("{SESSION_PREFIX}{token}")
+        }
+
+        fn password_hash_of(&self, username: &str) -> Option<String> {
+            let user = find_user(&self.state, username).unwrap().unwrap();
+            user.password_hash
+        }
+    }
+
+    fn connect_info(peer: &str) -> ConnectInfo<SocketAddr> {
+        ConnectInfo(peer.parse().unwrap())
+    }
+
+    fn get_request(uri: &str) -> Builder {
+        Request::builder()
+            .method("GET")
+            .uri(uri)
+            .extension(connect_info(OTHER_PEER))
+    }
+
+    fn post_request(uri: &str) -> Builder {
+        Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(CONTENT_TYPE, FORM)
+            .extension(connect_info(OTHER_PEER))
+    }
+
+    fn from_trusted_proxy(builder: Builder) -> Builder {
+        builder.extension(connect_info(TRUSTED_PEER))
+    }
+
+    fn with_cookie(builder: Builder, cookie: &str) -> Builder {
+        builder.header(COOKIE, cookie)
+    }
+
+    fn with_remote_user(builder: Builder, username: &str) -> Builder {
+        builder.header("remote-user", username)
+    }
+
+    fn setup_body(username: &str, password: &str, confirmation: &str, code: &str) -> String {
+        format!(
+            "username={username}&password={password}&password_confirmation={confirmation}&setup_code={code}"
+        )
+    }
+
+    fn login_body(username: &str, password: &str) -> String {
+        format!("username={username}&password={password}")
+    }
+
+    async fn forward_auth_get(app: &TestApp, uri: &str, username: &str) -> Reply {
+        let builder = with_remote_user(from_trusted_proxy(get_request(uri)), username);
+        app.send(builder, "").await
+    }
+
+    async fn setup_as(app: &TestApp, username: &str) -> Reply {
+        let body = setup_body(username, "secret", "secret", SETUP_CODE);
+        app.send(post_request("/setup"), &body).await
+    }
+
+    fn assert_redirect(reply: &Reply, location: &str) {
+        assert_eq!(reply.status, StatusCode::SEE_OTHER);
+        assert_eq!(reply.location(), Some(location));
+    }
+
+    #[tokio::test]
+    async fn home_redirects_to_setup_when_there_are_no_users() {
+        let app = TestApp::awaiting_setup();
+        let reply = app.send(get_request("/"), "").await;
+        assert_redirect(&reply, "/setup");
+    }
+
+    #[tokio::test]
+    async fn home_redirects_to_login_when_users_exist() {
+        let app = TestApp::awaiting_setup();
+        app.session_cookie_for("alice");
+        let reply = app.send(get_request("/"), "").await;
+        assert_redirect(&reply, "/login");
+    }
+
+    #[tokio::test]
+    async fn home_redirects_to_login_for_unknown_session_cookie() {
+        let app = TestApp::new(None);
+        app.session_cookie_for("alice");
+        let builder = with_cookie(get_request("/"), "__Host-session=nonsense");
+        let reply = app.send(builder, "").await;
+        assert_redirect(&reply, "/login");
+    }
+
+    #[tokio::test]
+    async fn home_shows_escaped_username_and_logout_form_for_session() {
+        let app = TestApp::new(None);
+        let cookie = app.session_cookie_for("<b>alice</b>");
+        let reply = app.send(with_cookie(get_request("/"), &cookie), "").await;
+        assert_eq!(reply.status, StatusCode::OK);
+        assert!(reply.body.contains("&lt;b&gt;alice&lt;/b&gt;"));
+        assert!(!reply.body.contains("<b>alice"));
+        assert!(reply.body.contains("/logout"));
+    }
+
+    #[tokio::test]
+    async fn setup_form_is_shown_while_no_users_exist() {
+        let app = TestApp::awaiting_setup();
+        let reply = app.send(get_request("/setup"), "").await;
+        assert_eq!(reply.status, StatusCode::OK);
+        assert!(reply.body.contains(r#"name="setup_code""#));
+    }
+
+    #[tokio::test]
+    async fn setup_is_not_found_without_setup_code() {
+        let app = TestApp::new(None);
+        let form = app.send(get_request("/setup"), "").await;
+        let submit = setup_as(&app, "alice").await;
+        assert_eq!(form.status, StatusCode::NOT_FOUND);
+        assert_eq!(submit.status, StatusCode::NOT_FOUND);
+        assert_eq!(app.user_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn setup_creates_first_user_and_signs_in() {
+        let app = TestApp::awaiting_setup();
+        let reply = setup_as(&app, "alice").await;
+        assert_redirect(&reply, "/");
+        let token = &reply.session_cookie()[SESSION_PREFIX.len()..];
+        assert_eq!(
+            reply.set_cookie(),
+            Some(cookies::set_session(token).as_str())
+        );
+        assert_eq!(app.user_count(), 1);
+        assert_eq!(app.session_count(), 1);
+        let hash = app.password_hash_of("alice").unwrap();
+        assert!(password::verify("secret", &hash));
+        let cookie = reply.session_cookie();
+        let home = app.send(with_cookie(get_request("/"), &cookie), "").await;
+        assert_eq!(home.status, StatusCode::OK);
+        assert!(home.body.contains("alice"));
+    }
+
+    #[tokio::test]
+    async fn setup_is_closed_after_first_user() {
+        let app = TestApp::awaiting_setup();
+        setup_as(&app, "alice").await;
+        let form = app.send(get_request("/setup"), "").await;
+        let submit = setup_as(&app, "bob").await;
+        assert_eq!(form.status, StatusCode::NOT_FOUND);
+        assert_eq!(submit.status, StatusCode::NOT_FOUND);
+        assert_eq!(app.user_count(), 1);
+        assert!(!app.state.setup_code_is_set());
+    }
+
+    #[tokio::test]
+    async fn setup_accepts_lowercase_code_and_trims_username() {
+        let app = TestApp::awaiting_setup();
+        let body = setup_body("%20alice%20", "secret", "secret", "abcd2345");
+        let reply = app.send(post_request("/setup"), &body).await;
+        assert_redirect(&reply, "/");
+        assert!(app.password_hash_of("alice").is_some());
+    }
+
+    #[tokio::test]
+    async fn setup_with_wrong_code_creates_no_user() {
+        let app = TestApp::awaiting_setup();
+        let body = setup_body("alice", "secret", "secret", "ZZZZ2222");
+        let reply = app.send(post_request("/setup"), &body).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+        assert!(reply.body.contains(SETUP_FAILED));
+        assert!(reply.set_cookie().is_none());
+        assert_eq!(app.user_count(), 0);
+        assert_eq!(app.session_count(), 0);
+        let retry = setup_as(&app, "alice").await;
+        assert_redirect(&retry, "/");
+    }
+
+    #[tokio::test]
+    async fn setup_with_mismatched_passwords_creates_no_user() {
+        let app = TestApp::awaiting_setup();
+        let body = setup_body("alice", "secret", "different", SETUP_CODE);
+        let reply = app.send(post_request("/setup"), &body).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+        assert!(reply.body.contains(SETUP_FAILED));
+        assert_eq!(app.user_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn setup_with_empty_fields_creates_no_user() {
+        let app = TestApp::awaiting_setup();
+        let bodies = [
+            setup_body("", "secret", "secret", SETUP_CODE),
+            setup_body("%20%20", "secret", "secret", SETUP_CODE),
+            setup_body("alice", "", "", SETUP_CODE),
+            setup_body("alice", "secret", "secret", ""),
+            "username=alice".to_owned(),
+            String::new(),
+        ];
+        for body in bodies {
+            let reply = app.send(post_request("/setup"), &body).await;
+            assert_eq!(reply.status, StatusCode::BAD_REQUEST, "body: {body}");
+            assert!(reply.body.contains(SETUP_FAILED));
+        }
+        assert_eq!(app.user_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn login_form_is_shown_to_visitors() {
+        let app = TestApp::new(None);
+        let reply = app.send(get_request("/login"), "").await;
+        assert_eq!(reply.status, StatusCode::OK);
+        assert!(reply.body.contains(r#"action="/login""#));
+    }
+
+    #[tokio::test]
+    async fn login_form_redirects_when_signed_in() {
+        let app = TestApp::new(None);
+        let cookie = app.session_cookie_for("alice");
+        let reply = app
+            .send(with_cookie(get_request("/login"), &cookie), "")
+            .await;
+        assert_redirect(&reply, "/");
+    }
+
+    #[tokio::test]
+    async fn login_with_correct_password_signs_in() {
+        let app = TestApp::new(None);
+        app.add_user_with_password("alice", "secret");
+        let body = login_body("%20alice%20", "secret");
+        let reply = app.send(post_request("/login"), &body).await;
+        assert_redirect(&reply, "/");
+        assert_eq!(app.session_count(), 1);
+        let cookie = reply.session_cookie();
+        let home = app.send(with_cookie(get_request("/"), &cookie), "").await;
+        assert_eq!(home.status, StatusCode::OK);
+        assert!(home.body.contains("alice"));
+    }
+
+    #[tokio::test]
+    async fn login_failures_look_identical() {
+        let app = TestApp::new(None);
+        app.add_user_with_password("alice", "secret");
+        forward_auth_get(&app, "/", "bob").await;
+        let attempts = [
+            login_body("alice", "wrong"),
+            login_body("nobody", "secret"),
+            login_body("bob", "secret"),
+            login_body("", ""),
+            String::new(),
+        ];
+        let mut replies = Vec::new();
+        for attempt in &attempts {
+            replies.push(app.send(post_request("/login"), attempt).await);
+        }
+        for reply in &replies {
+            assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+            assert_eq!(reply.body, replies[0].body);
+            assert!(reply.body.contains(LOGIN_FAILED));
+            assert!(reply.set_cookie().is_none());
+        }
+        assert_eq!(app.session_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn logout_invalidates_the_session() {
+        let app = TestApp::new(None);
+        app.add_user_with_password("alice", "secret");
+        let login = app
+            .send(post_request("/login"), &login_body("alice", "secret"))
+            .await;
+        let cookie = login.session_cookie();
+        let reply = app
+            .send(with_cookie(post_request("/logout"), &cookie), "")
+            .await;
+        assert_redirect(&reply, "/login");
+        assert_eq!(reply.set_cookie(), Some(cookies::clear_session().as_str()));
+        assert_eq!(app.session_count(), 0);
+        let home = app.send(with_cookie(get_request("/"), &cookie), "").await;
+        assert_redirect(&home, "/login");
+    }
+
+    #[tokio::test]
+    async fn logout_without_session_redirects_and_clears_cookie() {
+        let app = TestApp::new(None);
+        let reply = app.send(post_request("/logout"), "").await;
+        assert_redirect(&reply, "/login");
+        assert_eq!(reply.set_cookie(), Some(cookies::clear_session().as_str()));
+    }
+
+    #[tokio::test]
+    async fn logout_keeps_other_sessions() {
+        let app = TestApp::new(None);
+        let first = app.session_cookie_for("alice");
+        let second = app.session_cookie_for("alice");
+        app.send(with_cookie(post_request("/logout"), &first), "")
+            .await;
+        let home = app.send(with_cookie(get_request("/"), &second), "").await;
+        assert_eq!(home.status, StatusCode::OK);
+        assert_eq!(app.session_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn forward_auth_creates_passwordless_user_without_logout_form() {
+        let app = TestApp::awaiting_setup();
+        let reply = forward_auth_get(&app, "/", "  alice ").await;
+        assert_eq!(reply.status, StatusCode::OK);
+        assert!(reply.body.contains("alice"));
+        assert!(!reply.body.contains("/logout"));
+        assert!(reply.set_cookie().is_none());
+        assert_eq!(app.user_count(), 1);
+        assert_eq!(app.session_count(), 0);
+        assert_eq!(app.password_hash_of("alice"), None);
+    }
+
+    #[tokio::test]
+    async fn forward_auth_reuses_existing_user() {
+        let app = TestApp::new(None);
+        app.add_user_with_password("alice", "secret");
+        let reply = forward_auth_get(&app, "/", "alice").await;
+        assert_eq!(reply.status, StatusCode::OK);
+        assert_eq!(app.user_count(), 1);
+        assert!(app.password_hash_of("alice").is_some());
+    }
+
+    #[tokio::test]
+    async fn forward_auth_escapes_username() {
+        let app = TestApp::new(None);
+        let reply = forward_auth_get(&app, "/", "<i>x</i>").await;
+        assert!(reply.body.contains("&lt;i&gt;x&lt;/i&gt;"));
+        assert!(!reply.body.contains("<i>x"));
+    }
+
+    #[tokio::test]
+    async fn forward_auth_skips_login_form() {
+        let app = TestApp::new(None);
+        let reply = forward_auth_get(&app, "/login", "alice").await;
+        assert_redirect(&reply, "/");
+    }
+
+    #[tokio::test]
+    async fn forward_auth_takes_priority_over_session_cookie() {
+        let app = TestApp::new(None);
+        let cookie = app.session_cookie_for("alice");
+        let builder = with_cookie(from_trusted_proxy(get_request("/")), &cookie);
+        let reply = app.send(with_remote_user(builder, "bob"), "").await;
+        assert!(reply.body.contains("bob"));
+        assert!(!reply.body.contains("/logout"));
+    }
+
+    #[tokio::test]
+    async fn forward_auth_with_zero_users_closes_setup() {
+        let app = TestApp::awaiting_setup();
+        forward_auth_get(&app, "/", "alice").await;
+        let form = app.send(get_request("/setup"), "").await;
+        let submit = setup_as(&app, "bob").await;
+        assert_eq!(form.status, StatusCode::NOT_FOUND);
+        assert_eq!(submit.status, StatusCode::NOT_FOUND);
+        assert_eq!(app.user_count(), 1);
+        assert!(!app.state.setup_code_is_set());
+    }
+
+    #[tokio::test]
+    async fn forward_auth_on_setup_form_redirects_home_and_creates_user() {
+        let app = TestApp::awaiting_setup();
+        let builder = with_remote_user(from_trusted_proxy(get_request("/setup")), "alice");
+        let reply = app.send(builder, "").await;
+        assert_redirect(&reply, "/");
+        assert_eq!(app.user_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn forward_auth_on_setup_submit_redirects_home_and_creates_user() {
+        let app = TestApp::awaiting_setup();
+        let builder = with_remote_user(from_trusted_proxy(post_request("/setup")), "alice");
+        let reply = app.send(builder, "").await;
+        assert_redirect(&reply, "/");
+        assert_eq!(app.user_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn remote_user_from_untrusted_peer_is_ignored() {
+        let app = TestApp::awaiting_setup();
+        let builder = with_remote_user(get_request("/"), "alice");
+        let reply = app.send(builder, "").await;
+        assert_redirect(&reply, "/setup");
+        assert_eq!(app.user_count(), 0);
+        assert!(app.state.setup_code_is_set());
+    }
+
+    #[tokio::test]
+    async fn remote_user_from_untrusted_peer_cannot_impersonate_existing_user() {
+        let app = TestApp::new(None);
+        app.add_user_with_password("alice", "secret");
+        let builder = with_remote_user(get_request("/"), "alice");
+        let reply = app.send(builder, "").await;
+        assert_redirect(&reply, "/login");
+    }
+
+    #[tokio::test]
+    async fn two_remote_user_headers_from_trusted_peer_are_ignored() {
+        let app = TestApp::awaiting_setup();
+        let builder = with_remote_user(from_trusted_proxy(get_request("/")), "alice");
+        let reply = app.send(with_remote_user(builder, "bob"), "").await;
+        assert_redirect(&reply, "/setup");
+        assert_eq!(app.user_count(), 0);
+        assert!(app.state.setup_code_is_set());
+    }
+
+    #[tokio::test]
+    async fn blank_remote_user_from_trusted_peer_is_ignored() {
+        let app = TestApp::awaiting_setup();
+        for username in ["", "   "] {
+            let reply = forward_auth_get(&app, "/", username).await;
+            assert_redirect(&reply, "/setup");
+        }
+        assert_eq!(app.user_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn cross_site_posts_are_forbidden_without_side_effects() {
+        let app = TestApp::awaiting_setup();
+        for site in ["cross-site", "same-site", ""] {
+            let bodies = [
+                (
+                    "/setup",
+                    setup_body("alice", "secret", "secret", SETUP_CODE),
+                ),
+                ("/login", login_body("alice", "secret")),
+                ("/logout", String::new()),
+            ];
+            for (uri, body) in bodies {
+                let builder = post_request(uri).header("sec-fetch-site", site);
+                let reply = app.send(builder, &body).await;
+                assert_eq!(reply.status, StatusCode::FORBIDDEN, "{uri} from {site:?}");
+            }
+        }
+        assert_eq!(app.user_count(), 0);
+        assert!(app.state.setup_code_is_set());
+    }
+
+    #[tokio::test]
+    async fn cross_site_post_is_rejected_before_the_body_is_read() {
+        let app = TestApp::new(None);
+        let builder = Request::builder()
+            .method("POST")
+            .uri("/login")
+            .header("sec-fetch-site", "cross-site")
+            .extension(connect_info(OTHER_PEER));
+        let reply = app.send(builder, "not a form").await;
+        assert_eq!(reply.status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn same_origin_and_none_and_missing_header_are_allowed() {
+        let app = TestApp::new(None);
+        for site in [Some("same-origin"), Some("none"), None] {
+            let builder = match site {
+                Some(site) => post_request("/logout").header("sec-fetch-site", site),
+                None => post_request("/logout"),
+            };
+            let reply = app.send(builder, "").await;
+            assert_redirect(&reply, "/login");
+        }
+    }
+
+    #[tokio::test]
+    async fn origin_mismatching_host_is_forbidden_without_fetch_metadata() {
+        let app = TestApp::new(None);
+        for origin in ["https://evil.example", "http://evil.example", "null"] {
+            let builder = post_request("/logout")
+                .header(HOST, "reader.test")
+                .header(ORIGIN, origin);
+            let reply = app.send(builder, "").await;
+            assert_eq!(reply.status, StatusCode::FORBIDDEN, "origin {origin}");
+        }
+    }
+
+    #[tokio::test]
+    async fn origin_matching_host_ignores_case() {
+        let app = TestApp::new(None);
+        let builder = post_request("/logout")
+            .header(HOST, "Example.com:3000")
+            .header(ORIGIN, "http://example.com:3000");
+        let reply = app.send(builder, "").await;
+        assert_redirect(&reply, "/login");
+    }
+
+    #[tokio::test]
+    async fn origin_matching_host_is_allowed_without_fetch_metadata() {
+        let app = TestApp::new(None);
+        for origin in ["http://reader.test", "https://reader.test"] {
+            let builder = post_request("/logout")
+                .header(HOST, "reader.test")
+                .header(ORIGIN, origin);
+            let reply = app.send(builder, "").await;
+            assert_redirect(&reply, "/login");
+        }
+    }
+
+    #[tokio::test]
+    async fn any_cross_site_value_among_several_headers_is_forbidden() {
+        let app = TestApp::new(None);
+        let builder = post_request("/logout")
+            .header("sec-fetch-site", "same-origin")
+            .header("sec-fetch-site", "cross-site");
+        let reply = app.send(builder, "").await;
+        assert_eq!(reply.status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn cross_site_get_is_allowed() {
+        let app = TestApp::new(None);
+        let builder = get_request("/login").header("sec-fetch-site", "cross-site");
+        let reply = app.send(builder, "").await;
+        assert_eq!(reply.status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn unknown_routes_and_methods_are_rejected() {
+        let app = TestApp::new(None);
+        let missing = app.send(get_request("/nowhere"), "").await;
+        let wrong_method = app.send(get_request("/logout"), "").await;
+        assert_eq!(missing.status, StatusCode::NOT_FOUND);
+        assert_eq!(wrong_method.status, StatusCode::METHOD_NOT_ALLOWED);
+    }
+
+    #[tokio::test]
+    async fn hashing_permit_is_held_while_work_runs() {
+        let conn = db::open_in_memory().unwrap();
+        let state = AppState {
+            hashing: Arc::new(Semaphore::new(1)),
+            ..AppState::new(conn, Vec::new(), None)
+        };
+        let hashing = state.hashing.clone();
+        let permits_during_work = run_hashing(&state, move || hashing.available_permits())
+            .await
+            .ok()
+            .expect("hashing work failed");
+        assert_eq!(permits_during_work, 0);
+        assert_eq!(state.hashing.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn database_failure_returns_plain_500() {
+        let app = TestApp::new(None);
+        app.state
+            .lock_db()
+            .execute_batch("DROP TABLE sessions; DROP TABLE users;")
+            .unwrap();
+        let reply = app.send(get_request("/login"), "").await;
+        assert_eq!(reply.status, StatusCode::OK);
+        let home = app.send(get_request("/"), "").await;
+        assert_eq!(home.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(home.body, "internal server error");
+    }
+}
