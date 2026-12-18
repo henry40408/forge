@@ -1,0 +1,17 @@
+[package]
+name = "auth"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+axum = { workspace = true, features = ["form", "tokio"] }
+tokio = { workspace = true, features = ["rt", "sync"] }
+rusqlite = { workspace = true }
+argon2 = { workspace = true, features = ["alloc", "getrandom", "password-hash"] }
+getrandom = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros"] }
+tower = { workspace = true, features = ["util"] }
+db-migrate = { workspace = true }

@@ -53,11 +53,12 @@ pub fn find_or_create_passwordless(conn: &Connection, username: &str) -> rusqlit
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::open_in_memory;
+    use crate::MIGRATIONS;
+    use db_migrate::open_in_memory;
 
     #[test]
     fn count_reflects_inserted_users() {
-        let conn = open_in_memory().unwrap();
+        let conn = open_in_memory(MIGRATIONS).unwrap();
         assert_eq!(count(&conn).unwrap(), 0);
         create_first_with_password(&conn, "alice", "hash").unwrap();
         assert_eq!(count(&conn).unwrap(), 1);
@@ -65,7 +66,7 @@ mod tests {
 
     #[test]
     fn create_first_succeeds_only_once() {
-        let conn = open_in_memory().unwrap();
+        let conn = open_in_memory(MIGRATIONS).unwrap();
         assert!(create_first_with_password(&conn, "alice", "hash").unwrap());
         assert!(!create_first_with_password(&conn, "bob", "hash").unwrap());
         assert_eq!(count(&conn).unwrap(), 1);
@@ -73,7 +74,7 @@ mod tests {
 
     #[test]
     fn find_by_username_returns_none_then_user() {
-        let conn = open_in_memory().unwrap();
+        let conn = open_in_memory(MIGRATIONS).unwrap();
         assert_eq!(find_by_username(&conn, "alice").unwrap(), None);
         create_first_with_password(&conn, "alice", "hash").unwrap();
         let user = find_by_username(&conn, "alice").unwrap().unwrap();
@@ -83,7 +84,7 @@ mod tests {
 
     #[test]
     fn find_or_create_passwordless_creates_user_without_hash() {
-        let conn = open_in_memory().unwrap();
+        let conn = open_in_memory(MIGRATIONS).unwrap();
         let user = find_or_create_passwordless(&conn, "alice").unwrap();
         assert_eq!(user.username, "alice");
         assert_eq!(user.password_hash, None);
@@ -92,7 +93,7 @@ mod tests {
 
     #[test]
     fn find_or_create_passwordless_returns_existing_user_with_hash() {
-        let conn = open_in_memory().unwrap();
+        let conn = open_in_memory(MIGRATIONS).unwrap();
         create_first_with_password(&conn, "alice", "hash").unwrap();
         let user = find_or_create_passwordless(&conn, "alice").unwrap();
         assert_eq!(user.password_hash.as_deref(), Some("hash"));
