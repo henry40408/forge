@@ -26,7 +26,7 @@
   - 不建立 session，登入期限由 proxy 決定。
   - 不顯示登出按鈕。
 
-# reader
+# feed-reader
 
 - 身為使用者，我可以貼上 feed 網址訂閱，並閱讀它的文章。
   - 支援 RSS 和 Atom。
