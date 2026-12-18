@@ -1,6 +1,6 @@
-use crate::auth::{self, Identity};
+use crate::identity::{self, Identity};
 use crate::users::{self, User};
-use crate::{cookies, html, password, sessions, setup_code};
+use crate::{cookies, pages, password, sessions, setup_code};
 use axum::extract::{ConnectInfo, Request, State};
 use axum::handler::Handler;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
@@ -18,14 +18,14 @@ use tokio::sync::{AcquireError, Semaphore};
 use tokio::task::{JoinError, spawn_blocking};
 
 const SEC_FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
-const DUMMY_PASSWORD: &str = "reader dummy password";
+const DUMMY_PASSWORD: &str = "auth dummy password";
 const LOGIN_FAILED: &str = "使用者名稱或密碼錯誤";
 const SETUP_FAILED: &str = "無法建立使用者，請確認所有欄位與 setup code 都正確";
 
 type FormFields = HashMap<String, String>;
 
 #[derive(Clone)]
-pub struct AppState {
+pub struct Auth {
     db: Arc<Mutex<Connection>>,
     setup_code: Arc<Mutex<Option<String>>>,
     trusted_proxies: Arc<Vec<IpAddr>>,
@@ -33,15 +33,38 @@ pub struct AppState {
     hashing: Arc<Semaphore>,
 }
 
-impl AppState {
-    pub fn new(conn: Connection, trusted_proxies: Vec<IpAddr>, setup_code: Option<String>) -> Self {
+impl Auth {
+    pub fn new(db: Arc<Mutex<Connection>>, trusted_proxies: Vec<IpAddr>) -> rusqlite::Result<Self> {
+        let setup_code = initial_setup_code(&lock_ignoring_poison(&db))?;
+        Ok(Self::with_setup_code(db, trusted_proxies, setup_code))
+    }
+
+    fn with_setup_code(
+        db: Arc<Mutex<Connection>>,
+        trusted_proxies: Vec<IpAddr>,
+        setup_code: Option<String>,
+    ) -> Self {
         Self {
-            db: Arc::new(Mutex::new(conn)),
+            db,
             setup_code: Arc::new(Mutex::new(setup_code)),
             trusted_proxies: Arc::new(trusted_proxies),
             dummy_hash: Arc::new(password::hash(DUMMY_PASSWORD)),
             hashing: Arc::new(Semaphore::new(hashing_permits())),
         }
+    }
+
+    pub fn router(&self) -> Router {
+        Router::new()
+            .route(
+                "/setup",
+                get(setup_form).merge(same_origin_post(setup_submit)),
+            )
+            .route(
+                "/login",
+                get(login_form).merge(same_origin_post(login_submit)),
+            )
+            .route("/logout", same_origin_post(logout))
+            .with_state(self.clone())
     }
 
     fn lock_db(&self) -> MutexGuard<'_, Connection> {
@@ -60,30 +83,24 @@ impl AppState {
     }
 }
 
-pub fn router(state: AppState) -> Router {
-    Router::new()
-        .route("/", get(home))
-        .route(
-            "/setup",
-            get(setup_form).merge(same_origin_post(setup_submit)),
-        )
-        .route(
-            "/login",
-            get(login_form).merge(same_origin_post(login_submit)),
-        )
-        .route("/logout", same_origin_post(logout))
-        .with_state(state)
+fn initial_setup_code(conn: &Connection) -> rusqlite::Result<Option<String>> {
+    if users::count(conn)? != 0 {
+        return Ok(None);
+    }
+    let code = setup_code::generate();
+    eprintln!("setup code: {code}");
+    Ok(Some(code))
 }
 
-fn same_origin_post<H, T>(handler: H) -> MethodRouter<AppState>
+fn same_origin_post<H, T>(handler: H) -> MethodRouter<Auth>
 where
-    H: Handler<T, AppState>,
+    H: Handler<T, Auth>,
     T: 'static,
 {
     post(handler).route_layer(middleware::from_fn(require_same_origin))
 }
 
-struct ServerError;
+pub(crate) struct ServerError;
 
 impl From<rusqlite::Error> for ServerError {
     fn from(error: rusqlite::Error) -> Self {
@@ -192,13 +209,13 @@ fn signed_in(token: &str) -> Response {
         .into_response()
 }
 
-fn current_identity(
-    state: &AppState,
+pub(crate) fn current_identity(
+    state: &Auth,
     headers: &HeaderMap,
     peer: SocketAddr,
 ) -> rusqlite::Result<Option<Identity>> {
     let conn = state.lock_db();
-    auth::resolve(&auth::Lookup {
+    identity::resolve(&identity::Lookup {
         conn: &conn,
         setup_code: &state.setup_code,
         headers,
@@ -208,21 +225,21 @@ fn current_identity(
     })
 }
 
-fn signed_out_destination(state: &AppState) -> rusqlite::Result<&'static str> {
+pub(crate) fn signed_out_destination(state: &Auth) -> rusqlite::Result<&'static str> {
     if users::count(&state.lock_db())? == 0 {
         return Ok("/setup");
     }
     Ok("/login")
 }
 
-fn setup_is_open(state: &AppState) -> rusqlite::Result<bool> {
+fn setup_is_open(state: &Auth) -> rusqlite::Result<bool> {
     if !state.setup_code_is_set() {
         return Ok(false);
     }
     Ok(users::count(&state.lock_db())? == 0)
 }
 
-fn setup_credentials(state: &AppState, fields: &FormFields) -> Option<Credentials> {
+fn setup_credentials(state: &Auth, fields: &FormFields) -> Option<Credentials> {
     let username = field(fields, "username").trim();
     let password = field(fields, "password");
     let passwords_match = password == field(fields, "password_confirmation");
@@ -237,7 +254,7 @@ fn setup_credentials(state: &AppState, fields: &FormFields) -> Option<Credential
 }
 
 fn create_first_session(
-    state: &AppState,
+    state: &Auth,
     username: &str,
     password_hash: &str,
 ) -> rusqlite::Result<Option<String>> {
@@ -248,24 +265,24 @@ fn create_first_session(
     sessions::create(&conn, conn.last_insert_rowid(), now()).map(Some)
 }
 
-fn start_session(state: &AppState, user_id: i64) -> rusqlite::Result<String> {
+fn start_session(state: &Auth, user_id: i64) -> rusqlite::Result<String> {
     sessions::create(&state.lock_db(), user_id, now())
 }
 
-fn end_session(state: &AppState, headers: &HeaderMap) -> rusqlite::Result<()> {
+fn end_session(state: &Auth, headers: &HeaderMap) -> rusqlite::Result<()> {
     let conn = state.lock_db();
-    let Some(Identity::Session { token, .. }) = auth::session_identity(&conn, headers, now())?
+    let Some(Identity::Session { token, .. }) = identity::session_identity(&conn, headers, now())?
     else {
         return Ok(());
     };
     sessions::delete(&conn, &token)
 }
 
-fn find_user(state: &AppState, username: &str) -> rusqlite::Result<Option<User>> {
+fn find_user(state: &Auth, username: &str) -> rusqlite::Result<Option<User>> {
     users::find_by_username(&state.lock_db(), username)
 }
 
-async fn run_hashing<T, F>(state: &AppState, work: F) -> Result<T, ServerError>
+async fn run_hashing<T, F>(state: &Auth, work: F) -> Result<T, ServerError>
 where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
@@ -278,22 +295,19 @@ where
     .await?)
 }
 
-async fn hash_password(state: &AppState, password: String) -> Result<String, ServerError> {
+async fn hash_password(state: &Auth, password: String) -> Result<String, ServerError> {
     run_hashing(state, move || password::hash(&password)).await
 }
 
 async fn verify_password(
-    state: &AppState,
+    state: &Auth,
     password: String,
     hash: String,
 ) -> Result<bool, ServerError> {
     run_hashing(state, move || password::verify(&password, &hash)).await
 }
 
-async fn authenticate(
-    state: &AppState,
-    credentials: Credentials,
-) -> Result<Option<User>, ServerError> {
+async fn authenticate(state: &Auth, credentials: Credentials) -> Result<Option<User>, ServerError> {
     let user = find_user(state, &credentials.username)?;
     let candidate = user.and_then(|user| Some((user.password_hash.clone()?, user)));
     let Some((hash, user)) = candidate else {
@@ -304,20 +318,8 @@ async fn authenticate(
     Ok(verified.then_some(user))
 }
 
-async fn home(
-    State(state): State<AppState>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-) -> Result<Response, ServerError> {
-    let Some(identity) = current_identity(&state, &headers, peer)? else {
-        return Ok(Redirect::to(signed_out_destination(&state)?).into_response());
-    };
-    let page = html::home_page(&identity.user().username, identity.can_log_out());
-    Ok(page.into_response())
-}
-
 async fn setup_form(
-    State(state): State<AppState>,
+    State(state): State<Auth>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Result<Response, ServerError> {
@@ -327,11 +329,11 @@ async fn setup_form(
     if !setup_is_open(&state)? {
         return Ok(not_found());
     }
-    Ok(html::setup_page(None).into_response())
+    Ok(pages::setup_page(None).into_response())
 }
 
 async fn setup_submit(
-    State(state): State<AppState>,
+    State(state): State<Auth>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Form(fields): Form<FormFields>,
@@ -343,30 +345,30 @@ async fn setup_submit(
         return Ok(not_found());
     }
     let Some(credentials) = setup_credentials(&state, &fields) else {
-        let page = html::setup_page(Some(SETUP_FAILED));
+        let page = pages::setup_page(Some(SETUP_FAILED));
         return Ok((StatusCode::BAD_REQUEST, page).into_response());
     };
     let password_hash = hash_password(&state, credentials.password).await?;
     let Some(token) = create_first_session(&state, &credentials.username, &password_hash)? else {
         return Ok(not_found());
     };
-    auth::clear_setup_code(&state.setup_code);
+    identity::clear_setup_code(&state.setup_code);
     Ok(signed_in(&token))
 }
 
 async fn login_form(
-    State(state): State<AppState>,
+    State(state): State<Auth>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Result<Response, ServerError> {
     if current_identity(&state, &headers, peer)?.is_some() {
         return Ok(Redirect::to("/").into_response());
     }
-    Ok(html::login_page(None).into_response())
+    Ok(pages::login_page(None).into_response())
 }
 
 async fn login_submit(
-    State(state): State<AppState>,
+    State(state): State<Auth>,
     Form(fields): Form<FormFields>,
 ) -> Result<Response, ServerError> {
     let credentials = Credentials {
@@ -374,17 +376,14 @@ async fn login_submit(
         password: field(&fields, "password").to_owned(),
     };
     let Some(user) = authenticate(&state, credentials).await? else {
-        let page = html::login_page(Some(LOGIN_FAILED));
+        let page = pages::login_page(Some(LOGIN_FAILED));
         return Ok((StatusCode::UNAUTHORIZED, page).into_response());
     };
     let token = start_session(&state, user.id)?;
     Ok(signed_in(&token))
 }
 
-async fn logout(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Result<Response, ServerError> {
+async fn logout(State(state): State<Auth>, headers: HeaderMap) -> Result<Response, ServerError> {
     end_session(&state, &headers)?;
     Ok((
         [(header::SET_COOKIE, cookies::clear_session())],
@@ -396,11 +395,13 @@ async fn logout(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db;
+    use crate::{CurrentUser, MIGRATIONS};
     use axum::body::{Body, to_bytes};
+    use axum::extract::connect_info::MockConnectInfo;
     use axum::http::Request;
     use axum::http::header::{CONTENT_TYPE, COOKIE, HOST, LOCATION, ORIGIN, SET_COOKIE};
     use axum::http::request::Builder;
+    use axum::response::Html;
     use tower::ServiceExt;
 
     const TRUSTED_PEER: &str = "10.0.0.1:4000";
@@ -436,18 +437,38 @@ mod tests {
         }
     }
 
+    fn test_db() -> Arc<Mutex<Connection>> {
+        let conn = db_migrate::open_in_memory(MIGRATIONS).unwrap();
+        Arc::new(Mutex::new(conn))
+    }
+
+    async fn test_home(current: CurrentUser) -> Html<String> {
+        let logout_form = if current.can_log_out {
+            r#"<form method="post" action="/logout"></form>"#
+        } else {
+            ""
+        };
+        Html(format!("<p>{}</p>{logout_form}", current.username))
+    }
+
+    fn test_router(auth: &Auth) -> Router {
+        Router::new()
+            .route("/", get(test_home))
+            .with_state(auth.clone())
+            .merge(auth.router())
+    }
+
     struct TestApp {
-        state: AppState,
+        state: Auth,
         router: Router,
     }
 
     impl TestApp {
         fn new(setup_code: Option<&str>) -> Self {
             let trusted = vec![TRUSTED_PEER.parse::<SocketAddr>().unwrap().ip()];
-            let conn = db::open_in_memory().unwrap();
-            let state = AppState::new(conn, trusted, setup_code.map(str::to_owned));
+            let state = Auth::with_setup_code(test_db(), trusted, setup_code.map(str::to_owned));
             Self {
-                router: router(state.clone()),
+                router: test_router(&state),
                 state,
             }
         }
@@ -590,13 +611,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn home_shows_escaped_username_and_logout_form_for_session() {
+    async fn home_shows_username_and_logout_form_for_session() {
         let app = TestApp::new(None);
-        let cookie = app.session_cookie_for("<b>alice</b>");
+        let cookie = app.session_cookie_for("alice");
         let reply = app.send(with_cookie(get_request("/"), &cookie), "").await;
         assert_eq!(reply.status, StatusCode::OK);
-        assert!(reply.body.contains("&lt;b&gt;alice&lt;/b&gt;"));
-        assert!(!reply.body.contains("<b>alice"));
+        assert!(reply.body.contains("alice"));
         assert!(reply.body.contains("/logout"));
     }
 
@@ -821,14 +841,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn forward_auth_escapes_username() {
-        let app = TestApp::new(None);
-        let reply = forward_auth_get(&app, "/", "<i>x</i>").await;
-        assert!(reply.body.contains("&lt;i&gt;x&lt;/i&gt;"));
-        assert!(!reply.body.contains("<i>x"));
-    }
-
-    #[tokio::test]
     async fn forward_auth_skips_login_form() {
         let app = TestApp::new(None);
         let reply = forward_auth_get(&app, "/login", "alice").await;
@@ -1024,10 +1036,9 @@ mod tests {
 
     #[tokio::test]
     async fn hashing_permit_is_held_while_work_runs() {
-        let conn = db::open_in_memory().unwrap();
-        let state = AppState {
+        let state = Auth {
             hashing: Arc::new(Semaphore::new(1)),
-            ..AppState::new(conn, Vec::new(), None)
+            ..Auth::with_setup_code(test_db(), Vec::new(), None)
         };
         let hashing = state.hashing.clone();
         let permits_during_work = run_hashing(&state, move || hashing.available_permits())
@@ -1050,5 +1061,40 @@ mod tests {
         let home = app.send(get_request("/"), "").await;
         assert_eq!(home.status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(home.body, "internal server error");
+    }
+
+    #[test]
+    fn new_generates_setup_code_when_no_users_exist() {
+        let auth = Auth::new(test_db(), Vec::new()).unwrap();
+        assert!(auth.setup_code_is_set());
+    }
+
+    #[test]
+    fn new_has_no_setup_code_when_users_exist() {
+        let db = test_db();
+        users::find_or_create_passwordless(&lock_ignoring_poison(&db), "alice").unwrap();
+        let auth = Auth::new(db, Vec::new()).unwrap();
+        assert!(!auth.setup_code_is_set());
+    }
+
+    #[tokio::test]
+    async fn mock_connect_info_is_accepted_by_current_user() {
+        let app = TestApp::new(None);
+        let router = app
+            .router
+            .clone()
+            .layer(MockConnectInfo(OTHER_PEER.parse::<SocketAddr>().unwrap()));
+        let request = Request::builder().uri("/").body(Body::empty()).unwrap();
+        let response = router.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(response.headers().get(LOCATION).unwrap(), "/setup");
+    }
+
+    #[tokio::test]
+    async fn missing_connect_info_is_a_server_error() {
+        let app = TestApp::new(None);
+        let request = Request::builder().uri("/").body(Body::empty()).unwrap();
+        let response = app.router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 }

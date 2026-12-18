@@ -82,14 +82,15 @@ fn find_session(conn: &Connection, token: &str) -> rusqlite::Result<Option<Sessi
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::open_in_memory;
+    use crate::MIGRATIONS;
     use crate::users::find_or_create_passwordless;
+    use db_migrate::open_in_memory;
 
     const DAY: i64 = 24 * 60 * 60;
     const START: i64 = 1_000_000;
 
     fn setup() -> (Connection, i64) {
-        let conn = open_in_memory().unwrap();
+        let conn = open_in_memory(MIGRATIONS).unwrap();
         let user_id = find_or_create_passwordless(&conn, "alice").unwrap().id;
         (conn, user_id)
     }
