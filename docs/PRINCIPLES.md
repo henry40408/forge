@@ -10,7 +10,7 @@
 
 - Only what builds, tests, runs, or defines the product enters Git
 - Agent artifacts stay out of Git: designs, reviews, logs, mockups
-- Implement in a worktree
+- Implement in a worktree under `.claude/worktrees/`
 - Merge commits over Squash merges
 - Every commit explains why
 
