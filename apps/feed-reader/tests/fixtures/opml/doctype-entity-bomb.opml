@@ -1,0 +1,10 @@
+<?xml version="1.0"?>
+<!DOCTYPE opml [
+  <!ENTITY a "aaaaaaaaaa">
+  <!ENTITY b "&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;">
+]>
+<opml version="2.0">
+  <body>
+    <outline text="&b;" type="rss" xmlUrl="https://bomb.example/feed"/>
+  </body>
+</opml>

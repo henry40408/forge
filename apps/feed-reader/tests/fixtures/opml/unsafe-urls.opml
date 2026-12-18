@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="Script" xmlUrl="javascript:alert(1)" htmlUrl="javascript:alert(2)"/>
+    <outline text="Data" xmlUrl="data:text/xml,&lt;rss/&gt;" htmlUrl="https://data.example/"/>
+    <outline text="File" xmlUrl="file:///etc/passwd" htmlUrl="file:///etc"/>
+    <outline text="Relative" xmlUrl="/relative.xml"/>
+    <outline text="Good" xmlUrl="https://good.example/rss" htmlUrl="ftp://good.example/"/>
+  </body>
+</opml>

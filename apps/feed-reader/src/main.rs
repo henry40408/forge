@@ -1,16 +1,34 @@
 mod config;
+mod favicon;
+mod feed;
 mod html;
+mod image_type;
+mod ingest;
+mod net;
+mod opml;
+mod pages;
+mod routes;
+mod sanitize;
+mod state;
+mod store;
+mod url_input;
+mod worker;
 
-use auth::{Auth, CurrentUser};
+use auth::Auth;
 use axum::Router;
-use axum::response::Html;
-use axum::routing::get;
-use std::net::SocketAddr;
+use net::Fetcher;
+use rusqlite::Connection;
+use state::AppState;
+use std::net::{IpAddr, SocketAddr};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
+use worker::WorkerContext;
 
-const MIGRATIONS: &[&str] = &[auth::MIGRATIONS[0]];
+const MIGRATIONS: &[&str] = &[
+    auth::MIGRATIONS[0],
+    include_str!("../migrations/0001_feeds.sql"),
+];
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -26,20 +44,21 @@ async fn main() -> ExitCode {
 async fn run() -> Result<(), String> {
     let config = config::from_env()?;
     let conn = db_migrate::open(&config.database_path, MIGRATIONS)?;
-    let auth = Auth::new(Arc::new(Mutex::new(conn)), config.trusted_proxies)
+    let state = build_state(conn, config.trusted_proxies)?;
+    serve(config.addr, routes::router(state)).await
+}
+
+fn build_state(conn: Connection, trusted_proxies: Vec<IpAddr>) -> Result<AppState, String> {
+    let db = Arc::new(Mutex::new(conn));
+    let auth = Auth::new(Arc::clone(&db), trusted_proxies)
         .map_err(|error| format!("cannot count users: {error}"))?;
-    serve(config.addr, router(&auth)).await
-}
-
-fn router(auth: &Auth) -> Router {
-    Router::new()
-        .route("/", get(home))
-        .with_state(auth.clone())
-        .merge(auth.router())
-}
-
-async fn home(current: CurrentUser) -> Html<String> {
-    html::home_page(&current.username, current.can_log_out)
+    let fetcher = Fetcher::new();
+    let worker = worker::spawn(WorkerContext {
+        db: Arc::clone(&db),
+        fetcher: fetcher.clone(),
+        clock: state::now,
+    });
+    Ok(AppState::new(auth, db, fetcher, worker))
 }
 
 async fn serve(addr: SocketAddr, router: Router) -> Result<(), String> {
@@ -69,9 +88,11 @@ mod tests {
 
     fn test_router() -> Router {
         let conn = db_migrate::open_in_memory(MIGRATIONS).unwrap();
+        let db = Arc::new(Mutex::new(conn));
         let trusted = vec![TRUSTED_PEER.parse::<SocketAddr>().unwrap().ip()];
-        let auth = Auth::new(Arc::new(Mutex::new(conn)), trusted).unwrap();
-        router(&auth)
+        let auth = Auth::new(Arc::clone(&db), trusted).unwrap();
+        let (worker, _receiver) = worker::channel();
+        routes::router(AppState::new(auth, db, Fetcher::new(), worker))
     }
 
     fn home_request(peer: &str) -> Builder {
@@ -94,35 +115,152 @@ mod tests {
         assert!(db_migrate::includes_in_order(MIGRATIONS, auth::MIGRATIONS));
     }
 
+    const INSERT_USER: &str = "INSERT INTO users (id, username) VALUES (1, 'alice')";
+    const INSERT_FEED: &str = "INSERT INTO feeds (url, title, site_url) VALUES ('https://example.com/feed', 'Example', 'https://example.com')";
+    const INSERT_SUBSCRIPTION: &str =
+        "INSERT INTO subscriptions (user_id, feed_id, created_at) VALUES (1, 1, 0)";
+    const INSERT_ARTICLE: &str = "INSERT INTO articles (feed_id, dedup_key, title, published_at, content) VALUES (1, 'a', 'A', 0, '')";
+
+    fn insert_favicon(content_type: &str, body_sql: &str) -> String {
+        format!(
+            "INSERT INTO favicons (feed_id, content_type, body, version) VALUES (1, '{content_type}', {body_sql}, 1)"
+        )
+    }
+
+    #[test]
+    fn migrations_create_feed_tables() {
+        let conn = db_migrate::open_in_memory(MIGRATIONS).unwrap();
+        for table in ["feeds", "subscriptions", "articles", "favicons"] {
+            let sql = format!(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = '{table}'"
+            );
+            let found: i64 = conn.query_row(&sql, [], |row| row.get(0)).unwrap();
+            assert_eq!(found, 1, "{table}");
+        }
+    }
+
+    #[test]
+    fn favicon_rejects_content_type_outside_allowlist() {
+        let conn = db_migrate::open_in_memory(MIGRATIONS).unwrap();
+        conn.execute_batch(INSERT_FEED).unwrap();
+        let sql = insert_favicon("text/html", "x'00'");
+        assert!(conn.execute(&sql, []).is_err());
+    }
+
+    #[test]
+    fn favicon_accepts_allowlisted_content_type() {
+        let conn = db_migrate::open_in_memory(MIGRATIONS).unwrap();
+        conn.execute_batch(INSERT_FEED).unwrap();
+        let sql = insert_favicon("image/png", "x'00'");
+        assert!(conn.execute(&sql, []).is_ok());
+    }
+
+    #[test]
+    fn favicon_rejects_body_over_100_kib() {
+        let conn = db_migrate::open_in_memory(MIGRATIONS).unwrap();
+        conn.execute_batch(INSERT_FEED).unwrap();
+        let sql = insert_favicon("image/png", "zeroblob(102401)");
+        assert!(conn.execute(&sql, []).is_err());
+    }
+
+    #[test]
+    fn favicon_accepts_body_of_exactly_100_kib() {
+        let conn = db_migrate::open_in_memory(MIGRATIONS).unwrap();
+        conn.execute_batch(INSERT_FEED).unwrap();
+        let sql = insert_favicon("image/png", "zeroblob(102400)");
+        assert!(conn.execute(&sql, []).is_ok());
+    }
+
+    #[test]
+    fn deleting_user_cascades_to_subscriptions() {
+        let conn = db_migrate::open_in_memory(MIGRATIONS).unwrap();
+        conn.execute_batch(&[INSERT_USER, INSERT_FEED, INSERT_SUBSCRIPTION].join(";"))
+            .unwrap();
+        conn.execute("DELETE FROM users WHERE id = 1", []).unwrap();
+        let remaining: i64 = conn
+            .query_row("SELECT count(*) FROM subscriptions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(remaining, 0);
+    }
+
+    #[test]
+    fn deleting_feed_cascades_to_articles_favicons_and_subscriptions() {
+        let conn = db_migrate::open_in_memory(MIGRATIONS).unwrap();
+        let favicon = insert_favicon("image/png", "x'00'");
+        let setup = [
+            INSERT_USER,
+            INSERT_FEED,
+            INSERT_SUBSCRIPTION,
+            INSERT_ARTICLE,
+            favicon.as_str(),
+        ];
+        conn.execute_batch(&setup.join(";")).unwrap();
+        conn.execute("DELETE FROM feeds WHERE id = 1", []).unwrap();
+        for table in ["articles", "favicons", "subscriptions"] {
+            let sql = format!("SELECT count(*) FROM {table}");
+            let remaining: i64 = conn.query_row(&sql, [], |row| row.get(0)).unwrap();
+            assert_eq!(remaining, 0, "{table}");
+        }
+    }
+
+    #[test]
+    fn autoincrement_does_not_reuse_deleted_feed_id() {
+        let conn = db_migrate::open_in_memory(MIGRATIONS).unwrap();
+        conn.execute_batch(INSERT_FEED).unwrap();
+        conn.execute("DELETE FROM feeds WHERE id = 1", []).unwrap();
+        conn.execute_batch(INSERT_FEED).unwrap();
+        assert_eq!(conn.last_insert_rowid(), 2);
+    }
+
+    #[test]
+    fn autoincrement_does_not_reuse_deleted_article_id() {
+        let conn = db_migrate::open_in_memory(MIGRATIONS).unwrap();
+        conn.execute_batch(&[INSERT_FEED, INSERT_ARTICLE].join(";"))
+            .unwrap();
+        conn.execute("DELETE FROM articles WHERE id = 1", [])
+            .unwrap();
+        conn.execute_batch(INSERT_ARTICLE).unwrap();
+        assert_eq!(conn.last_insert_rowid(), 2);
+    }
+
+    #[test]
+    fn foreign_keys_are_enforced() {
+        let conn = db_migrate::open_in_memory(MIGRATIONS).unwrap();
+        conn.execute_batch(INSERT_USER).unwrap();
+        assert!(conn.execute_batch(INSERT_SUBSCRIPTION).is_err());
+    }
+
+    #[test]
+    fn built_state_runs_the_worker_on_the_shared_database() {
+        let conn = db_migrate::open_in_memory(MIGRATIONS).unwrap();
+        let setup = [
+            INSERT_USER,
+            "INSERT INTO feeds (url, title, site_url) VALUES ('http://127.0.0.1:1/feed', 'Local', 'http://127.0.0.1:1/')",
+            INSERT_SUBSCRIPTION,
+        ];
+        conn.execute_batch(&setup.join(";")).unwrap();
+        let state = build_state(conn, Vec::new()).unwrap();
+        worker::test_support::wait_for(|| {
+            let status: String = state
+                .lock_db()
+                .query_row("SELECT fetch_status FROM feeds", [], |row| row.get(0))
+                .unwrap();
+            status == "failed"
+        });
+    }
+
     #[tokio::test]
-    async fn forward_auth_user_sees_home_without_logout_form() {
+    async fn forward_auth_user_sees_article_list_without_logout_form() {
         let builder = home_request(TRUSTED_PEER).header("remote-user", "alice");
         let response = send(builder).await;
         assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[axum::http::header::CONTENT_SECURITY_POLICY],
+            routes::PAGE_CSP
+        );
         let body = body_text(response).await;
-        assert!(body.contains("alice"));
+        assert!(body.contains(r#"<link rel="stylesheet" href="/style.css">"#));
         assert!(!body.contains("/logout"));
-    }
-
-    #[tokio::test]
-    async fn forward_auth_username_is_escaped_on_home() {
-        let builder = home_request(TRUSTED_PEER).header("remote-user", "<i>x</i>");
-        let body = body_text(send(builder).await).await;
-        assert!(body.contains("&lt;i&gt;x&lt;/i&gt;"));
-        assert!(!body.contains("<i>x"));
-    }
-
-    #[tokio::test]
-    async fn home_escapes_username_and_offers_logout() {
-        let current = CurrentUser {
-            id: 1,
-            username: "<b>alice</b>".into(),
-            can_log_out: true,
-        };
-        let body = home(current).await.0;
-        assert!(body.contains("&lt;b&gt;alice&lt;/b&gt;"));
-        assert!(!body.contains("<b>alice"));
-        assert!(body.contains(r#"action="/logout""#));
     }
 
     #[tokio::test]

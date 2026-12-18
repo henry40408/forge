@@ -1,0 +1,311 @@
+use crate::html::{self, escape, fallback_icon, feed_display_name, time_element};
+use crate::store::subscriptions::Subscription;
+use axum::response::Html;
+
+const NO_TIME: &str = "—";
+
+pub struct SubscriptionRow {
+    pub subscription: Subscription,
+    pub favicon_version: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImportSummary {
+    pub imported: u32,
+    pub skipped: u32,
+}
+
+#[derive(Default)]
+pub struct Messages<'a> {
+    pub import_summary: Option<ImportSummary>,
+    pub subscribe_error: Option<&'a str>,
+    pub subscribe_url: &'a str,
+    pub import_error: Option<&'a str>,
+}
+
+pub fn display_name(subscription: &Subscription) -> String {
+    feed_display_name(&subscription.title, &subscription.feed_url)
+}
+
+pub fn manage_page(
+    can_log_out: bool,
+    rows: &[SubscriptionRow],
+    messages: &Messages,
+) -> Html<String> {
+    let notice = messages
+        .import_summary
+        .map(import_notice)
+        .unwrap_or_default();
+    let subscribe_error = alert(messages.subscribe_error);
+    let subscribe_form = subscribe_form(messages.subscribe_url);
+    let import_error = alert(messages.import_error);
+    let list = subscription_list(rows);
+    let body = format!(
+        r#"<h1>管理訂閱</h1>{notice}<h2>訂閱</h2>{subscribe_error}{subscribe_form}<h2>OPML</h2>{import_error}{IMPORT_FORM}<p><a href="/subscriptions/export" download="subscriptions.opml">匯出 OPML</a></p><h2>訂閱清單</h2>{list}"#
+    );
+    html::page("管理訂閱", can_log_out, &body)
+}
+
+pub fn unsubscribe_page(can_log_out: bool, row: &SubscriptionRow) -> Html<String> {
+    let subscription = &row.subscription;
+    let name = escape(&display_name(subscription));
+    let icon = icon(row);
+    let feed_url = escape(&subscription.feed_url);
+    let action = format!("/subscriptions/{}/delete", subscription.feed_id);
+    let body = format!(
+        r#"<h1>取消訂閱</h1><p>{icon}<strong>{name}</strong></p><p class="feed-url">{feed_url}</p><p>取消後，這個網站的文章會從你的列表消失。</p><form method="post" action="{action}"><button type="submit">取消訂閱</button></form><p><a href="/subscriptions">返回</a></p>"#
+    );
+    html::page("取消訂閱", can_log_out, &body)
+}
+
+const IMPORT_FORM: &str = r#"<form method="post" action="/subscriptions/import" enctype="multipart/form-data"><label>OPML 檔<input type="file" name="file" accept=".opml,.xml,text/x-opml,application/xml" required></label><button type="submit">匯入</button></form>"#;
+
+fn subscribe_form(url: &str) -> String {
+    let url = escape(url);
+    format!(
+        r#"<form method="post" action="/subscriptions"><label>Feed 網址<input type="url" name="url" required value="{url}" placeholder="https://example.com/feed.xml"></label><button type="submit">訂閱</button></form>"#
+    )
+}
+
+fn alert(message: Option<&str>) -> String {
+    match message {
+        Some(message) => format!(r#"<p role="alert">{}</p>"#, escape(message)),
+        None => String::new(),
+    }
+}
+
+fn import_notice(summary: ImportSummary) -> String {
+    let skipped = match summary.skipped {
+        0 => String::new(),
+        count => format!("，略過 {count} 個（網址無效、檔案內重複或已經訂閱）"),
+    };
+    format!(
+        r#"<p role="status">已匯入 {} 個訂閱{skipped}。</p>"#,
+        summary.imported
+    )
+}
+
+fn subscription_list(rows: &[SubscriptionRow]) -> String {
+    if rows.is_empty() {
+        return "<p>還沒有任何訂閱。</p>".to_owned();
+    }
+    let items: String = rows.iter().map(list_item).collect();
+    format!(r#"<ul class="list">{items}</ul>"#)
+}
+
+fn list_item(row: &SubscriptionRow) -> String {
+    let subscription = &row.subscription;
+    let icon = icon(row);
+    let name = escape(&display_name(subscription));
+    let site_url = escape(&subscription.site_url);
+    let feed_url = escape(&subscription.feed_url);
+    let status = status(subscription);
+    let updated = updated_at(subscription.updated_at);
+    let feed_id = subscription.feed_id;
+    format!(
+        r#"<li><div>{icon}<a href="{site_url}">{name}</a></div><div class="feed-url">{feed_url}</div><div class="meta">{status} · 最後更新：{updated}</div><div><a href="/subscriptions/{feed_id}/delete">取消訂閱</a></div></li>"#
+    )
+}
+
+fn icon(row: &SubscriptionRow) -> String {
+    match row.favicon_version {
+        Some(version) => format!(
+            r#"<img class="icon" src="/favicons/{}?v={version}" alt="" width="16" height="16">"#,
+            row.subscription.feed_id
+        ),
+        None => fallback_icon(&display_name(&row.subscription)),
+    }
+}
+
+fn status(subscription: &Subscription) -> String {
+    match subscription.fetch_status.as_str() {
+        "ok" => "正常".to_owned(),
+        "failed" => failure(subscription.fetch_error.as_deref()),
+        _ => "等待第一次抓取".to_owned(),
+    }
+}
+
+fn failure(reason: Option<&str>) -> String {
+    let text = match reason {
+        Some(reason) => format!("失敗：{}", escape(reason)),
+        None => "失敗".to_owned(),
+    };
+    format!(r#"<span class="failed">{text}</span>"#)
+}
+
+fn updated_at(timestamp: Option<i64>) -> String {
+    timestamp.map_or_else(|| NO_TIME.to_owned(), time_element)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn subscription(feed_id: i64, status: &str, error: Option<&str>) -> Subscription {
+        Subscription {
+            feed_id,
+            feed_url: format!("https://feed{feed_id}.example/rss"),
+            title: format!("Title {feed_id}"),
+            site_url: format!("https://site{feed_id}.example/"),
+            fetch_status: status.to_owned(),
+            fetch_error: error.map(str::to_owned),
+            updated_at: None,
+        }
+    }
+
+    fn row(feed_id: i64, status: &str, error: Option<&str>) -> SubscriptionRow {
+        SubscriptionRow {
+            subscription: subscription(feed_id, status, error),
+            favicon_version: None,
+        }
+    }
+
+    fn render(rows: &[SubscriptionRow], messages: &Messages) -> String {
+        manage_page(true, rows, messages).0
+    }
+
+    #[test]
+    fn missing_update_time_is_a_dash() {
+        assert_eq!(updated_at(None), "—");
+    }
+
+    #[test]
+    fn list_item_marks_update_time_for_local_conversion() {
+        let mut updated = row(1, "ok", None);
+        updated.subscription.updated_at = Some(1_700_000_000);
+        let html = render(&[updated], &Messages::default());
+        assert!(html.contains(
+            r#"正常 · 最後更新：<time datetime="2023-11-14T22:13:20Z">2023-11-14 22:13 UTC</time>"#
+        ));
+    }
+
+    #[test]
+    fn list_item_shows_three_fetch_states() {
+        let rows = [
+            row(1, "ok", None),
+            row(2, "failed", Some("伺服器回應 HTTP 503")),
+            row(3, "pending", None),
+        ];
+        let html = render(&rows, &Messages::default());
+        assert!(html.contains("正常 · 最後更新：—"));
+        assert!(html.contains(r#"<span class="failed">失敗：伺服器回應 HTTP 503</span>"#));
+        assert!(html.contains("等待第一次抓取 · 最後更新：—"));
+        assert!(html.contains(r#"<a href="/subscriptions/2/delete">取消訂閱</a>"#));
+    }
+
+    #[test]
+    fn remote_strings_are_escaped() {
+        let mut hostile = row(1, "failed", Some("<script>alert(1)</script>"));
+        hostile.subscription.title = r#"<img src=x onerror="y">"#.to_owned();
+        hostile.subscription.feed_url = r#"https://e.example/"><b>"#.to_owned();
+        hostile.subscription.site_url = r#"https://s.example/"><i>"#.to_owned();
+        let html = render(&[hostile], &Messages::default());
+        for raw in ["<script>", "<img src=x", "\"><b>", "\"><i>"] {
+            assert!(!html.contains(raw), "{raw}");
+        }
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    }
+
+    #[test]
+    fn favicon_is_linked_when_present_else_first_letter() {
+        let mut with_icon = row(7, "ok", None);
+        with_icon.favicon_version = Some(42);
+        let html = render(&[with_icon, row(8, "ok", None)], &Messages::default());
+        assert!(html.contains(
+            r#"<img class="icon" src="/favicons/7?v=42" alt="" width="16" height="16">"#
+        ));
+        assert!(html.contains(r#"<span class="icon" aria-hidden="true">T</span>"#));
+        assert!(!html.contains("data:"));
+    }
+
+    #[test]
+    fn empty_title_falls_back_to_feed_url() {
+        let mut untitled = row(1, "pending", None);
+        untitled.subscription.title = "  ".to_owned();
+        let html = render(&[untitled], &Messages::default());
+        assert!(html.contains(r#">https://feed1.example/rss</a>"#));
+        assert!(html.contains(r#"<span class="icon" aria-hidden="true">h</span>"#));
+    }
+
+    #[test]
+    fn empty_list_shows_guidance() {
+        let html = render(&[], &Messages::default());
+        assert!(html.contains("<p>還沒有任何訂閱。</p>"));
+        assert!(!html.contains(r#"<ul class="list">"#));
+    }
+
+    #[test]
+    fn subscribe_error_keeps_escaped_input() {
+        let messages = Messages {
+            subscribe_error: Some("不是 RSS 或 Atom feed"),
+            subscribe_url: r#"x"><script>"#,
+            ..Messages::default()
+        };
+        let html = render(&[], &messages);
+        assert!(html.contains(r#"<h2>訂閱</h2><p role="alert">不是 RSS 或 Atom feed</p><form"#));
+        assert!(html.contains(r#"value="x&quot;&gt;&lt;script&gt;""#));
+        assert!(!html.contains("<script>"));
+    }
+
+    #[test]
+    fn import_error_is_shown_above_the_import_form() {
+        let messages = Messages {
+            import_error: Some("OPML 不得包含 DTD"),
+            ..Messages::default()
+        };
+        let html = render(&[], &messages);
+        assert!(html.contains(r#"<h2>OPML</h2><p role="alert">OPML 不得包含 DTD</p><form"#));
+    }
+
+    #[test]
+    fn import_notice_reports_counts() {
+        let summary = ImportSummary {
+            imported: 4,
+            skipped: 3,
+        };
+        let messages = Messages {
+            import_summary: Some(summary),
+            ..Messages::default()
+        };
+        let html = render(&[], &messages);
+        assert!(html.contains(
+            r#"<p role="status">已匯入 4 個訂閱，略過 3 個（網址無效、檔案內重複或已經訂閱）。</p>"#
+        ));
+        let clean = ImportSummary {
+            imported: 2,
+            skipped: 0,
+        };
+        assert_eq!(
+            import_notice(clean),
+            r#"<p role="status">已匯入 2 個訂閱。</p>"#
+        );
+    }
+
+    #[test]
+    fn manage_page_forms_post_to_same_origin_routes() {
+        let html = render(&[], &Messages::default());
+        assert!(html.contains(r#"<form method="post" action="/subscriptions">"#));
+        assert!(html.contains(
+            r#"<form method="post" action="/subscriptions/import" enctype="multipart/form-data">"#
+        ));
+        assert!(html.contains(
+            r#"<a href="/subscriptions/export" download="subscriptions.opml">匯出 OPML</a>"#
+        ));
+        assert!(html.contains(r#"<link rel="stylesheet" href="/style.css">"#));
+        for forbidden in ["<style", "style="] {
+            assert!(!html.contains(forbidden), "{forbidden}");
+        }
+        assert_eq!(html.matches("<script").count(), 1);
+        assert!(html.contains(r#"<script src="/local-time.js" defer></script>"#));
+    }
+
+    #[test]
+    fn unsubscribe_page_posts_to_delete_route() {
+        let html = unsubscribe_page(true, &row(5, "ok", None)).0;
+        assert!(html.contains(r#"<form method="post" action="/subscriptions/5/delete">"#));
+        assert!(html.contains("<strong>Title 5</strong>"));
+        assert!(html.contains(r#"<p class="feed-url">https://feed5.example/rss</p>"#));
+        assert!(html.contains("取消後，這個網站的文章會從你的列表消失。"));
+        assert!(html.contains(r#"<a href="/subscriptions">返回</a>"#));
+    }
+}
