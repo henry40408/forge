@@ -12,6 +12,9 @@ tower = { version = "0.5.3", default-features = false }
 auth = { path = "packages/auth" }
 db-migrate = { path = "packages/db-migrate" }
 
+[profile.release]
+strip = true
+
 [profile.dev]
 debug = "line-tables-only"
 
