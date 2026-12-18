@@ -28,7 +28,7 @@ pub fn home_page(username: &str, can_log_out: bool) -> Html<String> {
         escape(username),
         logout_form(can_log_out)
     );
-    page("reader", &body)
+    page("feed-reader", &body)
 }
 
 #[cfg(test)]

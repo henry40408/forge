@@ -198,6 +198,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
 
 [[package]]
+name = "feed-reader"
+version = "0.1.0"
+dependencies = [
+ "auth",
+ "axum",
+ "db-migrate",
+ "tokio",
+ "tower",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -449,17 +460,6 @@ name = "r-efi"
 version = "7.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
-
-[[package]]
-name = "reader"
-version = "0.1.0"
-dependencies = [
- "auth",
- "axum",
- "db-migrate",
- "tokio",
- "tower",
-]
 
 [[package]]
 name = "rusqlite"

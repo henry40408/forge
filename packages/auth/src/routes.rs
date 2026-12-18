@@ -978,7 +978,7 @@ mod tests {
         let app = TestApp::new(None);
         for origin in ["https://evil.example", "http://evil.example", "null"] {
             let builder = post_request("/logout")
-                .header(HOST, "reader.test")
+                .header(HOST, "app.test")
                 .header(ORIGIN, origin);
             let reply = app.send(builder, "").await;
             assert_eq!(reply.status, StatusCode::FORBIDDEN, "origin {origin}");
@@ -998,9 +998,9 @@ mod tests {
     #[tokio::test]
     async fn origin_matching_host_is_allowed_without_fetch_metadata() {
         let app = TestApp::new(None);
-        for origin in ["http://reader.test", "https://reader.test"] {
+        for origin in ["http://app.test", "https://app.test"] {
             let builder = post_request("/logout")
-                .header(HOST, "reader.test")
+                .header(HOST, "app.test")
                 .header(ORIGIN, origin);
             let reply = app.send(builder, "").await;
             assert_redirect(&reply, "/login");
