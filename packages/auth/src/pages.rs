@@ -1,4 +1,6 @@
-use axum::response::Html;
+use crate::PAGE_CSP;
+use axum::http::header::CONTENT_SECURITY_POLICY;
+use axum::response::{Html, IntoResponse, Response};
 
 fn escape(text: &str) -> String {
     text.replace('&', "&amp;")
@@ -8,10 +10,14 @@ fn escape(text: &str) -> String {
         .replace('\'', "&#39;")
 }
 
+pub fn secured(page: Html<String>) -> Response {
+    ([(CONTENT_SECURITY_POLICY, PAGE_CSP)], page).into_response()
+}
+
 fn page(title: &str, body: &str) -> Html<String> {
     let title = escape(title);
     Html(format!(
-        r#"<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{title}</title></head><body>{body}</body></html>"#
+        r#"<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{title}</title><link rel="stylesheet" href="/style.css"></head><body>{body}</body></html>"#
     ))
 }
 

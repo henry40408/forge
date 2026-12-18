@@ -9,9 +9,11 @@ mod setup_code;
 mod users;
 
 pub use current_user::CurrentUser;
-pub use routes::Auth;
+pub use routes::{Auth, require_same_origin};
 
 pub const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_users_and_sessions.sql")];
+
+pub const PAGE_CSP: &str = "default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 
 #[cfg(test)]
 mod tests {

@@ -137,7 +137,7 @@ impl IntoResponse for ServerError {
     }
 }
 
-async fn require_same_origin(request: Request, next: Next) -> Response {
+pub async fn require_same_origin(request: Request, next: Next) -> Response {
     if is_same_origin(request.headers()) {
         next.run(request).await
     } else {
@@ -329,7 +329,7 @@ async fn setup_form(
     if !setup_is_open(&state)? {
         return Ok(not_found());
     }
-    Ok(pages::setup_page(None).into_response())
+    Ok(pages::secured(pages::setup_page(None)))
 }
 
 async fn setup_submit(
@@ -345,7 +345,7 @@ async fn setup_submit(
         return Ok(not_found());
     }
     let Some(credentials) = setup_credentials(&state, &fields) else {
-        let page = pages::setup_page(Some(SETUP_FAILED));
+        let page = pages::secured(pages::setup_page(Some(SETUP_FAILED)));
         return Ok((StatusCode::BAD_REQUEST, page).into_response());
     };
     let password_hash = hash_password(&state, credentials.password).await?;
@@ -364,7 +364,7 @@ async fn login_form(
     if current_identity(&state, &headers, peer)?.is_some() {
         return Ok(Redirect::to("/").into_response());
     }
-    Ok(pages::login_page(None).into_response())
+    Ok(pages::secured(pages::login_page(None)))
 }
 
 async fn login_submit(
@@ -376,7 +376,7 @@ async fn login_submit(
         password: field(&fields, "password").to_owned(),
     };
     let Some(user) = authenticate(&state, credentials).await? else {
-        let page = pages::login_page(Some(LOGIN_FAILED));
+        let page = pages::secured(pages::login_page(Some(LOGIN_FAILED)));
         return Ok((StatusCode::UNAUTHORIZED, page).into_response());
     };
     let token = start_session(&state, user.id)?;
@@ -395,11 +395,13 @@ async fn logout(State(state): State<Auth>, headers: HeaderMap) -> Result<Respons
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CurrentUser, MIGRATIONS};
+    use crate::{CurrentUser, MIGRATIONS, PAGE_CSP};
     use axum::body::{Body, to_bytes};
     use axum::extract::connect_info::MockConnectInfo;
     use axum::http::Request;
-    use axum::http::header::{CONTENT_TYPE, COOKIE, HOST, LOCATION, ORIGIN, SET_COOKIE};
+    use axum::http::header::{
+        CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, HOST, LOCATION, ORIGIN, SET_COOKIE,
+    };
     use axum::http::request::Builder;
     use axum::response::Html;
     use tower::ServiceExt;
@@ -620,12 +622,44 @@ mod tests {
         assert!(reply.body.contains("/logout"));
     }
 
+    fn assert_secured_page(reply: &Reply) {
+        assert_eq!(reply.header(CONTENT_SECURITY_POLICY), Some(PAGE_CSP));
+        assert!(
+            reply
+                .body
+                .contains(r#"<link rel="stylesheet" href="/style.css">"#)
+        );
+        assert!(!reply.body.contains("<style"));
+        assert!(!reply.body.contains("style="));
+    }
+
     #[tokio::test]
     async fn setup_form_is_shown_while_no_users_exist() {
         let app = TestApp::awaiting_setup();
         let reply = app.send(get_request("/setup"), "").await;
         assert_eq!(reply.status, StatusCode::OK);
         assert!(reply.body.contains(r#"name="setup_code""#));
+        assert_secured_page(&reply);
+    }
+
+    #[tokio::test]
+    async fn setup_error_rerender_is_secured() {
+        let app = TestApp::awaiting_setup();
+        let body = setup_body("alice", "secret", "different", SETUP_CODE);
+        let reply = app.send(post_request("/setup"), &body).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+        assert!(reply.body.contains(SETUP_FAILED));
+        assert_secured_page(&reply);
+    }
+
+    #[tokio::test]
+    async fn setup_submit_is_still_guarded_by_same_origin() {
+        let app = TestApp::awaiting_setup();
+        let body = setup_body("alice", "secret", "secret", SETUP_CODE);
+        let builder = post_request("/setup").header("sec-fetch-site", "cross-site");
+        let reply = app.send(builder, &body).await;
+        assert_eq!(reply.status, StatusCode::FORBIDDEN);
+        assert_eq!(app.user_count(), 0);
     }
 
     #[tokio::test]
@@ -728,6 +762,19 @@ mod tests {
         let reply = app.send(get_request("/login"), "").await;
         assert_eq!(reply.status, StatusCode::OK);
         assert!(reply.body.contains(r#"action="/login""#));
+        assert_secured_page(&reply);
+    }
+
+    #[tokio::test]
+    async fn login_error_rerender_is_secured() {
+        let app = TestApp::new(None);
+        app.add_user_with_password("alice", "secret");
+        let reply = app
+            .send(post_request("/login"), &login_body("alice", "wrong"))
+            .await;
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+        assert!(reply.body.contains(LOGIN_FAILED));
+        assert_secured_page(&reply);
     }
 
     #[tokio::test]

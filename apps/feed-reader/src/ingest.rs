@@ -1,0 +1,352 @@
+use crate::feed::{self, FeedError, ParsedEntry, ParsedFeed};
+use crate::net::{Conditional, FEED_LIMIT, FetchError, Fetched, Fetcher};
+use crate::store::articles::{self, NewArticle};
+use crate::store::feeds::{self, FeedFields};
+use rusqlite::{Connection, Transaction};
+use url::Url;
+
+const OK: &str = "ok";
+const FAILED: &str = "failed";
+const FUTURE_TOLERANCE: i64 = 24 * 60 * 60;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeedToFetch {
+    pub id: i64,
+    pub url: String,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum FetchOutcome {
+    NotModified,
+    Parsed {
+        feed: Box<ParsedFeed>,
+        etag: Option<String>,
+        last_modified: Option<String>,
+    },
+    Failed(FetchError),
+}
+
+pub struct SaveOutcome<'a> {
+    pub feed_id: i64,
+    pub feed_url: &'a str,
+    pub outcome: FetchOutcome,
+    pub now: i64,
+}
+
+pub fn fetch_feed(fetcher: &Fetcher, feed: &FeedToFetch) -> FetchOutcome {
+    let Ok(url) = Url::parse(&feed.url) else {
+        return FetchOutcome::Failed(FetchError::Connect);
+    };
+    let conditional = Conditional {
+        etag: feed.etag.clone(),
+        last_modified: feed.last_modified.clone(),
+    };
+    match fetcher.get(&url, &conditional, FEED_LIMIT) {
+        Ok(Fetched::NotModified) => FetchOutcome::NotModified,
+        Ok(Fetched::Body {
+            bytes,
+            etag,
+            last_modified,
+            ..
+        }) => parse_body(&bytes, &url, etag, last_modified),
+        Err(error) => FetchOutcome::Failed(error),
+    }
+}
+
+fn parse_body(
+    bytes: &[u8],
+    base: &Url,
+    etag: Option<String>,
+    last_modified: Option<String>,
+) -> FetchOutcome {
+    match feed::parse_feed(bytes, base) {
+        Ok(feed) => FetchOutcome::Parsed {
+            feed: Box::new(feed),
+            etag,
+            last_modified,
+        },
+        Err(FeedError::NotFeed) => FetchOutcome::Failed(FetchError::NotFeed),
+        Err(FeedError::InvalidXml) => FetchOutcome::Failed(FetchError::InvalidXml),
+    }
+}
+
+pub fn save_outcome(tx: &Transaction, save: &SaveOutcome<'_>) -> rusqlite::Result<()> {
+    if feeds::matches(tx, save.feed_id, save.feed_url)? {
+        apply_outcome(tx, save)?;
+    }
+    Ok(())
+}
+
+fn apply_outcome(tx: &Connection, save: &SaveOutcome<'_>) -> rusqlite::Result<()> {
+    match &save.outcome {
+        FetchOutcome::NotModified => {
+            feeds::set_fetch_result(tx, save.feed_id, OK, None)?;
+            Ok(())
+        }
+        FetchOutcome::Failed(error) => {
+            let reason = error.to_string();
+            feeds::set_fetch_result(tx, save.feed_id, FAILED, Some(&reason))?;
+            Ok(())
+        }
+        FetchOutcome::Parsed {
+            feed,
+            etag,
+            last_modified,
+        } => {
+            let fields = FeedFields {
+                url: save.feed_url,
+                title: &feed.title,
+                site_url: feed.site_url.as_str(),
+                icon_url: feed.icon_url.as_ref().map(Url::as_str),
+                etag: etag.as_deref(),
+                last_modified: last_modified.as_deref(),
+            };
+            save_parsed(tx, save, &fields, &feed.entries)
+        }
+    }
+}
+
+fn save_parsed(
+    tx: &Connection,
+    save: &SaveOutcome<'_>,
+    fields: &FeedFields,
+    entries: &[ParsedEntry],
+) -> rusqlite::Result<()> {
+    feeds::update_metadata(tx, save.feed_id, fields)?;
+    feeds::set_fetch_result(tx, save.feed_id, OK, None)?;
+    if insert_entries(tx, save.feed_id, entries, save.now)? {
+        feeds::touch_updated_at(tx, save.feed_id, save.now)?;
+    }
+    Ok(())
+}
+
+fn insert_entries(
+    tx: &Connection,
+    feed_id: i64,
+    entries: &[ParsedEntry],
+    now: i64,
+) -> rusqlite::Result<bool> {
+    let mut inserted = false;
+    for entry in entries {
+        let article = new_article(entry, now);
+        inserted |= articles::insert_new(tx, feed_id, &article)?;
+    }
+    Ok(inserted)
+}
+
+fn new_article(entry: &ParsedEntry, now: i64) -> NewArticle<'_> {
+    NewArticle {
+        dedup_key: &entry.key,
+        title: entry.title.as_deref().unwrap_or_default(),
+        url: entry.link.as_ref().map(Url::as_str),
+        published_at: published_at(entry.published, now),
+        content: entry.content.as_deref().unwrap_or_default(),
+    }
+}
+
+fn published_at(published: Option<i64>, now: i64) -> i64 {
+    match published {
+        Some(time) if time <= now + FUTURE_TOLERANCE => time,
+        _ => now,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::test_server::{TestServer, response};
+    use crate::store::test_support::{add_feed, open};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const NOW: i64 = 1_700_000_000;
+    const ETAG: &str = "\"v1\"";
+    const RSS: &str = r#"<?xml version="1.0"?><rss version="2.0"><channel><title>Example</title><link>https://example.com/</link><item><guid>a</guid><title>First</title><link>https://example.com/a</link><pubDate>Tue, 01 Nov 2022 10:00:00 +0000</pubDate><description>one</description></item><item><guid>b</guid><title>Second</title><link>https://example.com/b</link><pubDate>Wed, 02 Nov 2022 10:00:00 +0000</pubDate><description>two</description></item></channel></rss>"#;
+
+    fn feed_url(server: &TestServer) -> String {
+        server.url("/feed.xml").to_string()
+    }
+
+    fn to_fetch(id: i64, url: &str, etag: Option<&str>) -> FeedToFetch {
+        FeedToFetch {
+            id,
+            url: url.to_owned(),
+            etag: etag.map(str::to_owned),
+            last_modified: None,
+        }
+    }
+
+    fn save(
+        conn: &mut Connection,
+        id: i64,
+        url: &str,
+        outcome: FetchOutcome,
+    ) -> rusqlite::Result<()> {
+        let save = SaveOutcome {
+            feed_id: id,
+            feed_url: url,
+            outcome,
+            now: NOW,
+        };
+        commit_save(conn, &save)
+    }
+
+    fn commit_save(conn: &mut Connection, save: &SaveOutcome<'_>) -> rusqlite::Result<()> {
+        let tx = conn.transaction()?;
+        save_outcome(&tx, save)?;
+        tx.commit()
+    }
+
+    fn article_count(conn: &Connection) -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM articles", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    fn feed_state(conn: &Connection, id: i64) -> (String, Option<String>) {
+        conn.query_row(
+            "SELECT fetch_status, fetch_error FROM feeds WHERE id = ?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+    }
+
+    fn feed_title(conn: &Connection, id: i64) -> String {
+        conn.query_row("SELECT title FROM feeds WHERE id = ?1", [id], |row| {
+            row.get(0)
+        })
+        .unwrap()
+    }
+
+    fn updated_at(conn: &Connection, id: i64) -> Option<i64> {
+        conn.query_row("SELECT updated_at FROM feeds WHERE id = ?1", [id], |row| {
+            row.get(0)
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn new_feed_is_ingested() {
+        let server = TestServer::start(|_| response("200 OK", &[("ETag", ETAG)], RSS.as_bytes()));
+        let fetcher = server.fetcher();
+        let url = feed_url(&server);
+        let mut conn = open();
+        let id = add_feed(&conn, &url);
+        let outcome = fetch_feed(&fetcher, &to_fetch(id, &url, None));
+        save(&mut conn, id, &url, outcome).unwrap();
+        assert_eq!(article_count(&conn), 2);
+        assert_eq!(feed_state(&conn, id), ("ok".to_owned(), None));
+        assert_eq!(feed_title(&conn, id), "Example");
+        assert_eq!(updated_at(&conn, id), Some(NOW));
+    }
+
+    #[test]
+    fn not_modified_response_makes_no_writes() {
+        let server = TestServer::start(|request| {
+            if request.header("If-None-Match") == Some(ETAG) {
+                response("304 Not Modified", &[("ETag", ETAG)], b"")
+            } else {
+                response("200 OK", &[("ETag", ETAG)], RSS.as_bytes())
+            }
+        });
+        let fetcher = server.fetcher();
+        let url = feed_url(&server);
+        let mut conn = open();
+        let id = add_feed(&conn, &url);
+        let first = fetch_feed(&fetcher, &to_fetch(id, &url, None));
+        save(&mut conn, id, &url, first).unwrap();
+        let before = conn.total_changes();
+        let second = fetch_feed(&fetcher, &to_fetch(id, &url, Some(ETAG)));
+        assert_eq!(second, FetchOutcome::NotModified);
+        save(&mut conn, id, &url, second).unwrap();
+        assert_eq!(conn.total_changes(), before);
+    }
+
+    #[test]
+    fn repeated_entries_are_not_inserted_twice() {
+        let server = TestServer::start(|_| response("200 OK", &[], RSS.as_bytes()));
+        let fetcher = server.fetcher();
+        let url = feed_url(&server);
+        let mut conn = open();
+        let id = add_feed(&conn, &url);
+        for now in [NOW, NOW + 60] {
+            let outcome = fetch_feed(&fetcher, &to_fetch(id, &url, None));
+            let save = SaveOutcome {
+                feed_id: id,
+                feed_url: &url,
+                outcome,
+                now,
+            };
+            commit_save(&mut conn, &save).unwrap();
+        }
+        assert_eq!(article_count(&conn), 2);
+        assert_eq!(updated_at(&conn, id), Some(NOW));
+    }
+
+    #[test]
+    fn failed_fetch_keeps_articles_and_records_reason_once() {
+        let failing = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&failing);
+        let server = TestServer::start(move |_| {
+            if flag.load(Ordering::SeqCst) {
+                response("500 Internal Server Error", &[], b"")
+            } else {
+                response("200 OK", &[], RSS.as_bytes())
+            }
+        });
+        let fetcher = server.fetcher();
+        let url = feed_url(&server);
+        let mut conn = open();
+        let id = add_feed(&conn, &url);
+        let first = fetch_feed(&fetcher, &to_fetch(id, &url, None));
+        save(&mut conn, id, &url, first).unwrap();
+        failing.store(true, Ordering::SeqCst);
+        let failure = fetch_feed(&fetcher, &to_fetch(id, &url, None));
+        assert_eq!(failure, FetchOutcome::Failed(FetchError::Status(500)));
+        save(&mut conn, id, &url, failure).unwrap();
+        assert_eq!(article_count(&conn), 2);
+        assert_eq!(
+            feed_state(&conn, id),
+            ("failed".to_owned(), Some("伺服器回應 HTTP 500".to_owned()))
+        );
+        let before = conn.total_changes();
+        let again = fetch_feed(&fetcher, &to_fetch(id, &url, None));
+        save(&mut conn, id, &url, again).unwrap();
+        assert_eq!(conn.total_changes(), before);
+    }
+
+    #[test]
+    fn feed_deleted_between_fetch_and_save_writes_nothing() {
+        let server = TestServer::start(|_| response("200 OK", &[], RSS.as_bytes()));
+        let fetcher = server.fetcher();
+        let url = feed_url(&server);
+        let mut conn = open();
+        let id = add_feed(&conn, &url);
+        let outcome = fetch_feed(&fetcher, &to_fetch(id, &url, None));
+        conn.execute("DELETE FROM feeds WHERE id = ?1", [id])
+            .unwrap();
+        let resubscribed = add_feed(&conn, &url);
+        let before = conn.total_changes();
+        save(&mut conn, id, &url, outcome).unwrap();
+        assert_eq!(conn.total_changes(), before);
+        assert_ne!(resubscribed, id);
+        assert_eq!(article_count(&conn), 0);
+        assert_eq!(
+            feed_state(&conn, resubscribed),
+            ("pending".to_owned(), None)
+        );
+    }
+
+    #[test]
+    fn missing_or_future_dates_fall_back_to_fetch_time() {
+        assert_eq!(published_at(None, NOW), NOW);
+        assert_eq!(published_at(Some(NOW + 2 * FUTURE_TOLERANCE), NOW), NOW);
+        assert_eq!(
+            published_at(Some(NOW + FUTURE_TOLERANCE), NOW),
+            NOW + FUTURE_TOLERANCE
+        );
+        assert_eq!(published_at(Some(NOW - 1), NOW), NOW - 1);
+    }
+}

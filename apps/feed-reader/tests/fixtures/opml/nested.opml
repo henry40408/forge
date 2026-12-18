@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <head>
+    <title>Subscriptions</title>
+  </head>
+  <body>
+    <outline text="Tech">
+      <outline text="Programming">
+        <outline type="rss" text="Deep Feed" xmlUrl="https://deep.example/feed.xml" htmlUrl="https://deep.example/"/>
+      </outline>
+      <outline type="rss" title="Mid Feed" text="ignored" xmlUrl="https://mid.example/rss" htmlUrl="https://mid.example"/>
+    </outline>
+    <outline type="rss" xmlUrl="https://top.example/atom.xml"/>
+  </body>
+</opml>
