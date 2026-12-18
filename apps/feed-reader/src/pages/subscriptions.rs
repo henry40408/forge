@@ -63,7 +63,7 @@ const IMPORT_FORM: &str = r#"<form method="post" action="/subscriptions/import" 
 fn subscribe_form(url: &str) -> String {
     let url = escape(url);
     format!(
-        r#"<form method="post" action="/subscriptions"><label>Feed 網址<input type="url" name="url" required value="{url}" placeholder="https://example.com/feed.xml"></label><button type="submit">訂閱</button></form>"#
+        r#"<form method="post" action="/subscriptions"><label>網站或 feed 網址<input type="text" inputmode="url" autocapitalize="off" autocorrect="off" spellcheck="false" aria-describedby="url-help" name="url" required value="{url}" placeholder="https://example.com"></label><p class="meta" id="url-help">貼上網站網址或 feed 網址都可以。貼的是網站網址時，會從頁面找出第一個 RSS 或 Atom feed。</p><button type="submit">訂閱</button></form>"#
     )
 }
 
@@ -235,6 +235,16 @@ mod tests {
     }
 
     #[test]
+    fn subscribe_form_accepts_site_urls_without_a_scheme() {
+        let html = render(&[], &Messages::default());
+        assert!(html.contains("<label>網站或 feed 網址<input"));
+        assert!(html.contains(r#"type="text" inputmode="url" autocapitalize="off" autocorrect="off" spellcheck="false" aria-describedby="url-help" name="url""#));
+        assert!(html.contains(r#"<p class="meta" id="url-help">"#));
+        assert!(!html.contains(r#"type="url""#));
+        assert!(html.contains("貼上網站網址或 feed 網址都可以"));
+    }
+
+    #[test]
     fn subscribe_error_keeps_escaped_input() {
         let messages = Messages {
             subscribe_error: Some("不是 RSS 或 Atom feed"),
@@ -291,12 +301,12 @@ mod tests {
         assert!(html.contains(
             r#"<a href="/subscriptions/export" download="subscriptions.opml">匯出 OPML</a>"#
         ));
-        assert!(html.contains(r#"<link rel="stylesheet" href="/style.css">"#));
+        assert!(html.contains(r#"<link rel="stylesheet" href="/style.css?v="#));
         for forbidden in ["<style", "style="] {
             assert!(!html.contains(forbidden), "{forbidden}");
         }
         assert_eq!(html.matches("<script").count(), 1);
-        assert!(html.contains(r#"<script src="/local-time.js" defer></script>"#));
+        assert!(html.contains(r#"<script src="/local-time.js?v="#));
     }
 
     #[test]

@@ -2,6 +2,7 @@ mod articles;
 mod assets;
 mod favicons;
 mod images;
+mod sites;
 mod subscriptions;
 
 use crate::state::AppState;
@@ -20,6 +21,7 @@ pub fn router(state: AppState) -> Router {
     let auth = state.auth.clone();
     Router::new()
         .merge(articles::router())
+        .merge(sites::router())
         .merge(subscriptions::router())
         .merge(favicons::router())
         .merge(images::router())
@@ -55,6 +57,7 @@ fn set_default(response: &mut Response, name: HeaderName, value: &'static str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::assets::{local_time_href, style_href};
     use crate::net::Fetcher;
     use crate::worker;
     use axum::body::Body;
@@ -140,22 +143,28 @@ mod tests {
 
     #[tokio::test]
     async fn stylesheet_carries_no_html_csp() {
-        let response = send(test_router(), get_request("/style.css")).await;
+        let response = send(test_router(), get_request(&style_href())).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()[CONTENT_TYPE], "text/css; charset=utf-8");
-        assert_eq!(response.headers()[CACHE_CONTROL], "public, max-age=3600");
+        assert_eq!(
+            response.headers()[CACHE_CONTROL],
+            "public, max-age=31536000, immutable"
+        );
         assert!(response.headers().get(CONTENT_SECURITY_POLICY).is_none());
     }
 
     #[tokio::test]
     async fn local_time_script_is_served_as_javascript_without_html_csp() {
-        let response = send(test_router(), get_request("/local-time.js")).await;
+        let response = send(test_router(), get_request(&local_time_href())).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
             response.headers()[CONTENT_TYPE],
             "text/javascript; charset=utf-8"
         );
-        assert_eq!(response.headers()[CACHE_CONTROL], "public, max-age=3600");
+        assert_eq!(
+            response.headers()[CACHE_CONTROL],
+            "public, max-age=31536000, immutable"
+        );
         assert!(response.headers().get(CONTENT_SECURITY_POLICY).is_none());
     }
 

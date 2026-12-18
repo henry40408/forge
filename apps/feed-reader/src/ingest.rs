@@ -55,7 +55,7 @@ pub fn fetch_feed(fetcher: &Fetcher, feed: &FeedToFetch) -> FetchOutcome {
     }
 }
 
-fn parse_body(
+pub(crate) fn parse_body(
     bytes: &[u8],
     base: &Url,
     etag: Option<String>,

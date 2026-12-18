@@ -1,6 +1,8 @@
 pub mod articles;
 pub mod favicons;
 pub mod feeds;
+pub mod read_marks;
+pub mod sites;
 pub mod subscriptions;
 
 #[cfg(test)]

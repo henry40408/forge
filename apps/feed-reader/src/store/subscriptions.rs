@@ -3,6 +3,8 @@ use rusqlite::{Connection, Transaction, params};
 const DELETE_SUBSCRIPTION_SQL: &str =
     "DELETE FROM subscriptions WHERE user_id = ?1 AND feed_id = ?2";
 
+const DELETE_READ_MARKS_SQL: &str = "DELETE FROM read_articles WHERE user_id = ?1 AND article_id IN (SELECT id FROM articles WHERE feed_id = ?2)";
+
 const DELETE_ORPHAN_FEED_SQL: &str = "DELETE FROM feeds WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM subscriptions WHERE feed_id = ?1)";
 
 const LIST_SQL: &str = "SELECT f.id, f.url, f.title, f.site_url, f.fetch_status, f.fetch_error, f.updated_at FROM subscriptions s JOIN feeds f ON f.id = s.feed_id WHERE s.user_id = ?1 ORDER BY f.title";
@@ -35,16 +37,9 @@ pub fn unsubscribe(tx: &Transaction, user_id: i64, feed_id: i64) -> rusqlite::Re
     if removed == 0 {
         return Ok(false);
     }
+    tx.execute(DELETE_READ_MARKS_SQL, params![user_id, feed_id])?;
     tx.execute(DELETE_ORPHAN_FEED_SQL, [feed_id])?;
     Ok(true)
-}
-
-pub fn has_any(conn: &Connection, user_id: i64) -> rusqlite::Result<bool> {
-    conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM subscriptions WHERE user_id = ?1)",
-        [user_id],
-        |row| row.get(0),
-    )
 }
 
 pub fn list_for_user(conn: &Connection, user_id: i64) -> rusqlite::Result<Vec<Subscription>> {
@@ -66,7 +61,8 @@ pub fn list_for_user(conn: &Connection, user_id: i64) -> rusqlite::Result<Vec<Su
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::articles::{NewArticle, insert_new};
+    use crate::store::articles::{NewArticle, find_for_user, insert_new};
+    use crate::store::read_marks;
     use crate::store::test_support::{add_feed, add_user, open};
 
     fn count(conn: &Connection, table: &str) -> i64 {
@@ -74,6 +70,35 @@ mod tests {
             row.get(0)
         })
         .unwrap()
+    }
+
+    fn add_article(conn: &Connection, feed_id: i64) -> i64 {
+        let article = NewArticle {
+            dedup_key: "a",
+            title: "a",
+            url: None,
+            published_at: 1,
+            content: "",
+        };
+        insert_new(conn, feed_id, &article).unwrap();
+        conn.last_insert_rowid()
+    }
+
+    fn is_read(conn: &Connection, user_id: i64, article_id: i64) -> bool {
+        find_for_user(conn, user_id, article_id)
+            .unwrap()
+            .is_some_and(|article| article.is_read)
+    }
+
+    fn read_mark_owners(conn: &Connection) -> Vec<(i64, i64)> {
+        let mut statement = conn
+            .prepare("SELECT user_id, article_id FROM read_articles ORDER BY user_id, article_id")
+            .unwrap();
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
     }
 
     #[test]
@@ -86,17 +111,6 @@ mod tests {
         assert!(!subscribe(&conn, user, feed, 2).unwrap());
         assert_eq!(conn.total_changes(), before);
         assert_eq!(list_for_user(&conn, user).unwrap().len(), 1);
-    }
-
-    #[test]
-    fn has_any_is_true_only_for_users_with_a_subscription() {
-        let conn = open();
-        let alice = add_user(&conn, "alice");
-        let bob = add_user(&conn, "bob");
-        let feed = add_feed(&conn, "https://example.com/feed.xml");
-        subscribe(&conn, alice, feed, 1).unwrap();
-        assert!(has_any(&conn, alice).unwrap());
-        assert!(!has_any(&conn, bob).unwrap());
     }
 
     #[test]
@@ -162,5 +176,75 @@ mod tests {
         assert!(!unsubscribe(&tx, alice, feed).unwrap());
         tx.commit().unwrap();
         assert_eq!(count(&conn, "feeds"), 1);
+    }
+
+    #[test]
+    fn unsubscribe_removes_only_that_users_marks_for_that_feed() {
+        let mut conn = open();
+        let alice = add_user(&conn, "alice");
+        let bob = add_user(&conn, "bob");
+        let shared = add_feed(&conn, "https://example.com/shared.xml");
+        let other = add_feed(&conn, "https://example.com/other.xml");
+        for feed in [shared, other] {
+            subscribe(&conn, alice, feed, 1).unwrap();
+        }
+        subscribe(&conn, bob, shared, 1).unwrap();
+        let in_shared = add_article(&conn, shared);
+        let in_other = add_article(&conn, other);
+        for (user, article) in [(alice, in_shared), (alice, in_other), (bob, in_shared)] {
+            read_marks::mark(&conn, user, article).unwrap();
+        }
+        let tx = conn.transaction().unwrap();
+        assert!(unsubscribe(&tx, alice, shared).unwrap());
+        tx.commit().unwrap();
+        assert_eq!(
+            read_mark_owners(&conn),
+            [(alice, in_other), (bob, in_shared)]
+        );
+    }
+
+    #[test]
+    fn resubscribing_shows_articles_as_unread() {
+        let mut conn = open();
+        let alice = add_user(&conn, "alice");
+        let bob = add_user(&conn, "bob");
+        let feed = add_feed(&conn, "https://example.com/feed.xml");
+        subscribe(&conn, alice, feed, 1).unwrap();
+        subscribe(&conn, bob, feed, 1).unwrap();
+        let article = add_article(&conn, feed);
+        read_marks::mark(&conn, alice, article).unwrap();
+        let tx = conn.transaction().unwrap();
+        unsubscribe(&tx, alice, feed).unwrap();
+        tx.commit().unwrap();
+        subscribe(&conn, alice, feed, 2).unwrap();
+        assert!(!is_read(&conn, alice, article));
+    }
+
+    #[test]
+    fn abandoned_unsubscribe_keeps_marks() {
+        let mut conn = open();
+        let alice = add_user(&conn, "alice");
+        let feed = add_feed(&conn, "https://example.com/feed.xml");
+        subscribe(&conn, alice, feed, 1).unwrap();
+        let article = add_article(&conn, feed);
+        read_marks::mark(&conn, alice, article).unwrap();
+        let tx = conn.transaction().unwrap();
+        unsubscribe(&tx, alice, feed).unwrap();
+        drop(tx);
+        assert!(is_read(&conn, alice, article));
+    }
+
+    #[test]
+    fn last_unsubscribe_leaves_no_read_marks() {
+        let mut conn = open();
+        let alice = add_user(&conn, "alice");
+        let feed = add_feed(&conn, "https://example.com/feed.xml");
+        subscribe(&conn, alice, feed, 1).unwrap();
+        let article = add_article(&conn, feed);
+        read_marks::mark(&conn, alice, article).unwrap();
+        let tx = conn.transaction().unwrap();
+        unsubscribe(&tx, alice, feed).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(count(&conn, "read_articles"), 0);
     }
 }

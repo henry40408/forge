@@ -1,5 +1,6 @@
-use crate::ingest::{self, FeedToFetch, FetchOutcome, SaveOutcome};
-use crate::net::{FetchError, Fetcher};
+use crate::discover::{self, Resolved};
+use crate::ingest::{self, FetchOutcome, SaveOutcome};
+use crate::net::Fetcher;
 use crate::opml::{self, OpmlEntry, OpmlError};
 use crate::pages::subscriptions::{
     ImportSummary, Messages, SubscriptionRow, display_name, manage_page, unsubscribe_page,
@@ -173,11 +174,22 @@ async fn try_subscribe(
     if is_subscribed_to(&state.lock_db(), user_id, url.as_str())? {
         return Ok(SubscribeOutcome::Rejected(ALREADY_SUBSCRIBED.to_owned()));
     }
-    let outcome = fetch_for_subscription(state.fetcher.clone(), &url).await?;
-    if let Some(reason) = failure_reason(&outcome) {
-        return Ok(SubscribeOutcome::Rejected(reason));
+    match resolve_feed(state.fetcher.clone(), url).await? {
+        Resolved::Rejected(error) => Ok(SubscribeOutcome::Rejected(error.to_string())),
+        Resolved::Feed { url, outcome } => subscribe_to(state, user_id, &url, outcome),
     }
-    store_subscription(&mut state.lock_db(), user_id, &url, outcome)?;
+}
+
+fn subscribe_to(
+    state: &AppState,
+    user_id: i64,
+    url: &Url,
+    outcome: FetchOutcome,
+) -> Result<SubscribeOutcome, ServerError> {
+    let newly_subscribed = store_subscription(&mut state.lock_db(), user_id, url, outcome)?;
+    if !newly_subscribed {
+        return Ok(SubscribeOutcome::Rejected(ALREADY_SUBSCRIBED.to_owned()));
+    }
     state.worker.wake();
     Ok(SubscribeOutcome::Subscribed)
 }
@@ -189,22 +201,8 @@ fn is_subscribed_to(conn: &Connection, user_id: i64, feed_url: &str) -> rusqlite
         .any(|subscription| subscription.feed_url == feed_url))
 }
 
-async fn fetch_for_subscription(fetcher: Fetcher, url: &Url) -> Result<FetchOutcome, JoinError> {
-    let feed = FeedToFetch {
-        id: 0,
-        url: url.to_string(),
-        etag: None,
-        last_modified: None,
-    };
-    tokio::task::spawn_blocking(move || ingest::fetch_feed(&fetcher, &feed)).await
-}
-
-fn failure_reason(outcome: &FetchOutcome) -> Option<String> {
-    match outcome {
-        FetchOutcome::Parsed { .. } => None,
-        FetchOutcome::Failed(error) => Some(error.to_string()),
-        FetchOutcome::NotModified => Some(FetchError::NotFeed.to_string()),
-    }
+async fn resolve_feed(fetcher: Fetcher, url: Url) -> Result<Resolved, JoinError> {
+    tokio::task::spawn_blocking(move || discover::resolve(&fetcher, &url)).await
 }
 
 fn store_subscription(
@@ -212,7 +210,7 @@ fn store_subscription(
     user_id: i64,
     url: &Url,
     outcome: FetchOutcome,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<bool> {
     let now = now();
     let (title, site_url) = names_for(url, &outcome);
     let new_feed = NewFeed {
@@ -221,15 +219,19 @@ fn store_subscription(
         site_url: &site_url,
     };
     let tx = conn.transaction()?;
-    let feed_id = add_feed_for(&tx, user_id, &new_feed, now)?.feed_id;
+    let added = add_feed_for(&tx, user_id, &new_feed, now)?;
+    if !added.newly_subscribed {
+        return Ok(false);
+    }
     let save = SaveOutcome {
-        feed_id,
+        feed_id: added.feed_id,
         feed_url: url.as_str(),
         outcome,
         now,
     };
     ingest::save_outcome(&tx, &save)?;
-    tx.commit()
+    tx.commit()?;
+    Ok(true)
 }
 
 fn names_for(url: &Url, outcome: &FetchOutcome) -> (String, String) {
@@ -596,6 +598,7 @@ mod tests {
     const MIB: usize = 1024 * 1024;
     const SLOW_FETCH: Duration = Duration::from_secs(10);
     const RSS: &str = r#"<?xml version="1.0"?><rss version="2.0"><channel><title>Example Feed</title><link>https://example.com/</link><item><guid>a</guid><title>First</title><pubDate>Tue, 01 Nov 2022 10:00:00 +0000</pubDate><description>one</description></item><item><guid>b</guid><title>Second</title><pubDate>Wed, 02 Nov 2022 10:00:00 +0000</pubDate><description>two</description></item></channel></rss>"#;
+    const RSS_LINK: &str = r#"<link rel="alternate" type="application/rss+xml" href="/feed.xml">"#;
     const NESTED_OPML: &str = r#"<?xml version="1.0"?><opml version="2.0"><body>
         <outline text="Tech"><outline text="Programming">
             <outline type="rss" text="Deep Feed" xmlUrl="https://deep.example/feed.xml" htmlUrl="https://deep.example/"/>
@@ -677,7 +680,7 @@ mod tests {
     }
 
     fn visible_articles(app: &App, user_id: i64) -> usize {
-        articles::list_for_user(&app.state.lock_db(), user_id, None, 50)
+        articles::latest_for_user(&app.state.lock_db(), user_id)
             .unwrap()
             .len()
     }
@@ -741,10 +744,129 @@ mod tests {
         app.add_user("alice");
         let url = server.url("/blog");
         let page = rejected_page(&app, subscribe_request("alice", url.as_str())).await;
-        assert!(page.contains(r#"<p role="alert">不是 RSS 或 Atom feed</p>"#));
+        assert!(page.contains(r#"<p role="alert">網頁裡找不到 RSS 或 Atom feed</p>"#));
         assert!(page.contains(&format!(r#"value="{url}""#)));
         assert_nothing_created(&app);
         assert!(app.wakes.try_recv().is_err());
+    }
+
+    fn site_with_feed_link(link: &str) -> TestServer {
+        let home = format!("<!DOCTYPE html><html><head>{link}</head><body>hi</body></html>");
+        TestServer::start(move |request| match request.path.as_str() {
+            "/" => response("200 OK", &[], home.as_bytes()),
+            "/feed.xml" => response("200 OK", &[], RSS.as_bytes()),
+            _ => response("404 Not Found", &[], b""),
+        })
+    }
+
+    fn feed_urls(app: &App) -> Vec<String> {
+        let conn = app.state.lock_db();
+        let mut statement = conn.prepare("SELECT url FROM feeds ORDER BY id").unwrap();
+        statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn pasting_a_site_address_subscribes_to_its_linked_feed() {
+        let server = site_with_feed_link(RSS_LINK);
+        let app = App::with_fetcher(server.fetcher());
+        let alice = app.add_user("alice");
+        let response = app
+            .send(subscribe_request("alice", server.url("/").as_str()))
+            .await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(location(&response), "/subscriptions");
+        assert_eq!(feed_urls(&app), [server.url("/feed.xml").to_string()]);
+        assert_eq!(visible_articles(&app, alice), 2);
+        assert_eq!(app.wakes.try_recv(), Ok(Wake::NewFeeds));
+        let page = text(app.send(get("alice", "/subscriptions")).await).await;
+        assert!(page.contains(">Example Feed</a>"));
+    }
+
+    #[tokio::test]
+    async fn pasting_the_site_address_again_after_discovery_is_a_duplicate() {
+        let server = site_with_feed_link(RSS_LINK);
+        let app = App::with_fetcher(server.fetcher());
+        app.add_user("alice");
+        let home = server.url("/");
+        app.send(subscribe_request("alice", home.as_str())).await;
+        assert!(app.wakes.try_recv().is_ok());
+        let changes_before = app.state.lock_db().total_changes();
+        let page = rejected_page(&app, subscribe_request("alice", home.as_str())).await;
+        assert!(page.contains("已經訂閱過這個 feed"));
+        assert_eq!(app.state.lock_db().total_changes(), changes_before);
+        assert_eq!(app.count("subscriptions"), 1);
+        assert!(app.wakes.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn discovered_feed_that_is_already_subscribed_is_rejected_and_changes_nothing() {
+        let server = site_with_feed_link(RSS_LINK);
+        let app = App::with_fetcher(server.fetcher());
+        app.add_user("alice");
+        let feed = server.url("/feed.xml");
+        app.send(subscribe_request("alice", feed.as_str())).await;
+        assert!(app.wakes.try_recv().is_ok());
+        let changes_before = app.state.lock_db().total_changes();
+        let page = rejected_page(&app, subscribe_request("alice", server.url("/").as_str())).await;
+        assert!(page.contains(r#"<p role="alert">已經訂閱過這個 feed</p>"#));
+        assert_eq!(app.state.lock_db().total_changes(), changes_before);
+        assert_eq!(app.count("subscriptions"), 1);
+        assert_eq!(app.count("articles"), 2);
+        assert!(app.wakes.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn two_users_discovering_the_same_feed_share_one_feed_row() {
+        let server = site_with_feed_link(RSS_LINK);
+        let app = App::with_fetcher(server.fetcher());
+        app.add_user("alice");
+        app.add_user("bob");
+        for user in ["alice", "bob"] {
+            app.send(subscribe_request(user, server.url("/").as_str()))
+                .await;
+        }
+        assert_eq!(app.count("feeds"), 1);
+        assert_eq!(app.count("subscriptions"), 2);
+    }
+
+    #[tokio::test]
+    async fn discovered_feed_that_is_blocked_or_missing_creates_nothing() {
+        let cases = [
+            (
+                r#"<link rel="alternate" type="application/rss+xml" href="http://192.168.1.1/feed">"#,
+                "位址不允許（私有或本機網路）",
+            ),
+            (
+                r#"<link rel="alternate" type="application/atom+xml" href="/missing.xml">"#,
+                "伺服器回應 HTTP 404",
+            ),
+        ];
+        for (link, reason) in cases {
+            let server = site_with_feed_link(link);
+            let app = App::with_fetcher(server.fetcher());
+            app.add_user("alice");
+            let page =
+                rejected_page(&app, subscribe_request("alice", server.url("/").as_str())).await;
+            assert!(page.contains(&format!(r#"<p role="alert">{reason}</p>"#)));
+            assert_nothing_created(&app);
+            assert!(app.wakes.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn broken_feed_reports_the_parse_error_instead_of_no_feed_found() {
+        let truncated = r#"<?xml version="1.0"?><rss version="2.0"><channel><title>x"#;
+        let server = TestServer::start(move |_| response("200 OK", &[], truncated.as_bytes()));
+        let app = App::with_fetcher(server.fetcher());
+        app.add_user("alice");
+        let url = server.url("/feed.xml");
+        let page = rejected_page(&app, subscribe_request("alice", url.as_str())).await;
+        assert!(page.contains(r#"<p role="alert">無法解析 XML</p>"#));
+        assert_nothing_created(&app);
     }
 
     #[tokio::test]

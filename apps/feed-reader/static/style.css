@@ -10,7 +10,12 @@ ul.list li{padding:.5rem 0;border-bottom:1px solid #eee}
 [role=alert]{color:#b00}
 [role=status]{color:#060}
 label{display:block;margin:.25rem 0}
-input[type=url]{width:100%;box-sizing:border-box}
+input[inputmode=url]{width:100%;box-sizing:border-box}
 article img{max-width:100%}
 blockquote{border-left:3px solid #ccc;margin-left:0;padding-left:1rem;color:#444}
 pre{overflow-x:auto;background:#f4f4f4;padding:.5rem}
+a:visited{color:LinkText}
+section.group h2{font-size:1.1rem;margin:1.5rem 0 .25rem}
+ul.sites{list-style:none;padding:0}
+ul.sites h3{font-size:1rem;margin:.75rem 0 .25rem}
+ul.list li.read a{color:#767676}
