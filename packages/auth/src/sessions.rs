@@ -3,6 +3,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 pub const IDLE_SECONDS: i64 = 7 * 24 * 60 * 60;
 pub const ABSOLUTE_SECONDS: i64 = 30 * 24 * 60 * 60;
+const TOUCH_INTERVAL_SECONDS: i64 = 60 * 60;
 
 struct Session {
     user: User,
@@ -28,10 +29,12 @@ pub fn find_user(conn: &Connection, token: &str, now: i64) -> rusqlite::Result<O
         delete(conn, token)?;
         return Ok(None);
     }
-    conn.execute(
-        "UPDATE sessions SET last_seen_at = ?2 WHERE token = ?1",
-        params![token, now],
-    )?;
+    if needs_touch(session.last_seen_at, now) {
+        conn.execute(
+            "UPDATE sessions SET last_seen_at = ?2 WHERE token = ?1",
+            params![token, now],
+        )?;
+    }
     Ok(Some(session.user))
 }
 
@@ -60,6 +63,10 @@ fn delete_expired(conn: &Connection, now: i64) -> rusqlite::Result<()> {
 
 fn is_expired(created_at: i64, last_seen_at: i64, now: i64) -> bool {
     now - last_seen_at >= IDLE_SECONDS || now - created_at >= ABSOLUTE_SECONDS
+}
+
+fn needs_touch(last_seen_at: i64, now: i64) -> bool {
+    !(0..TOUCH_INTERVAL_SECONDS).contains(&(now - last_seen_at))
 }
 
 fn find_session(conn: &Connection, token: &str) -> rusqlite::Result<Option<Session>> {
@@ -194,6 +201,69 @@ mod tests {
         create(&conn, user_id, START).unwrap();
         conn.execute("DELETE FROM users WHERE id = ?1", [user_id])
             .unwrap();
+        assert_eq!(session_count(&conn), 0);
+    }
+
+    fn last_seen_at(conn: &Connection, token: &str) -> i64 {
+        conn.query_row(
+            "SELECT last_seen_at FROM sessions WHERE token = ?1",
+            [token],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn lookup_within_touch_interval_keeps_last_seen_at() {
+        let (conn, user_id) = setup();
+        let token = create(&conn, user_id, START).unwrap();
+        find_user(&conn, &token, START + TOUCH_INTERVAL_SECONDS - 1).unwrap();
+        assert_eq!(last_seen_at(&conn, &token), START);
+    }
+
+    #[test]
+    fn lookup_at_touch_interval_updates_last_seen_at() {
+        let (conn, user_id) = setup();
+        let token = create(&conn, user_id, START).unwrap();
+        find_user(&conn, &token, START + TOUCH_INTERVAL_SECONDS).unwrap();
+        assert_eq!(last_seen_at(&conn, &token), START + TOUCH_INTERVAL_SECONDS);
+    }
+
+    #[test]
+    fn untouched_activity_never_extends_idle_beyond_idle_seconds() {
+        let (conn, user_id) = setup();
+        let token = create(&conn, user_id, START).unwrap();
+        find_user(&conn, &token, START + TOUCH_INTERVAL_SECONDS - 1).unwrap();
+        assert!(
+            find_user(&conn, &token, START + IDLE_SECONDS)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn idle_expiry_boundary_is_last_seen_plus_idle() {
+        let boundary = START + IDLE_SECONDS;
+        assert!(!is_expired(START, START, boundary - 1));
+        assert!(is_expired(START, START, boundary));
+    }
+
+    #[test]
+    fn clock_moving_backwards_refreshes_last_seen_at() {
+        let (conn, user_id) = setup();
+        let token = create(&conn, user_id, START).unwrap();
+        find_user(&conn, &token, START - 10).unwrap();
+        assert_eq!(last_seen_at(&conn, &token), START - 10);
+    }
+
+    #[test]
+    fn delete_expired_uses_same_idle_boundary() {
+        let (conn, user_id) = setup();
+        create(&conn, user_id, START).unwrap();
+        let boundary = START + IDLE_SECONDS;
+        delete_expired(&conn, boundary - 1).unwrap();
+        assert_eq!(session_count(&conn), 1);
+        delete_expired(&conn, boundary).unwrap();
         assert_eq!(session_count(&conn), 0);
     }
 }
