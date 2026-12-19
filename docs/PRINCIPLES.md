@@ -19,6 +19,7 @@
 
 - No feature without an approved user story
 - Owner approves an interactive mockup before frontend implementation
+- Every limit a user can hit comes from an approved user story
 
 ## Build
 
