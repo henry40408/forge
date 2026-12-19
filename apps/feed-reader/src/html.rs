@@ -1,3 +1,4 @@
+use crate::assets::{local_time_href, style_href};
 use axum::response::Html;
 
 const SECONDS_PER_DAY: i64 = 86_400;
@@ -13,14 +14,16 @@ pub(crate) fn escape(text: &str) -> String {
 pub fn page(title: &str, can_log_out: bool, body: &str) -> Html<String> {
     let title = escape(title);
     let nav = nav(can_log_out);
+    let style = style_href();
+    let script = local_time_href();
     Html(format!(
-        r#"<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{title}</title><link rel="stylesheet" href="/style.css"><script src="/local-time.js" defer></script></head><body>{nav}<main>{body}</main></body></html>"#
+        r#"<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{title}</title><link rel="stylesheet" href="{style}"><script src="{script}" defer></script></head><body>{nav}<main>{body}</main></body></html>"#
     ))
 }
 
 fn nav(can_log_out: bool) -> String {
     format!(
-        r#"<nav><a href="/">文章</a><a href="/subscriptions">管理訂閱</a>{}</nav>"#,
+        r#"<nav><a href="/">首頁</a><a href="/subscriptions">管理訂閱</a>{}</nav>"#,
         logout_form(can_log_out)
     )
 }
@@ -38,6 +41,15 @@ pub fn feed_display_name(title: &str, feed_url: &str) -> String {
         return feed_url.to_owned();
     }
     title.to_owned()
+}
+
+pub fn site_icon(feed_id: i64, icon_version: Option<i64>, site_name: &str) -> String {
+    match icon_version {
+        Some(version) => format!(
+            r#"<img class="icon" src="/favicons/{feed_id}?v={version}" alt="" width="16" height="16">"#
+        ),
+        None => fallback_icon(site_name),
+    }
 }
 
 pub fn fallback_icon(site_name: &str) -> String {
@@ -117,13 +129,41 @@ mod tests {
     }
 
     #[test]
+    fn nav_links_home_and_subscriptions() {
+        let html = page("feed-reader", false, "").0;
+        assert!(
+            html.contains(
+                r#"<nav><a href="/">首頁</a><a href="/subscriptions">管理訂閱</a></nav>"#
+            )
+        );
+    }
+
+    #[test]
     fn page_links_shared_assets_and_has_no_inline_code() {
         let html = page("feed-reader", true, "").0;
-        assert!(html.contains(r#"<link rel="stylesheet" href="/style.css">"#));
-        assert!(html.contains(r#"<script src="/local-time.js" defer></script>"#));
+        let link = format!(r#"<link rel="stylesheet" href="{}">"#, style_href());
+        let script = format!(r#"<script src="{}" defer></script>"#, local_time_href());
+        assert!(html.contains(&link));
+        assert!(html.contains(&script));
         assert!(!html.contains("<style"));
         assert!(!html.contains("style="));
         assert!(!html.contains("<script>"));
+    }
+
+    #[test]
+    fn site_icon_points_to_the_stored_favicon_with_its_version() {
+        assert_eq!(
+            site_icon(3, Some(9), "Feed"),
+            r#"<img class="icon" src="/favicons/3?v=9" alt="" width="16" height="16">"#
+        );
+    }
+
+    #[test]
+    fn site_icon_without_a_favicon_falls_back_to_the_first_letter() {
+        assert_eq!(
+            site_icon(3, None, "Feed"),
+            r#"<span class="icon" aria-hidden="true">F</span>"#
+        );
     }
 
     #[test]

@@ -1,13 +1,7 @@
-use crate::feed::decode::to_utf8;
+use crate::html_links::head_links;
 use crate::image_type::{ImageType, sniff};
 use crate::net::{FAVICON_LIMIT, Fetcher, HOMEPAGE_LIMIT, Page};
 use crate::url_input::absolute_http_url;
-use html5ever::tendril::StrTendril;
-use html5ever::tokenizer::{
-    BufferQueue, Tag, TagKind, TagToken, Token, TokenSink, TokenSinkResult, Tokenizer,
-    TokenizerOpts,
-};
-use std::cell::{Cell, RefCell};
 use url::Url;
 
 pub struct Lookup<'a> {
@@ -40,17 +34,10 @@ fn homepage_icon_urls(fetcher: &Fetcher, site_url: &Url) -> Vec<Url> {
 }
 
 fn icon_urls(page: &Page) -> Vec<Url> {
-    let sink = LinkSink::default();
-    let tokenizer = Tokenizer::new(sink, TokenizerOpts::default());
-    let queue = BufferQueue::default();
-    queue.push_back(StrTendril::from_slice(&to_utf8(&page.bytes)));
-    let _ = tokenizer.feed(&queue);
-    tokenizer.end();
-    tokenizer
-        .sink
-        .hrefs
-        .into_inner()
+    head_links(&page.bytes)
         .iter()
+        .filter(|link| link.has_rel_token("icon"))
+        .filter_map(|link| link.href.as_deref())
         .filter_map(|href| absolute_http_url(href, Some(&page.final_url)))
         .collect()
 }
@@ -65,59 +52,6 @@ fn fetch_icon(fetcher: &Fetcher, url: &Url) -> Option<Found> {
         kind,
         body: page.bytes,
     })
-}
-
-#[derive(Default)]
-struct LinkSink {
-    hrefs: RefCell<Vec<String>>,
-    finished: Cell<bool>,
-}
-
-impl TokenSink for LinkSink {
-    type Handle = ();
-
-    fn process_token(&self, token: Token, _line_number: u64) -> TokenSinkResult<()> {
-        if let TagToken(tag) = token {
-            self.visit(&tag);
-        }
-        TokenSinkResult::Continue
-    }
-}
-
-impl LinkSink {
-    fn visit(&self, tag: &Tag) {
-        if self.finished.get() {
-            return;
-        }
-        if is_head_end(tag) {
-            self.finished.set(true);
-        } else if is_icon_link(tag) {
-            self.hrefs.borrow_mut().extend(attribute(tag, "href"));
-        }
-    }
-}
-
-fn is_head_end(tag: &Tag) -> bool {
-    (tag.kind == TagKind::EndTag && &*tag.name == "head")
-        || (tag.kind == TagKind::StartTag && &*tag.name == "body")
-}
-
-fn is_icon_link(tag: &Tag) -> bool {
-    tag.kind == TagKind::StartTag
-        && &*tag.name == "link"
-        && attribute(tag, "rel").is_some_and(|rel| has_icon_token(&rel))
-}
-
-fn has_icon_token(rel: &str) -> bool {
-    rel.split_ascii_whitespace()
-        .any(|token| token.eq_ignore_ascii_case("icon"))
-}
-
-fn attribute(tag: &Tag, name: &str) -> Option<String> {
-    tag.attrs
-        .iter()
-        .find(|attribute| &*attribute.name.local == name)
-        .map(|attribute| attribute.value.to_string())
 }
 
 #[cfg(test)]

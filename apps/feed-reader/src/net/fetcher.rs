@@ -33,6 +33,7 @@ pub enum Fetched {
         etag: Option<String>,
         last_modified: Option<String>,
         final_url: Url,
+        content_type: Option<String>,
     },
 }
 
@@ -54,6 +55,7 @@ pub enum FetchError {
     TooLarge,
     NotFeed,
     InvalidXml,
+    NoFeedFound,
 }
 
 impl fmt::Display for FetchError {
@@ -69,6 +71,7 @@ impl fmt::Display for FetchError {
             FetchError::TooLarge => formatter.write_str("內容超過大小上限"),
             FetchError::NotFeed => formatter.write_str("不是 RSS 或 Atom feed"),
             FetchError::InvalidXml => formatter.write_str("無法解析 XML"),
+            FetchError::NoFeedFound => formatter.write_str("網頁裡找不到 RSS 或 Atom feed"),
         }
     }
 }
@@ -197,6 +200,7 @@ impl Fetcher {
         }
         let etag = header_text(&response, "etag");
         let last_modified = header_text(&response, "last-modified");
+        let content_type = header_text(&response, "content-type");
         let final_url =
             Url::parse(&response.get_uri().to_string()).unwrap_or_else(|_| request.url.clone());
         let bytes = read_body(response.body_mut(), request)?;
@@ -205,6 +209,7 @@ impl Fetcher {
             etag,
             last_modified,
             final_url,
+            content_type,
         })
     }
 
@@ -362,8 +367,31 @@ mod tests {
             etag: Some("\"v1\"".to_owned()),
             last_modified: Some(MODIFIED.to_owned()),
             final_url: server.url("/feed.xml"),
+            content_type: None,
         };
         assert_eq!(fetched, expected);
+    }
+
+    #[test]
+    fn get_reports_the_content_type_header() {
+        let server = TestServer::start(|_| {
+            response(
+                "200 OK",
+                &[("Content-Type", "application/rss+xml; charset=utf-8")],
+                b"<rss/>",
+            )
+        });
+        let fetched = server
+            .fetcher()
+            .get(&server.url("/"), &Conditional::default(), FEED_LIMIT)
+            .unwrap();
+        let Fetched::Body { content_type, .. } = fetched else {
+            panic!("expected a body");
+        };
+        assert_eq!(
+            content_type.as_deref(),
+            Some("application/rss+xml; charset=utf-8")
+        );
     }
 
     #[test]
@@ -763,6 +791,7 @@ mod tests {
             (FetchError::TooLarge, "內容超過大小上限"),
             (FetchError::NotFeed, "不是 RSS 或 Atom feed"),
             (FetchError::InvalidXml, "無法解析 XML"),
+            (FetchError::NoFeedFound, "網頁裡找不到 RSS 或 Atom feed"),
         ];
         for (error, expected) in cases {
             assert_eq!(error.to_string(), expected);

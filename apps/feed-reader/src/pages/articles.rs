@@ -1,21 +1,21 @@
-use crate::html::{self, escape, fallback_icon, feed_display_name, time_element};
-use crate::store::articles::{ArticleSummary, Cursor};
+use crate::html::{self, escape, feed_display_name, site_icon, time_element};
+use crate::store::articles::ArticleSummary;
 use axum::response::Html;
 use url::Url;
 
 const EMPTY_TITLE: &str = "（無標題）";
-const NO_ARTICLES: &str = "<p>還沒有文章。</p>";
-const NO_SUBSCRIPTIONS: &str = r#"<p>還沒有任何訂閱。到<a href="/subscriptions">管理訂閱</a>貼上 feed 網址，或匯入 OPML 檔。</p>"#;
+pub const NO_ARTICLES: &str = "<p>還沒有文章。</p>";
 
 pub struct Row {
     pub summary: ArticleSummary,
     pub icon_version: Option<i64>,
 }
 
-pub struct Listing {
-    pub rows: Vec<Row>,
-    pub older: Option<Cursor>,
-    pub subscribed: bool,
+pub struct ItemView<'a> {
+    pub id: i64,
+    pub title: &'a str,
+    pub published_at: i64,
+    pub is_read: bool,
 }
 
 pub struct Detail {
@@ -24,50 +24,32 @@ pub struct Detail {
     pub original_url: Option<Url>,
 }
 
-pub fn list_page(can_log_out: bool, listing: &Listing) -> Html<String> {
-    html::page("feed-reader", can_log_out, &list_body(listing))
-}
-
 pub fn article_page(can_log_out: bool, detail: &Detail) -> Html<String> {
     let title = display_title(&detail.row.summary.title);
     let body = format!(
         r#"<article><h1>{}</h1><p class="meta">{}</p>{}{}</article>"#,
         escape(title),
-        meta(&detail.row),
+        article_meta(&detail.row),
         detail.body,
         original_link(detail.original_url.as_ref()),
     );
     html::page(title, can_log_out, &body)
 }
 
-fn list_body(listing: &Listing) -> String {
-    if listing.rows.is_empty() {
-        return format!("<h1>文章</h1>{}", empty_message(listing.subscribed));
-    }
-    let items: String = listing.rows.iter().map(list_item).collect();
-    let older = listing.older.as_ref().map(older_link).unwrap_or_default();
-    format!(r#"<h1>文章</h1><ul class="list">{items}</ul>{older}"#)
-}
-
-fn empty_message(subscribed: bool) -> &'static str {
-    if subscribed {
-        return NO_ARTICLES;
-    }
-    NO_SUBSCRIPTIONS
-}
-
-fn list_item(row: &Row) -> String {
+pub fn article_item(item: &ItemView) -> String {
+    let class = if item.is_read { r#" class="read""# } else { "" };
     format!(
-        r#"<li><div class="meta">{}</div><a href="/articles/{}">{}</a></li>"#,
-        meta(row),
-        row.summary.id,
-        escape(display_title(&row.summary.title)),
+        r#"<li{class}><a href="/articles/{}">{}</a> <span class="meta">{}</span></li>"#,
+        item.id,
+        escape(display_title(item.title)),
+        time_element(item.published_at),
     )
 }
 
-fn meta(row: &Row) -> String {
+fn article_meta(row: &Row) -> String {
     format!(
-        r#"{}{} · {}"#,
+        r#"<a href="/sites/{}">{}{}</a> · {}"#,
+        row.summary.feed_id,
         icon(row),
         escape(&feed_name(row)),
         time_element(row.summary.published_at),
@@ -75,24 +57,11 @@ fn meta(row: &Row) -> String {
 }
 
 fn icon(row: &Row) -> String {
-    match row.icon_version {
-        Some(version) => format!(
-            r#"<img class="icon" src="/favicons/{}?v={version}" alt="" width="16" height="16">"#,
-            row.summary.feed_id
-        ),
-        None => fallback_icon(&feed_name(row)),
-    }
+    site_icon(row.summary.feed_id, row.icon_version, &feed_name(row))
 }
 
 fn feed_name(row: &Row) -> String {
     feed_display_name(&row.summary.feed_title, &row.summary.feed_url)
-}
-
-fn older_link(cursor: &Cursor) -> String {
-    format!(
-        r#"<p><a href="/?before={}.{}">較舊的文章</a></p>"#,
-        cursor.published_at, cursor.id
-    )
 }
 
 fn original_link(url: Option<&Url>) -> String {
@@ -135,66 +104,45 @@ mod tests {
         }
     }
 
+    fn item(title: &str, is_read: bool) -> String {
+        article_item(&ItemView {
+            id: 7,
+            title,
+            published_at: 1_700_000_000,
+            is_read,
+        })
+    }
+
     #[test]
-    fn list_rows_render_time_element() {
-        let listing = Listing {
-            rows: vec![row("a")],
-            older: None,
-            subscribed: true,
-        };
-        let html = list_page(false, &listing).0;
-        assert!(
-            html.contains(r#"<time datetime="2023-11-14T22:13:20Z">2023-11-14 22:13 UTC</time>"#)
+    fn unread_item_has_no_class_and_shows_title_then_time() {
+        assert_eq!(
+            item("hello", false),
+            r#"<li><a href="/articles/7">hello</a> <span class="meta"><time datetime="2023-11-14T22:13:20Z">2023-11-14 22:13 UTC</time></span></li>"#
         );
     }
 
     #[test]
-    fn empty_list_without_subscriptions_points_to_subscriptions() {
-        let listing = Listing {
-            rows: Vec::new(),
-            older: None,
-            subscribed: false,
-        };
-        let html = list_page(true, &listing).0;
-        assert!(html.contains(r#"<a href="/subscriptions">管理訂閱</a>"#));
+    fn read_item_carries_the_read_class() {
+        assert!(item("hello", true).starts_with(r#"<li class="read"><a href="/articles/7">"#));
     }
 
     #[test]
-    fn empty_list_with_subscriptions_says_no_articles_yet() {
-        let listing = Listing {
-            rows: Vec::new(),
-            older: None,
-            subscribed: true,
-        };
-        let html = list_page(true, &listing).0;
-        assert!(html.contains("還沒有文章"));
-        assert!(!html.contains("還沒有任何訂閱"));
+    fn item_title_is_escaped_and_blank_title_gets_placeholder() {
+        assert!(item("<b>x</b>", false).contains("&lt;b&gt;x&lt;/b&gt;"));
+        assert!(item("  ", false).contains(EMPTY_TITLE));
     }
 
     #[test]
-    fn untitled_rows_get_placeholder_and_escaped_title() {
-        let listing = Listing {
-            rows: vec![row("  "), row("<b>x</b>")],
-            older: None,
-            subscribed: true,
+    fn article_meta_links_the_site_page_around_icon_and_name() {
+        let detail = Detail {
+            row: row("a"),
+            body: String::new(),
+            original_url: None,
         };
-        let html = list_page(false, &listing).0;
-        assert!(html.contains(EMPTY_TITLE));
-        assert!(html.contains("&lt;b&gt;x&lt;/b&gt;"));
-    }
-
-    #[test]
-    fn older_link_carries_cursor() {
-        let listing = Listing {
-            rows: vec![row("a")],
-            older: Some(Cursor {
-                published_at: 5,
-                id: 9,
-            }),
-            subscribed: true,
-        };
-        let html = list_page(false, &listing).0;
-        assert!(html.contains(r#"href="/?before=5.9""#));
+        let html = article_page(true, &detail).0;
+        assert!(html.contains(
+            r#"<p class="meta"><a href="/sites/3"><span class="icon" aria-hidden="true">F</span>Feed</a> · <time"#
+        ));
     }
 
     #[test]

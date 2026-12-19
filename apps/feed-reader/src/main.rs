@@ -1,7 +1,11 @@
+mod assets;
 mod config;
+mod discover;
 mod favicon;
 mod feed;
+mod frequency;
 mod html;
+mod html_links;
 mod image_type;
 mod ingest;
 mod net;
@@ -28,6 +32,7 @@ use worker::WorkerContext;
 const MIGRATIONS: &[&str] = &[
     auth::MIGRATIONS[0],
     include_str!("../migrations/0001_feeds.sql"),
+    include_str!("../migrations/0002_home.sql"),
 ];
 
 #[tokio::main]
@@ -136,6 +141,90 @@ mod tests {
             );
             let found: i64 = conn.query_row(&sql, [], |row| row.get(0)).unwrap();
             assert_eq!(found, 1, "{table}");
+        }
+    }
+
+    #[test]
+    fn migrations_add_home_columns_and_read_marks_table() {
+        let conn = db_migrate::open_in_memory(MIGRATIONS).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 3);
+        for column in ["frequency", "frequency_day"] {
+            let found: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM pragma_table_info('feeds') WHERE name = ?1",
+                    [column],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(found, 1, "{column}");
+        }
+        let read_marks: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'read_articles'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(read_marks, 1);
+        let flat_list_index: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'articles_by_published'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(flat_list_index, 0);
+    }
+
+    #[test]
+    fn frequency_accepts_known_values_and_rejects_others() {
+        let conn = db_migrate::open_in_memory(MIGRATIONS).unwrap();
+        conn.execute_batch(INSERT_FEED).unwrap();
+        for value in ["occasional", "regular", "frequent"] {
+            let sql = format!("UPDATE feeds SET frequency = '{value}' WHERE id = 1");
+            conn.execute(&sql, []).unwrap();
+        }
+        assert!(
+            conn.execute("UPDATE feeds SET frequency = 'weekly' WHERE id = 1", [])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn deleting_user_cascades_to_read_marks() {
+        let conn = db_migrate::open_in_memory(MIGRATIONS).unwrap();
+        let setup = [
+            INSERT_USER,
+            INSERT_FEED,
+            INSERT_ARTICLE,
+            "INSERT INTO read_articles (user_id, article_id) VALUES (1, 1)",
+        ];
+        conn.execute_batch(&setup.join(";")).unwrap();
+        conn.execute("DELETE FROM users WHERE id = 1", []).unwrap();
+        let remaining: i64 = conn
+            .query_row("SELECT count(*) FROM read_articles", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(remaining, 0);
+    }
+
+    #[test]
+    fn deleting_article_or_feed_cascades_to_read_marks() {
+        let read_mark = "INSERT INTO read_articles (user_id, article_id) VALUES (1, 1)";
+        for delete in [
+            "DELETE FROM articles WHERE id = 1",
+            "DELETE FROM feeds WHERE id = 1",
+        ] {
+            let conn = db_migrate::open_in_memory(MIGRATIONS).unwrap();
+            let setup = [INSERT_USER, INSERT_FEED, INSERT_ARTICLE, read_mark];
+            conn.execute_batch(&setup.join(";")).unwrap();
+            conn.execute(delete, []).unwrap();
+            let remaining: i64 = conn
+                .query_row("SELECT count(*) FROM read_articles", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(remaining, 0, "{delete}");
         }
     }
 
@@ -250,7 +339,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn forward_auth_user_sees_article_list_without_logout_form() {
+    async fn forward_auth_user_sees_home_without_logout_form() {
         let builder = home_request(TRUSTED_PEER).header("remote-user", "alice");
         let response = send(builder).await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -259,7 +348,7 @@ mod tests {
             routes::PAGE_CSP
         );
         let body = body_text(response).await;
-        assert!(body.contains(r#"<link rel="stylesheet" href="/style.css">"#));
+        assert!(body.contains(r#"<link rel="stylesheet" href="/style.css?v="#));
         assert!(!body.contains("/logout"));
     }
 
