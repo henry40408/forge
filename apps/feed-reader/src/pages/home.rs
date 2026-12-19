@@ -1,14 +1,15 @@
 use crate::frequency::{Frequency, Group, GroupedSite};
-use crate::html::{self, escape, feed_display_name, site_icon};
+use crate::html::{self, feed_display_name, site_icon};
 use crate::pages::articles::{ItemView, article_item};
 use crate::store::articles::LatestPost;
 use axum::response::Html;
+use ui::icon_label;
 
 const NO_POSTS: &str = r#"<p class="meta">還沒有文章</p>"#;
 const NO_SUBSCRIPTIONS: &str = r#"<p>還沒有任何訂閱。到<a href="/subscriptions">管理訂閱</a>貼上 feed 網址，或匯入 OPML 檔。</p>"#;
 
 pub fn home_page(can_log_out: bool, groups: &[Group]) -> Html<String> {
-    html::page("feed-reader", can_log_out, &home_body(groups))
+    html::page("feed-reader", "/", can_log_out, &home_body(groups))
 }
 
 fn home_body(groups: &[Group]) -> String {
@@ -22,7 +23,7 @@ fn home_body(groups: &[Group]) -> String {
 fn group_section(group: &Group) -> String {
     let sites: String = group.sites.iter().map(site_entry).collect();
     format!(
-        r#"<section class="group"><h2>{}</h2><ul class="sites">{sites}</ul></section>"#,
+        r#"<section class="split"><h2>{}</h2><ul class="stack">{sites}</ul></section>"#,
         heading(group.frequency),
     )
 }
@@ -40,9 +41,9 @@ fn site_entry(entry: &GroupedSite) -> String {
     let name = feed_display_name(&site.title, &site.url);
     let icon = site_icon(site.id, site.icon_version, &name);
     format!(
-        r#"<li><h3><a href="/sites/{}">{icon}{}</a></h3>{}</li>"#,
+        r#"<li><h3><a href="/sites/{}">{}</a></h3>{}</li>"#,
         site.id,
-        escape(&name),
+        icon_label(&icon, &name),
         post_list(&entry.posts),
     )
 }
@@ -91,7 +92,9 @@ mod tests {
     }
 
     fn render(sites: Vec<HomeSite>, posts: Vec<LatestPost>) -> String {
-        home_page(true, &frequency::group(sites, posts)).0
+        let html = home_page(true, &frequency::group(sites, posts)).0;
+        ui::assert_contract(&html);
+        html
     }
 
     fn position(html: &str, needle: &str) -> usize {
@@ -100,11 +103,18 @@ mod tests {
     }
 
     #[test]
+    fn home_marks_the_home_link_as_current() {
+        let html = render(Vec::new(), Vec::new());
+        assert!(html.contains(r#"<a href="/" aria-current="page">首頁</a>"#));
+        assert_eq!(html.matches("aria-current").count(), 1);
+    }
+
+    #[test]
     fn home_without_sites_points_to_subscriptions() {
         let html = render(Vec::new(), Vec::new());
         assert!(html.contains("<h1>首頁</h1>"));
         assert!(html.contains(r#"<a href="/subscriptions">管理訂閱</a>貼上 feed 網址"#));
-        assert!(!html.contains(r#"class="group""#));
+        assert!(!html.contains(r#"class="split""#));
     }
 
     #[test]
@@ -114,7 +124,7 @@ mod tests {
             vec![post(1, 3, "first", false)],
         );
         assert!(html.contains(
-            r#"<section class="group"><h2>偶爾更新</h2><ul class="sites"><li><h3><a href="/sites/3"><span class="icon" aria-hidden="true">小</span>小明的技術筆記</a></h3><ul class="list"><li><a href="/articles/1">first</a> <span class="meta"><time datetime="2023-11-14T22:13:21Z">2023-11-14 22:13 UTC</time></span></li></ul></li></ul></section>"#
+            r#"<section class="split"><h2>偶爾更新</h2><ul class="stack"><li><h3><a href="/sites/3"><span><span class="icon" aria-hidden="true">小</span><span>小明的技術筆記</span></span></a></h3><ul class="list"><li><a href="/articles/1">first</a> <span class="meta"><time datetime="2023-11-14T22:13:21Z">2023-11-14 22:13 UTC</time></span></li></ul></li></ul></section>"#
         ));
     }
 
@@ -123,14 +133,18 @@ mod tests {
         let mut with_icon = site(3, "Feed", None);
         with_icon.icon_version = Some(7);
         let html = render(vec![with_icon], Vec::new());
-        assert!(html.contains(r#"<h3><a href="/sites/3"><img class="icon" src="/favicons/3?v=7""#));
+        assert!(
+            html.contains(
+                r#"<h3><a href="/sites/3"><span><img class="icon" src="/favicons/3?v=7""#
+            )
+        );
     }
 
     #[test]
     fn site_without_posts_says_so_and_has_no_list() {
         let html = render(vec![site(3, "Feed", None)], Vec::new());
         assert!(html.contains(
-            r#"<h3><a href="/sites/3"><span class="icon" aria-hidden="true">F</span>Feed</a></h3><p class="meta">還沒有文章</p></li>"#
+            r#"<h3><a href="/sites/3"><span><span class="icon" aria-hidden="true">F</span><span>Feed</span></span></a></h3><p class="meta">還沒有文章</p></li>"#
         ));
         assert!(!html.contains(r#"<ul class="list">"#));
     }
@@ -148,14 +162,17 @@ mod tests {
     }
 
     #[test]
-    fn only_read_posts_carry_the_read_class() {
+    fn only_read_posts_are_muted_and_marked_read_for_screen_readers() {
         let html = render(
             vec![site(3, "Feed", None)],
             vec![post(2, 3, "unread", false), post(1, 3, "seen", true)],
         );
         assert!(html.contains(r#"<li><a href="/articles/2">unread</a>"#));
-        assert!(html.contains(r#"<li class="read"><a href="/articles/1">seen</a>"#));
-        assert_eq!(html.matches(r#"class="read""#).count(), 1);
+        assert!(html.contains(
+            r#"<li class="muted"><a href="/articles/1">seen<span class="visually-hidden">（已讀）</span></a>"#
+        ));
+        assert_eq!(html.matches(r#"class="muted""#).count(), 1);
+        assert_eq!(html.matches("（已讀）").count(), 1);
     }
 
     #[test]
@@ -164,7 +181,7 @@ mod tests {
             vec![site(3, "<b>site</b>", None)],
             vec![post(2, 3, "<i>post</i>", false), post(1, 3, "  ", false)],
         );
-        assert!(html.contains("&lt;b&gt;site&lt;/b&gt;</a></h3>"));
+        assert!(html.contains("<span>&lt;b&gt;site&lt;/b&gt;</span></span></a></h3>"));
         assert!(html.contains("&lt;i&gt;post&lt;/i&gt;"));
         assert!(html.contains("（無標題）"));
         assert!(!html.contains("<b>site</b>"));
@@ -174,7 +191,16 @@ mod tests {
     #[test]
     fn untitled_site_is_named_by_its_feed_url() {
         let html = render(vec![site(3, "  ", None)], Vec::new());
-        assert!(html.contains("https://example.com/3.xml</a></h3>"));
+        assert!(html.contains("<span>https://example.com/3.xml</span></span></a></h3>"));
+    }
+
+    #[test]
+    fn ampersands_in_a_site_named_by_its_url_are_escaped_exactly_once() {
+        let mut ampersand = site(3, "  ", None);
+        ampersand.url = "https://example.com/feed?a=1&b=2".into();
+        let html = render(vec![ampersand], Vec::new());
+        assert!(html.contains("<span>https://example.com/feed?a=1&amp;b=2</span></span></a></h3>"));
+        assert!(!html.contains("&amp;amp;"));
     }
 
     #[test]

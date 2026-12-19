@@ -1,5 +1,4 @@
 mod articles;
-mod assets;
 mod favicons;
 mod images;
 mod sites;
@@ -14,8 +13,7 @@ use axum::http::header::{
 };
 use axum::middleware::{self, Next};
 use axum::response::Response;
-
-pub(crate) const PAGE_CSP: &str = "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+use ui::PAGE_CSP;
 
 pub fn router(state: AppState) -> Router {
     let auth = state.auth.clone();
@@ -25,7 +23,7 @@ pub fn router(state: AppState) -> Router {
         .merge(subscriptions::router())
         .merge(favicons::router())
         .merge(images::router())
-        .merge(assets::router())
+        .merge(ui::router())
         .with_state(state)
         .merge(auth.router())
         .layer(middleware::from_fn(page_headers))
@@ -57,7 +55,6 @@ fn set_default(response: &mut Response, name: HeaderName, value: &'static str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::assets::{local_time_href, style_href};
     use crate::net::Fetcher;
     use crate::worker;
     use axum::body::Body;
@@ -148,7 +145,7 @@ mod tests {
 
     #[tokio::test]
     async fn stylesheet_carries_no_html_csp() {
-        let response = send(test_router(), get_request(&style_href())).await;
+        let response = send(test_router(), get_request(&ui::style_href())).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()[CONTENT_TYPE], "text/css; charset=utf-8");
         assert_eq!(
@@ -160,7 +157,7 @@ mod tests {
 
     #[tokio::test]
     async fn local_time_script_is_served_as_javascript_without_html_csp() {
-        let response = send(test_router(), get_request(&local_time_href())).await;
+        let response = send(test_router(), get_request(&ui::local_time_href())).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
             response.headers()[CONTENT_TYPE],

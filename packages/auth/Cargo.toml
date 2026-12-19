@@ -10,8 +10,10 @@ tokio = { workspace = true, features = ["rt", "sync"] }
 rusqlite = { workspace = true }
 argon2 = { workspace = true, features = ["alloc", "getrandom", "password-hash"] }
 getrandom = { workspace = true }
+ui = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros"] }
 tower = { workspace = true, features = ["util"] }
 db-migrate = { workspace = true }
+ui = { workspace = true, features = ["contract"] }

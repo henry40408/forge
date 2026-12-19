@@ -17,6 +17,7 @@ encoding_rs = { version = "0.8.44", default-features = false }
 url = { version = "2.5.9", default-features = false, features = ["std"] }
 auth = { path = "packages/auth" }
 db-migrate = { path = "packages/db-migrate" }
+ui = { path = "packages/ui" }
 
 [profile.release]
 strip = true

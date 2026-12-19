@@ -87,13 +87,13 @@ fn internal(error: rusqlite::Error) -> StatusCode {
 mod tests {
     use super::super::subscriptions::test_support::{App, anonymous, get, text};
     use super::*;
-    use crate::routes::PAGE_CSP;
     use crate::store::articles::{NewArticle, insert_new};
     use crate::store::favicons::{self, Icon};
     use crate::store::read_marks;
     use crate::store::subscriptions::subscribe;
     use crate::store::test_support::add_feed;
     use axum::http::header::CONTENT_SECURITY_POLICY;
+    use ui::PAGE_CSP;
 
     fn subscribed_feed(app: &App, user: i64) -> i64 {
         let conn = app.state.lock_db();
@@ -193,7 +193,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_items_carry_the_read_class_and_unread_ones_do_not() {
+    async fn read_items_are_muted_and_marked_for_screen_readers_and_unread_ones_are_not() {
         let app = App::new();
         let alice = app.add_user("alice");
         let bob = app.add_user("bob");
@@ -206,10 +206,11 @@ mod tests {
         let for_alice = text(app.send(get("alice", &uri)).await).await;
         assert!(for_alice.contains(&format!(r#"<li><a href="/articles/{unread}">unread</a>"#)));
         assert!(for_alice.contains(&format!(
-            r#"<li class="read"><a href="/articles/{read}">read</a>"#
+            r#"<li class="muted"><a href="/articles/{read}">read<span class="visually-hidden">（已讀）</span></a>"#
         )));
         let for_bob = text(app.send(get("bob", &uri)).await).await;
-        assert!(!for_bob.contains(r#"class="read""#));
+        assert!(!for_bob.contains(r#"class="muted""#));
+        assert!(!for_bob.contains("已讀"));
     }
 
     #[tokio::test]
@@ -226,7 +227,7 @@ mod tests {
             .unwrap();
         add_article(&app, feed, "<script>alert(1)</script>", 5);
         let body = text(app.send(get("alice", &format!("/sites/{feed}"))).await).await;
-        assert!(body.contains("&lt;i&gt;Site&lt;/i&gt;</h1>"));
+        assert!(body.contains("<span>&lt;i&gt;Site&lt;/i&gt;</span></span></h1>"));
         assert!(body.contains(
             r#"href="https://s.example/?a=1&amp;b=2" rel="noopener noreferrer">網站</a>"#
         ));
@@ -247,7 +248,7 @@ mod tests {
         favicons::store(&app.state.lock_db(), feed, icon, 4).unwrap();
         let body = text(app.send(get("alice", &format!("/sites/{feed}"))).await).await;
         assert!(body.contains(&format!(
-            r#"<h1><img class="icon" src="/favicons/{feed}?v=4""#
+            r#"<h1><span><img class="icon" src="/favicons/{feed}?v=4""#
         )));
     }
 

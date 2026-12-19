@@ -1,4 +1,3 @@
-mod assets;
 mod config;
 mod discover;
 mod favicon;
@@ -353,10 +352,11 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
             response.headers()[axum::http::header::CONTENT_SECURITY_POLICY],
-            routes::PAGE_CSP
+            ui::PAGE_CSP
         );
         let body = body_text(response).await;
-        assert!(body.contains(r#"<link rel="stylesheet" href="/style.css?v="#));
+        ui::assert_contract(&body);
+        assert!(body.contains(r#"<link rel="stylesheet" href="/ui/style.css?v="#));
         assert!(!body.contains("/logout"));
     }
 

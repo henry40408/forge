@@ -1,0 +1,201 @@
+use crate::assets::{local_time_href, style_href};
+use axum::response::Html;
+
+pub struct Header<'a> {
+    pub app: &'a str,
+    pub links: &'a [(&'a str, &'a str)],
+    pub current: &'a str,
+    pub logout: &'a str,
+}
+
+pub fn escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+pub fn page(title: &str, header: &str, body: &str) -> Html<String> {
+    let title = escape(title);
+    let style = style_href();
+    let script = local_time_href();
+    Html(format!(
+        r#"<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>{title}</title><link rel="stylesheet" href="{style}"><script src="{script}" defer></script></head><body>{header}<main>{body}</main></body></html>"#
+    ))
+}
+
+pub fn bare_page(title: &str, body: &str) -> Html<String> {
+    let title = escape(title);
+    let style = style_href();
+    Html(format!(
+        r#"<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>{title}</title><link rel="stylesheet" href="{style}"></head><body><main>{body}</main></body></html>"#
+    ))
+}
+
+pub fn header(header: &Header) -> String {
+    let app = escape(header.app);
+    let links: String = header
+        .links
+        .iter()
+        .map(|(href, label)| nav_link(href, label, header.current))
+        .collect();
+    let logout = header.logout;
+    format!(r#"<header><p>{app}</p><nav aria-label="主要">{links}{logout}</nav></header>"#)
+}
+
+fn nav_link(href: &str, label: &str, current: &str) -> String {
+    let current_mark = if href == current {
+        r#" aria-current="page""#
+    } else {
+        ""
+    };
+    format!(
+        r#"<a href="{}"{current_mark}>{}</a>"#,
+        escape(href),
+        escape(label)
+    )
+}
+
+pub fn icon_label(icon: &str, name: &str) -> String {
+    format!("<span>{icon}<span>{}</span></span>", escape(name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escape_replaces_all_five_characters() {
+        assert_eq!(escape("&<>\"'"), "&amp;&lt;&gt;&quot;&#39;");
+    }
+
+    const LINKS: &[(&str, &str)] = &[("/", "首頁"), ("/subscriptions", "管理訂閱")];
+
+    fn header_with(current: &str, logout: &str) -> String {
+        header(&Header {
+            app: "feed-reader",
+            links: LINKS,
+            current,
+            logout,
+        })
+    }
+
+    #[test]
+    fn page_links_the_versioned_stylesheet_and_script() {
+        let html = page("首頁", "", "<p>x</p>").0;
+        let link = format!(r#"<link rel="stylesheet" href="{}">"#, style_href());
+        let script = format!(r#"<script src="{}" defer></script>"#, local_time_href());
+        assert!(html.contains(&link));
+        assert!(html.contains(&script));
+        assert_eq!(html.matches("<script").count(), 1);
+        assert!(!html.contains("<style"));
+        assert!(!html.contains("style="));
+    }
+
+    #[test]
+    fn page_declares_color_scheme_and_places_header_before_main() {
+        let html = page("首頁", "<header></header>", "<p>x</p>").0;
+        assert!(html.contains(r#"<meta name="color-scheme" content="light dark">"#));
+        assert!(html.contains("<body><header></header><main><p>x</p></main></body>"));
+    }
+
+    #[test]
+    fn page_escapes_the_title() {
+        let html = page("<b>&", "", "").0;
+        assert!(html.contains("<title>&lt;b&gt;&amp;</title>"));
+    }
+
+    #[test]
+    fn header_names_the_app_in_a_paragraph_and_links_in_a_labelled_nav() {
+        let html = header_with("/", "");
+        assert!(html.starts_with("<header><p>feed-reader</p>"));
+        assert!(html.contains(r#"<nav aria-label="主要">"#));
+        assert!(html.contains(r#"<a href="/subscriptions">管理訂閱</a>"#));
+        assert!(html.ends_with("</nav></header>"));
+    }
+
+    #[test]
+    fn header_marks_only_the_current_link() {
+        let html = header_with("/subscriptions", "");
+        assert!(html.contains(r#"<a href="/">首頁</a>"#));
+        assert!(html.contains(r#"<a href="/subscriptions" aria-current="page">管理訂閱</a>"#));
+        assert_eq!(html.matches("aria-current").count(), 1);
+    }
+
+    #[test]
+    fn header_marks_no_link_when_no_link_is_current() {
+        assert!(!header_with("", "").contains("aria-current"));
+    }
+
+    #[test]
+    fn header_places_the_logout_fragment_inside_the_nav() {
+        let logout = r#"<form method="post" action="/logout"></form>"#;
+        let html = header_with("/", logout);
+        assert!(html.ends_with(&format!("{logout}</nav></header>")));
+    }
+
+    #[test]
+    fn header_without_logout_renders_no_form() {
+        assert!(!header_with("/", "").contains("<form"));
+    }
+
+    #[test]
+    fn header_escapes_app_hrefs_and_labels() {
+        let html = header(&Header {
+            app: "<app>",
+            links: &[("/a?x=1&y=\"2\"", "<b>")],
+            current: "",
+            logout: "",
+        });
+        assert!(html.contains("<p>&lt;app&gt;</p>"));
+        assert!(html.contains(r#"<a href="/a?x=1&amp;y=&quot;2&quot;">&lt;b&gt;</a>"#));
+    }
+
+    #[test]
+    fn icon_label_puts_the_icon_beside_the_whole_name_in_one_text_node() {
+        assert_eq!(
+            icon_label("<i></i>", "小明的技術筆記"),
+            "<span><i></i><span>小明的技術筆記</span></span>"
+        );
+    }
+
+    #[test]
+    fn icon_label_escapes_the_name() {
+        assert_eq!(
+            icon_label("<i></i>", "<b>&"),
+            "<span><i></i><span>&lt;b&gt;&amp;</span></span>"
+        );
+    }
+
+    #[test]
+    fn icon_label_with_an_empty_name_keeps_an_empty_name_span() {
+        assert_eq!(
+            icon_label("<i></i>", ""),
+            "<span><i></i><span></span></span>"
+        );
+    }
+
+    #[test]
+    fn bare_page_links_the_versioned_stylesheet_and_no_script() {
+        let html = bare_page("登入", "<p>x</p>").0;
+        let link = format!(r#"<link rel="stylesheet" href="{}">"#, style_href());
+        assert!(html.contains(&link));
+        assert!(!html.contains("<script"));
+        assert!(!html.contains("<style"));
+        assert!(!html.contains("style="));
+    }
+
+    #[test]
+    fn bare_page_declares_color_scheme_and_wraps_body_in_main() {
+        let html = bare_page("登入", "<p>x</p>").0;
+        assert!(html.contains(r#"<meta name="color-scheme" content="light dark">"#));
+        assert!(html.contains("<body><main><p>x</p></main></body>"));
+    }
+
+    #[test]
+    fn bare_page_escapes_the_title() {
+        let html = bare_page("<b>&", "").0;
+        assert!(html.contains("<title>&lt;b&gt;&amp;</title>"));
+    }
+}

@@ -568,8 +568,16 @@ pub(super) mod test_support {
     }
 
     pub async fn text(response: Response) -> String {
+        let is_page = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .is_some_and(|kind| kind.as_bytes().starts_with(b"text/html"));
         let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        String::from_utf8(bytes.to_vec()).unwrap()
+        let body = String::from_utf8(bytes.to_vec()).unwrap();
+        if is_page {
+            ui::assert_contract(&body);
+        }
+        body
     }
 }
 
@@ -579,7 +587,6 @@ mod tests {
     use crate::net::Fetcher;
     use crate::net::test_server::{TestServer, response};
     use crate::opml::parse_opml;
-    use crate::routes::PAGE_CSP;
     use crate::store::articles::{self, NewArticle};
     use crate::store::favicons::{self, Icon};
     use crate::store::feeds::{self, FeedFields};
@@ -593,6 +600,7 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::{Mutex, mpsc};
     use std::time::Duration;
+    use ui::PAGE_CSP;
 
     const BOUNDARY: &str = "feedreaderboundary";
     const MIB: usize = 1024 * 1024;
@@ -708,7 +716,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
         assert_eq!(location(&response), "/subscriptions");
         let page = text(app.send(get("alice", "/subscriptions")).await).await;
-        assert!(page.contains(">Example Feed</a>"));
+        assert!(page.contains("<span>Example Feed</span></span></a>"));
         assert!(page.contains(url.as_str()));
         assert!(page.contains("正常"));
         assert_eq!(visible_articles(&app, alice), 2);
@@ -783,7 +791,7 @@ mod tests {
         assert_eq!(visible_articles(&app, alice), 2);
         assert_eq!(app.wakes.try_recv(), Ok(Wake::NewFeeds));
         let page = text(app.send(get("alice", "/subscriptions")).await).await;
-        assert!(page.contains(">Example Feed</a>"));
+        assert!(page.contains("<span>Example Feed</span></span></a>"));
     }
 
     #[tokio::test]
@@ -1029,7 +1037,7 @@ mod tests {
             .unwrap();
         let page = text(app.send(get("alice", &target)).await).await;
         assert!(page.contains("已匯入 4 個訂閱，略過 2 個（網址無效、檔案內重複或已經訂閱）。"));
-        assert!(page.contains(r#"<span class="failed">失敗：找不到主機 &lt;b&gt;</span>"#));
+        assert!(page.contains(r#"<span class="error">失敗：找不到主機 &lt;b&gt;</span>"#));
         assert!(page.contains("等待第一次抓取"));
     }
 
@@ -1196,7 +1204,7 @@ mod tests {
         let response = app.send(get("alice", &uri)).await;
         assert_eq!(response.status(), StatusCode::OK);
         let page = text(response).await;
-        assert!(page.contains("Alice &lt;Blog&gt;"));
+        assert!(page.contains("<span>Alice &lt;Blog&gt;</span>"));
         assert!(page.contains("https://a.example/rss"));
         assert!(page.contains(&format!(r#"<form method="post" action="{uri}">"#)));
         assert_eq!(app.state.lock_db().total_changes(), before);
@@ -1329,7 +1337,11 @@ mod tests {
         favicons::store(&app.state.lock_db(), with_icon, icon, 77).unwrap();
         let page = text(app.send(get("alice", "/subscriptions")).await).await;
         assert!(page.contains(&format!(r#"src="/favicons/{with_icon}?v=77""#)));
-        assert!(page.contains(r#"<span class="icon" aria-hidden="true">B</span>"#));
+        assert!(
+            page.contains(
+                r#"<span class="icon" aria-hidden="true">B</span><span>Beta</span></span>"#
+            )
+        );
         assert!(!page.contains("data:"));
     }
 

@@ -1,24 +1,10 @@
 use crate::PAGE_CSP;
 use axum::http::header::CONTENT_SECURITY_POLICY;
 use axum::response::{Html, IntoResponse, Response};
-
-fn escape(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
-}
+use ui::{bare_page, escape};
 
 pub fn secured(page: Html<String>) -> Response {
     ([(CONTENT_SECURITY_POLICY, PAGE_CSP)], page).into_response()
-}
-
-fn page(title: &str, body: &str) -> Html<String> {
-    let title = escape(title);
-    Html(format!(
-        r#"<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{title}</title><link rel="stylesheet" href="/style.css"></head><body>{body}</body></html>"#
-    ))
 }
 
 fn error_paragraph(error: Option<&str>) -> String {
@@ -57,7 +43,7 @@ pub fn setup_page(error: Option<&str>) -> Html<String> {
         r#"<h1>{title}</h1>{errors}<form method="post" action="/setup">{fields}<button type="submit">建立</button></form>"#,
         errors = error_paragraph(error),
     );
-    page(title, &body)
+    bare_page(title, &body)
 }
 
 pub fn login_page(error: Option<&str>) -> Html<String> {
@@ -77,21 +63,21 @@ pub fn login_page(error: Option<&str>) -> Html<String> {
         r#"<h1>{title}</h1>{errors}<form method="post" action="/login">{fields}<button type="submit">登入</button></form>"#,
         errors = error_paragraph(error),
     );
-    page(title, &body)
+    bare_page(title, &body)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn escape_replaces_all_five_characters() {
-        assert_eq!(escape("&<>\"'"), "&amp;&lt;&gt;&quot;&#39;");
+    fn rendered(page: Html<String>) -> String {
+        ui::assert_contract(&page.0);
+        page.0
     }
 
     #[test]
     fn setup_page_contains_all_input_names() {
-        let html = setup_page(None).0;
+        let html = rendered(setup_page(None));
         for name in [
             "username",
             "password",
@@ -103,6 +89,27 @@ mod tests {
                 "missing {name}"
             );
         }
+    }
+
+    #[test]
+    fn setup_page_with_an_error_shows_it_as_an_alert() {
+        let html = rendered(setup_page(Some("<b>bad</b>")));
+        assert!(html.contains(r#"<p role="alert">&lt;b&gt;bad&lt;/b&gt;</p>"#));
+    }
+
+    #[test]
+    fn login_page_has_the_credentials_form_and_no_alert_without_an_error() {
+        let html = rendered(login_page(None));
+        assert!(html.contains(r#"<form method="post" action="/login">"#));
+        assert!(html.contains(r#"name="username""#));
+        assert!(html.contains(r#"name="password""#));
+        assert!(!html.contains("role=\"alert\""));
+    }
+
+    #[test]
+    fn login_page_with_an_error_shows_it_as_an_alert() {
+        let html = rendered(login_page(Some("<b>bad</b>")));
+        assert!(html.contains(r#"<p role="alert">&lt;b&gt;bad&lt;/b&gt;</p>"#));
     }
 
     #[test]
