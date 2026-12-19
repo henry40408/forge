@@ -55,7 +55,7 @@ mod tests {
     fn header_names_the_app_and_links_home_and_subscriptions() {
         let html = checked_page("", false);
         assert!(html.contains(
-            r#"<header><p>feed-reader</p><nav aria-label="主要"><a href="/">首頁</a><a href="/subscriptions">管理訂閱</a></nav></header>"#
+            r#"<header><a href="/">feed-reader</a><nav aria-label="主要"><a href="/">首頁</a><a href="/subscriptions">管理訂閱</a></nav></header>"#
         ));
     }
 
