@@ -165,7 +165,7 @@ mod tests {
             let feed = add_feed(&db.lock().unwrap(), "https://example.com/feed.xml");
             let auth = Auth::new(Arc::clone(&db), vec![PROXY.parse().unwrap()]).unwrap();
             let (worker, _receiver) = worker::channel();
-            let state = AppState::new(auth, Arc::clone(&db), Fetcher::new(), worker);
+            let state = AppState::new(auth, Arc::clone(&db), Fetcher::without_discovery(), worker);
             Harness {
                 db,
                 router: crate::routes::router(state),

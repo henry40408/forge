@@ -1,5 +1,6 @@
 use super::fetcher::Fetcher;
 use super::guard::GuardedResolver;
+use super::nat64::Nat64Prefixes;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -24,9 +25,9 @@ pub struct TestOriginResolver {
 }
 
 impl TestOriginResolver {
-    pub fn new(origin: SocketAddr) -> Self {
+    pub fn new(origin: SocketAddr, prefixes: Nat64Prefixes) -> Self {
         TestOriginResolver {
-            guarded: GuardedResolver::system(),
+            guarded: GuardedResolver::system(prefixes),
             origin,
         }
     }

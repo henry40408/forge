@@ -49,15 +49,18 @@ async fn main() -> ExitCode {
 async fn run() -> Result<(), String> {
     let config = config::from_env()?;
     let conn = db_migrate::open(&config.database_path, MIGRATIONS)?;
-    let state = build_state(conn, config.trusted_proxies)?;
+    let state = build_state(conn, config.trusted_proxies, Fetcher::new())?;
     serve(config.addr, routes::router(state)).await
 }
 
-fn build_state(conn: Connection, trusted_proxies: Vec<IpAddr>) -> Result<AppState, String> {
+fn build_state(
+    conn: Connection,
+    trusted_proxies: Vec<IpAddr>,
+    fetcher: Fetcher,
+) -> Result<AppState, String> {
     let db = Arc::new(Mutex::new(conn));
     let auth = Auth::new(Arc::clone(&db), trusted_proxies)
         .map_err(|error| format!("cannot count users: {error}"))?;
-    let fetcher = Fetcher::new();
     let worker = worker::spawn(WorkerContext {
         db: Arc::clone(&db),
         fetcher: fetcher.clone(),
@@ -97,7 +100,12 @@ mod tests {
         let trusted = vec![TRUSTED_PEER.parse::<SocketAddr>().unwrap().ip()];
         let auth = Auth::new(Arc::clone(&db), trusted).unwrap();
         let (worker, _receiver) = worker::channel();
-        routes::router(AppState::new(auth, db, Fetcher::new(), worker))
+        routes::router(AppState::new(
+            auth,
+            db,
+            Fetcher::without_discovery(),
+            worker,
+        ))
     }
 
     fn home_request(peer: &str) -> Builder {
@@ -328,7 +336,7 @@ mod tests {
             INSERT_SUBSCRIPTION,
         ];
         conn.execute_batch(&setup.join(";")).unwrap();
-        let state = build_state(conn, Vec::new()).unwrap();
+        let state = build_state(conn, Vec::new(), Fetcher::without_discovery()).unwrap();
         worker::test_support::wait_for(|| {
             let status: String = state
                 .lock_db()

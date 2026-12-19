@@ -76,7 +76,12 @@ mod tests {
         let db = Arc::new(Mutex::new(conn));
         let auth = auth::Auth::new(Arc::clone(&db), Vec::new()).unwrap();
         let (worker, _receiver) = worker::channel();
-        router(AppState::new(auth, db, Fetcher::new(), worker))
+        router(AppState::new(
+            auth,
+            db,
+            Fetcher::without_discovery(),
+            worker,
+        ))
     }
 
     async fn send(router: Router, request: Request<Body>) -> Response {

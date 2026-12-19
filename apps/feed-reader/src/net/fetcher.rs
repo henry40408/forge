@@ -1,4 +1,5 @@
 use super::guard::{BlockedAddress, GuardedResolver};
+use super::nat64::Nat64Prefixes;
 use std::fmt;
 use std::io::Read;
 use std::time::Duration;
@@ -137,16 +138,29 @@ impl Request<'_> {
 #[derive(Clone)]
 pub struct Fetcher {
     agent: Agent,
+    prefixes: Nat64Prefixes,
 }
 
 impl Fetcher {
     pub fn new() -> Self {
-        Fetcher::with_resolver(GuardedResolver::system())
+        Fetcher::with_prefixes(Nat64Prefixes::system())
     }
 
-    fn with_resolver(resolver: impl Resolver) -> Self {
+    fn with_prefixes(prefixes: Nat64Prefixes) -> Self {
+        Fetcher::with_resolver(prefixes, GuardedResolver::system)
+    }
+
+    fn with_resolver<R: Resolver>(
+        prefixes: Nat64Prefixes,
+        guarded: impl FnOnce(Nat64Prefixes) -> R,
+    ) -> Self {
+        let resolver = guarded(prefixes.clone());
         let agent = Agent::with_parts(agent_config(), DefaultConnector::default(), resolver);
-        Fetcher { agent }
+        Fetcher { agent, prefixes }
+    }
+
+    pub fn refresh_nat64_prefixes(&self) {
+        self.prefixes.refresh();
     }
 
     pub fn get(
@@ -278,7 +292,13 @@ fn read_prefix(body: &mut Body, limit: u64) -> Result<Vec<u8>, FetchError> {
 #[cfg(test)]
 impl Fetcher {
     pub fn with_test_origin(origin: std::net::SocketAddr) -> Self {
-        Fetcher::with_resolver(super::test_server::TestOriginResolver::new(origin))
+        Fetcher::with_resolver(Nat64Prefixes::well_known_only(), |prefixes| {
+            super::test_server::TestOriginResolver::new(origin, prefixes)
+        })
+    }
+
+    pub fn without_discovery() -> Self {
+        Fetcher::with_prefixes(Nat64Prefixes::well_known_only())
     }
 }
 
@@ -557,8 +577,9 @@ mod tests {
     #[test]
     fn name_resolving_to_a_private_address_is_blocked_and_never_contacted() {
         let server = TestServer::start(|_| response("200 OK", &[], b"ok"));
-        let resolver = GuardedResolver::new(FixedResolver(vec![server.address()]));
-        let fetcher = Fetcher::with_resolver(resolver);
+        let fetcher = Fetcher::with_resolver(Nat64Prefixes::well_known_only(), |prefixes| {
+            GuardedResolver::new(FixedResolver(vec![server.address()]), prefixes)
+        });
         let url = Url::parse(&format!("http://rebind.test:{}/", server.address().port())).unwrap();
         let result = fetcher.get(&url, &Conditional::default(), FEED_LIMIT);
         assert_eq!(result, Err(FetchError::Blocked));
@@ -567,7 +588,9 @@ mod tests {
 
     #[test]
     fn unresolvable_host_is_reported() {
-        let fetcher = Fetcher::with_resolver(GuardedResolver::new(FixedResolver(Vec::new())));
+        let fetcher = Fetcher::with_resolver(Nat64Prefixes::well_known_only(), |prefixes| {
+            GuardedResolver::new(FixedResolver(Vec::new()), prefixes)
+        });
         let url = Url::parse("http://nowhere.test/").unwrap();
         let result = fetcher.get(&url, &Conditional::default(), FEED_LIMIT);
         assert_eq!(result, Err(FetchError::HostNotFound));
@@ -604,7 +627,7 @@ mod tests {
 
     #[test]
     fn agent_is_configured_without_proxy_and_with_limits() {
-        let config = Fetcher::new().agent.config().clone();
+        let config = Fetcher::without_discovery().agent.config().clone();
         assert!(config.proxy().is_none());
         assert_eq!(config.max_redirects(), MAX_REDIRECTS);
         assert!(!config.http_status_as_error());

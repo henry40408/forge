@@ -1,5 +1,6 @@
 mod fetcher;
 mod guard;
+mod nat64;
 #[cfg(test)]
 pub(crate) mod test_server;
 
