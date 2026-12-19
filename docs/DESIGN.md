@@ -1,0 +1,31 @@
+# Design
+
+- Swiss Style: grid, flush left, hierarchy by size and weight, whitespace, one accent
+- `packages/ui` is the only source of CSS, JS, and the page shell
+- Class names describe a visual role any app can use; apps adapt to this file, never the reverse
+- New components enter this file and `packages/ui` before any app uses them
+- Values live in `packages/ui/static/style.css`; tests in `packages/ui` enforce every rule they can
+
+## Look
+
+- System fonts only; two weights; five sizes plus a smaller icon letter
+- Flush left, ragged right; nothing centered or justified
+- One column; from 48rem `.split` puts the heading beside the content
+- No horizontal page scroll from 320px
+- Black, white, and grays plus Swiss flag red `#da291c`
+- Red marks only the top bar, alerts, errors, and focus
+- No shadows, gradients, rounded corners, or decorative images
+- Dark mode follows the system setting
+
+## Access
+
+- WCAG 2.2 AA contrast in light and dark
+- Everything works by keyboard with a visible focus ring
+- Every page works without JavaScript; no external fonts or resources
+
+## Apps
+
+- Build pages with `ui::page` or `ui::bare_page`
+- Semantic HTML first, then attributes, then classes: `meta`, `error`, `icon`, `list`, `muted`, `stack`, `split`, `visually-hidden`
+- No CSS, JS, `<style>`, `style=`, or inline scripts in apps
+- Every page test calls `ui::assert_contract`
