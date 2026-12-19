@@ -54,12 +54,11 @@ mod tests {
     use super::*;
     use crate::store::favicons::Icon;
     use crate::store::feeds::FeedFields;
-    use crate::store::subscriptions::subscribe;
     use axum::body::to_bytes;
 
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\nicon";
 
-    fn add_feed_with_icon(app: &App, subscriber: Option<i64>, icon: Option<Icon<'_>>) -> i64 {
+    fn add_feed_with_icon(app: &App, owner: i64, icon: Option<Icon<'_>>) -> i64 {
         let conn = app.state.lock_db();
         let fields = FeedFields {
             url: "https://example.com/feed.xml",
@@ -68,11 +67,11 @@ mod tests {
             icon_url: None,
             etag: None,
             last_modified: None,
+            title_from_opml: false,
         };
-        let feed_id = crate::store::feeds::find_or_insert(&conn, &fields).unwrap();
-        if let Some(user_id) = subscriber {
-            subscribe(&conn, user_id, feed_id, 0).unwrap();
-        }
+        let feed_id = crate::store::feeds::insert_for_user(&conn, owner, &fields)
+            .unwrap()
+            .unwrap();
         if let Some(icon) = icon {
             favicons::store(&conn, feed_id, icon, 9).unwrap();
         }
@@ -90,7 +89,7 @@ mod tests {
     async fn subscriber_receives_the_stored_icon_with_locked_down_headers() {
         let app = App::new();
         let alice = app.add_user("alice");
-        let feed = add_feed_with_icon(&app, Some(alice), png_icon());
+        let feed = add_feed_with_icon(&app, alice, png_icon());
         let response = app
             .send(get("alice", &format!("/favicons/{feed}?v=9")))
             .await;
@@ -112,27 +111,21 @@ mod tests {
         let app = App::new();
         let alice = app.add_user("alice");
         app.add_user("bob");
-        let feed = add_feed_with_icon(&app, Some(alice), png_icon());
-        let response = app.send(get("bob", &format!("/favicons/{feed}"))).await;
+        let feed = add_feed_with_icon(&app, alice, png_icon());
+        let path = format!("/favicons/{feed}");
+        let response = app.send(get("bob", &path)).await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         assert!(body.is_empty());
-    }
-
-    #[tokio::test]
-    async fn feed_nobody_subscribes_to_gets_not_found() {
-        let app = App::new();
-        app.add_user("alice");
-        let feed = add_feed_with_icon(&app, None, png_icon());
-        let response = app.send(get("alice", &format!("/favicons/{feed}"))).await;
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let owner = app.send(get("alice", &path)).await;
+        assert_eq!(owner.status(), StatusCode::OK);
     }
 
     #[tokio::test]
     async fn subscriber_without_icon_gets_not_found() {
         let app = App::new();
         let alice = app.add_user("alice");
-        let feed = add_feed_with_icon(&app, Some(alice), None);
+        let feed = add_feed_with_icon(&app, alice, None);
         let response = app.send(get("alice", &format!("/favicons/{feed}"))).await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }

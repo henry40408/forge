@@ -100,10 +100,7 @@ fn push_outline(entries: &mut Vec<OpmlEntry>, tag: &BytesStart) -> Result<(), Op
         return Err(OpmlError::TooManyItems);
     }
     entries.push(OpmlEntry {
-        title: attributes
-            .title
-            .or(attributes.text)
-            .unwrap_or_else(|| xml_url.clone()),
+        title: attributes.title.or(attributes.text).unwrap_or_default(),
         feed_url: absolute_http_url(&xml_url, None),
         site_url: attributes
             .html_url
@@ -124,9 +121,8 @@ fn read_attributes(tag: &BytesStart) -> Result<OutlineAttributes, quick_xml::err
     let mut attributes = OutlineAttributes::default();
     for attribute in tag.attributes() {
         let attribute = attribute?;
-        let value = attribute
-            .normalized_value(XmlVersion::Implicit1_0)?
-            .into_owned();
+        let value = attribute.normalized_value(XmlVersion::Implicit1_0)?;
+        let value = value.trim();
         if value.is_empty() {
             continue;
         }
@@ -137,7 +133,7 @@ fn read_attributes(tag: &BytesStart) -> Result<OutlineAttributes, quick_xml::err
             "htmlUrl" => &mut attributes.html_url,
             _ => continue,
         };
-        *slot = Some(value);
+        *slot = Some(value.to_owned());
     }
     Ok(attributes)
 }
@@ -236,13 +232,23 @@ mod tests {
                     "https://mid.example/rss",
                     Some("https://mid.example/")
                 ),
-                entry(
-                    "https://top.example/atom.xml",
-                    "https://top.example/atom.xml",
-                    None
-                ),
+                entry("", "https://top.example/atom.xml", None),
             ]
         );
+    }
+
+    #[test]
+    fn blank_or_padded_names_fall_back_and_are_trimmed() {
+        let text = r#"<opml><body><outline title=" " text="Name" xmlUrl="https://e.example/f"/><outline title="  A  " xmlUrl="https://e.example/g"/></body></opml>"#;
+        let entries = parse_text(text).unwrap();
+        assert_eq!(entries[0].title, "Name");
+        assert_eq!(entries[1].title, "A");
+    }
+
+    #[test]
+    fn outline_without_a_name_has_an_empty_title_not_the_url() {
+        let text = r#"<opml><body><outline xmlUrl="https://e.example/f"/></body></opml>"#;
+        assert_eq!(parse_text(text).unwrap()[0].title, "");
     }
 
     #[test]

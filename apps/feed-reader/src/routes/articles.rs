@@ -131,7 +131,6 @@ mod tests {
     use crate::sanitize::{clean, scan_images};
     use crate::state::now;
     use crate::store::articles::NewArticle;
-    use crate::store::subscriptions::subscribe;
     use crate::store::test_support::{add_feed, add_user, open};
     use crate::worker;
     use auth::Auth;
@@ -144,6 +143,7 @@ mod tests {
     use tower::ServiceExt;
     use url::Url;
 
+    const FEED_URL: &str = "https://example.com/feed.xml";
     const PEER: &str = "10.0.0.1:4000";
     const PROXY: &str = "10.0.0.1";
     const PUBLISHED_AT: i64 = 1_700_000_000;
@@ -157,20 +157,17 @@ mod tests {
     struct Harness {
         db: Arc<Mutex<Connection>>,
         router: Router,
-        feed: i64,
     }
 
     impl Harness {
         fn new() -> Self {
             let db = Arc::new(Mutex::new(open()));
-            let feed = add_feed(&db.lock().unwrap(), "https://example.com/feed.xml");
             let auth = Auth::new(Arc::clone(&db), vec![PROXY.parse().unwrap()]).unwrap();
             let (worker, _receiver) = worker::channel();
             let state = AppState::new(auth, Arc::clone(&db), Fetcher::without_discovery(), worker);
             Harness {
                 db,
                 router: crate::routes::router(state),
-                feed,
             }
         }
 
@@ -192,11 +189,21 @@ mod tests {
 
         fn subscribed_user(&self, username: &str) -> (i64, String) {
             let (user, cookie) = self.user_with_session(username);
-            subscribe(&self.conn(), user, self.feed, 0).unwrap();
+            add_feed(&self.conn(), user, FEED_URL);
             (user, cookie)
         }
 
-        fn insert_article(&self, title: &str, published_at: i64, content: &str) -> i64 {
+        fn feed_of(&self, user: i64) -> i64 {
+            self.conn()
+                .query_row(
+                    "SELECT id FROM feeds WHERE user_id = ?1 ORDER BY id LIMIT 1",
+                    [user],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        }
+
+        fn insert_article(&self, feed: i64, title: &str, published_at: i64, content: &str) -> i64 {
             let conn = self.conn();
             let article = NewArticle {
                 dedup_key: title,
@@ -205,13 +212,13 @@ mod tests {
                 published_at,
                 content,
             };
-            articles::insert_new(&conn, self.feed, &article).unwrap();
+            articles::insert_new(&conn, feed, &article).unwrap();
             conn.last_insert_rowid()
         }
 
-        fn add_ok_feed(&self, url: &str, title: &str) -> i64 {
+        fn add_ok_feed(&self, user: i64, url: &str, title: &str) -> i64 {
             let conn = self.conn();
-            let feed = add_feed(&conn, url);
+            let feed = add_feed(&conn, user, url);
             conn.execute(
                 "UPDATE feeds SET fetch_status = 'ok', title = ?2 WHERE id = ?1",
                 rusqlite::params![feed, title],
@@ -233,10 +240,6 @@ mod tests {
                 };
                 articles::insert_new(&conn, feed, &article).unwrap();
             }
-        }
-
-        fn subscribe_to(&self, user: i64, feed: i64) {
-            subscribe(&self.conn(), user, feed, 0).unwrap();
         }
 
         fn store_of(&self, feed: i64) -> (Option<String>, Option<i64>) {
@@ -294,7 +297,7 @@ mod tests {
         fn read_marks_of(&self, user: i64) -> i64 {
             self.conn()
                 .query_row(
-                    "SELECT count(*) FROM read_articles WHERE user_id = ?1",
+                    "SELECT count(*) FROM read_articles r JOIN articles a ON a.id = r.article_id JOIN feeds f ON f.id = a.feed_id WHERE f.user_id = ?1",
                     [user],
                     |row| row.get(0),
                 )
@@ -310,9 +313,10 @@ mod tests {
     #[tokio::test]
     async fn other_users_article_is_not_found() {
         let harness = Harness::new();
-        let (_, alice) = harness.subscribed_user("alice");
+        let (alice_id, alice) = harness.subscribed_user("alice");
         let (_, bob) = harness.user_with_session("bob");
-        let article = harness.insert_article("secret", PUBLISHED_AT, "<p>x</p>");
+        let feed = harness.feed_of(alice_id);
+        let article = harness.insert_article(feed, "secret", PUBLISHED_AT, "<p>x</p>");
         let uri = format!("/articles/{article}");
         assert_eq!(
             harness.get_with_cookie(&uri, &alice).await.status(),
@@ -327,9 +331,10 @@ mod tests {
     #[tokio::test]
     async fn article_content_is_sanitized_and_images_rewritten() {
         let harness = Harness::new();
-        let (_, cookie) = harness.subscribed_user("alice");
+        let (user, cookie) = harness.subscribed_user("alice");
         let content = r#"<p>hi</p><script>alert(1)</script><img src="https://img.example.net/a.png" alt="外部"><img src="/rel.png" alt="相對">"#;
-        let article = harness.insert_article("post", PUBLISHED_AT, content);
+        let feed = harness.feed_of(user);
+        let article = harness.insert_article(feed, "post", PUBLISHED_AT, content);
         let response = harness
             .get_with_cookie(&format!("/articles/{article}"), &cookie)
             .await;
@@ -346,9 +351,10 @@ mod tests {
     #[tokio::test]
     async fn rewritten_image_numbers_match_the_image_route() {
         let harness = Harness::new();
-        let (_, cookie) = harness.subscribed_user("alice");
+        let (user, cookie) = harness.subscribed_user("alice");
         let content = r#"<img src="data:image/png;base64,AA" alt="skip"><img src="https://img.example.net/a.png" alt="one"><img alt="none"><img src="/rel.png" alt="two">"#;
-        let article = harness.insert_article("post", PUBLISHED_AT, content);
+        let feed = harness.feed_of(user);
+        let article = harness.insert_article(feed, "post", PUBLISHED_AT, content);
         let base = Url::parse("https://example.com/post").unwrap();
         let route_images = scan_images(&clean(content, Some(&base)));
         let body = text(
@@ -378,21 +384,19 @@ mod tests {
     #[tokio::test]
     async fn untitled_feed_is_named_by_its_url_on_home_and_article() {
         let harness = Harness::new();
-        let (_, cookie) = harness.subscribed_user("alice");
+        let (user, cookie) = harness.subscribed_user("alice");
+        let feed = harness.feed_of(user);
         harness
             .conn()
-            .execute(
-                "UPDATE feeds SET title = '  ' WHERE id = ?1",
-                [harness.feed],
-            )
+            .execute("UPDATE feeds SET title = '  ' WHERE id = ?1", [feed])
             .unwrap();
-        let article = harness.insert_article("post", PUBLISHED_AT, "<p>x</p>");
+        let article = harness.insert_article(feed, "post", PUBLISHED_AT, "<p>x</p>");
         let home = text(harness.get_with_cookie("/", &cookie).await).await;
         let detail_uri = format!("/articles/{article}");
         let detail = text(harness.get_with_cookie(&detail_uri, &cookie).await).await;
         assert!(home.contains(&format!(
             r#"<h3><a href="/sites/{}"><span><span class="icon" aria-hidden="true">h</span><span>https://example.com/feed.xml</span></span></a></h3>"#,
-            harness.feed
+            feed
         )));
         assert!(detail.contains(
             r#"aria-hidden="true">h</span><span>https://example.com/feed.xml</span></span></a> ·"#
@@ -402,11 +406,12 @@ mod tests {
     #[tokio::test]
     async fn article_page_links_the_site_name_to_its_site_page() {
         let harness = Harness::new();
-        let (_, cookie) = harness.subscribed_user("alice");
-        let article = harness.insert_article("post", PUBLISHED_AT, "<p>x</p>");
+        let (user, cookie) = harness.subscribed_user("alice");
+        let feed = harness.feed_of(user);
+        let article = harness.insert_article(feed, "post", PUBLISHED_AT, "<p>x</p>");
         let uri = format!("/articles/{article}");
         let body = text(harness.get_with_cookie(&uri, &cookie).await).await;
-        let link = format!(r#"<p class="meta"><a href="/sites/{}">"#, harness.feed);
+        let link = format!(r#"<p class="meta"><a href="/sites/{feed}">"#);
         assert!(body.contains(&link));
         assert!(body.contains(r#"<span>Feed</span></span></a> · <time"#));
     }
@@ -426,8 +431,9 @@ mod tests {
     #[tokio::test]
     async fn article_page_carries_page_csp() {
         let harness = Harness::new();
-        let (_, cookie) = harness.subscribed_user("alice");
-        let article = harness.insert_article("post", PUBLISHED_AT, "<p>x</p>");
+        let (user, cookie) = harness.subscribed_user("alice");
+        let feed = harness.feed_of(user);
+        let article = harness.insert_article(feed, "post", PUBLISHED_AT, "<p>x</p>");
         let response = harness
             .get_with_cookie(&format!("/articles/{article}"), &cookie)
             .await;
@@ -437,15 +443,16 @@ mod tests {
     #[tokio::test]
     async fn home_shows_favicon_when_feed_has_one() {
         let harness = Harness::new();
-        let (_, cookie) = harness.subscribed_user("alice");
-        harness.insert_article("post", PUBLISHED_AT, "<p>x</p>");
+        let (user, cookie) = harness.subscribed_user("alice");
+        let feed = harness.feed_of(user);
+        harness.insert_article(feed, "post", PUBLISHED_AT, "<p>x</p>");
         let icon = crate::store::favicons::Icon {
             content_type: "image/png",
             body: &[1, 2, 3],
         };
-        crate::store::favicons::store(&harness.conn(), harness.feed, icon, 0).unwrap();
+        crate::store::favicons::store(&harness.conn(), feed, icon, 0).unwrap();
         let body = text(harness.get_with_cookie("/", &cookie).await).await;
-        assert!(body.contains(&format!(r#"src="/favicons/{}?v=0""#, harness.feed)));
+        assert!(body.contains(&format!(r#"src="/favicons/{feed}?v=0""#)));
         assert!(!body.contains(r#"aria-hidden="true">F<"#));
     }
 
@@ -462,15 +469,12 @@ mod tests {
         let harness = Harness::new();
         let (user, cookie) = harness.user_with_session("alice");
         let recent = now() - 2 * DAY;
-        let quiet = harness.add_ok_feed("https://quiet.example/feed.xml", "Quiet Site");
-        let steady = harness.add_ok_feed("https://steady.example/feed.xml", "Steady Site");
-        let busy = harness.add_ok_feed("https://busy.example/feed.xml", "Busy Site");
+        let quiet = harness.add_ok_feed(user, "https://quiet.example/feed.xml", "Quiet Site");
+        let steady = harness.add_ok_feed(user, "https://steady.example/feed.xml", "Steady Site");
+        let busy = harness.add_ok_feed(user, "https://busy.example/feed.xml", "Busy Site");
         harness.add_posts(quiet, "quiet", 1, recent);
         harness.add_posts(steady, "steady", 6, recent);
         harness.add_posts(busy, "busy", 31, recent);
-        for feed in [busy, quiet, steady] {
-            harness.subscribe_to(user, feed);
-        }
         let body = text(harness.get_with_cookie("/", &cookie).await).await;
         let occasional = position(&body, "<h2>偶爾更新</h2>");
         let regular = position(&body, "<h2>經常更新</h2>");
@@ -488,8 +492,8 @@ mod tests {
     #[tokio::test]
     async fn home_shows_no_unread_counts() {
         let harness = Harness::new();
-        let (_, cookie) = harness.subscribed_user("alice");
-        harness.add_posts(harness.feed, "post", 5, PUBLISHED_AT);
+        let (user, cookie) = harness.subscribed_user("alice");
+        harness.add_posts(harness.feed_of(user), "post", 5, PUBLISHED_AT);
         let body = text(harness.get_with_cookie("/", &cookie).await).await;
         assert!(!body.contains("未讀"));
         assert!(!body.contains("篇"));
@@ -498,8 +502,8 @@ mod tests {
     #[tokio::test]
     async fn home_ignores_the_query_string() {
         let harness = Harness::new();
-        let (_, cookie) = harness.subscribed_user("alice");
-        harness.add_posts(harness.feed, "post", 51, PUBLISHED_AT);
+        let (user, cookie) = harness.subscribed_user("alice");
+        harness.add_posts(harness.feed_of(user), "post", 51, PUBLISHED_AT);
         let plain = text(harness.get_with_cookie("/", &cookie).await).await;
         let queried = text(harness.get_with_cookie("/?before=2.2", &cookie).await).await;
         assert_eq!(plain, queried);
@@ -509,19 +513,22 @@ mod tests {
     #[tokio::test]
     async fn home_marks_opened_articles_read_and_keeps_listing_them() {
         let harness = Harness::new();
-        let (_, alice) = harness.subscribed_user("alice");
-        let (_, bob) = harness.subscribed_user("bob");
-        let opened = harness.insert_article("opened", PUBLISHED_AT, "<p>x</p>");
-        harness.insert_article("untouched", PUBLISHED_AT - 1, "<p>x</p>");
+        let (alice_id, alice) = harness.subscribed_user("alice");
+        let (bob_id, bob) = harness.subscribed_user("bob");
+        let alices_feed = harness.feed_of(alice_id);
+        let bobs_feed = harness.feed_of(bob_id);
+        let alices_opened = harness.insert_article(alices_feed, "opened", PUBLISHED_AT, "<p>x</p>");
+        harness.insert_article(alices_feed, "untouched", PUBLISHED_AT - 1, "<p>x</p>");
+        let bobs_opened = harness.insert_article(bobs_feed, "opened", PUBLISHED_AT, "<p>x</p>");
         harness
-            .get_with_cookie(&format!("/articles/{opened}"), &alice)
+            .get_with_cookie(&format!("/articles/{alices_opened}"), &alice)
             .await;
         let for_alice = text(harness.get_with_cookie("/", &alice).await).await;
         let for_bob = text(harness.get_with_cookie("/", &bob).await).await;
         let read_item = format!(
-            r#"<li class="muted"><a href="/articles/{opened}">opened<span class="visually-hidden">（已讀）</span></a>"#
+            r#"<li class="muted"><a href="/articles/{alices_opened}">opened<span class="visually-hidden">（已讀）</span></a>"#
         );
-        let unread_item = format!(r#"<li><a href="/articles/{opened}">opened</a>"#);
+        let unread_item = format!(r#"<li><a href="/articles/{bobs_opened}">opened</a>"#);
         assert!(for_alice.contains(&read_item));
         assert!(for_alice.contains(">untouched</a>"));
         assert!(for_bob.contains(&unread_item));
@@ -534,16 +541,15 @@ mod tests {
         let harness = Harness::new();
         let (alice, alice_cookie) = harness.user_with_session("alice");
         let (bob, bob_cookie) = harness.user_with_session("bob");
-        let alices = harness.add_ok_feed("https://alice.example/feed.xml", "Alice Site");
-        let bobs = harness.add_ok_feed("https://bob.example/feed.xml", "Bob Site");
+        let alices = harness.add_ok_feed(alice, "https://alice.example/feed.xml", "Alice Site");
+        let bobs = harness.add_ok_feed(bob, "https://bob.example/feed.xml", "Bob Site");
         harness.add_posts(alices, "alice-post", 1, PUBLISHED_AT);
         harness.add_posts(bobs, "bob-post", 1, PUBLISHED_AT);
-        harness.subscribe_to(alice, alices);
-        harness.subscribe_to(bob, bobs);
         let for_bob = text(harness.get_with_cookie("/", &bob_cookie).await).await;
         assert!(for_bob.contains("Bob Site") && for_bob.contains("bob-post-0"));
         assert!(!for_bob.contains("Alice Site") && !for_bob.contains("alice-post-0"));
         let for_alice = text(harness.get_with_cookie("/", &alice_cookie).await).await;
+        assert!(for_alice.contains("Alice Site") && for_alice.contains("alice-post-0"));
         assert!(!for_alice.contains("Bob Site") && !for_alice.contains("bob-post-0"));
     }
 
@@ -563,12 +569,13 @@ mod tests {
             .conn()
             .execute("UPDATE feeds SET fetch_status = 'ok'", [])
             .unwrap();
-        harness.add_posts(harness.feed, "early", 4, TODAY_START - 2 * DAY);
+        let feed = harness.feed_of(user);
+        harness.add_posts(feed, "early", 4, TODAY_START - 2 * DAY);
         assert_eq!(
             heading_order(&harness.groups_at(user, MORNING)),
             [Frequency::Occasional]
         );
-        harness.add_posts(harness.feed, "late", 1, TODAY_START - DAY);
+        harness.add_posts(feed, "late", 1, TODAY_START - DAY);
         assert_eq!(
             heading_order(&harness.groups_at(user, EVENING)),
             [Frequency::Occasional]
@@ -587,9 +594,10 @@ mod tests {
             .conn()
             .execute("UPDATE feeds SET fetch_status = 'ok'", [])
             .unwrap();
-        harness.add_posts(harness.feed, "early", 2, LAST_WEEK);
+        let feed = harness.feed_of(user);
+        harness.add_posts(feed, "early", 2, LAST_WEEK);
         harness.groups_at(user, MORNING);
-        harness.add_posts(harness.feed, "regenerated", 40, LAST_WEEK - DAY);
+        harness.add_posts(feed, "regenerated", 40, LAST_WEEK - DAY);
         assert_eq!(
             heading_order(&harness.groups_at(user, EVENING)),
             [Frequency::Occasional]
@@ -604,14 +612,15 @@ mod tests {
     fn pending_feed_is_shown_as_occasional_without_writing_until_fetched() {
         let harness = Harness::new();
         let (user, _) = harness.subscribed_user("alice");
+        let feed = harness.feed_of(user);
         let before = harness.conn().total_changes();
         let groups = harness.groups_at(user, MORNING);
         assert_eq!(harness.conn().total_changes(), before);
         assert_eq!(heading_order(&groups), [Frequency::Occasional]);
-        assert_eq!(site_ids(&groups[0]), [harness.feed]);
+        assert_eq!(site_ids(&groups[0]), [feed]);
         assert!(groups[0].sites[0].posts.is_empty());
-        assert_eq!(harness.store_of(harness.feed), (None, None));
-        harness.add_posts(harness.feed, "first-fetch", 40, LAST_WEEK);
+        assert_eq!(harness.store_of(feed), (None, None));
+        harness.add_posts(feed, "first-fetch", 40, LAST_WEEK);
         harness
             .conn()
             .execute("UPDATE feeds SET fetch_status = 'ok'", [])
@@ -620,7 +629,7 @@ mod tests {
         assert_eq!(heading_order(&groups), [Frequency::Frequent]);
         let stored_day = Some(TODAY_START / DAY);
         assert_eq!(
-            harness.store_of(harness.feed),
+            harness.store_of(feed),
             (Some("frequent".to_owned()), stored_day)
         );
     }
@@ -633,9 +642,10 @@ mod tests {
             .conn()
             .execute("UPDATE feeds SET fetch_status = 'ok'", [])
             .unwrap();
-        harness.add_posts(harness.feed, "post", 7, LAST_WEEK);
+        let feed = harness.feed_of(user);
+        harness.add_posts(feed, "post", 7, LAST_WEEK);
         let first = harness.groups_at(user, MORNING);
-        assert_ne!(harness.store_of(harness.feed), (None, None));
+        assert_ne!(harness.store_of(feed), (None, None));
         let settled = harness.conn().total_changes();
         let second = harness.groups_at(user, EVENING);
         assert_eq!(site_ids(&second[0]), site_ids(&first[0]));
@@ -646,14 +656,11 @@ mod tests {
     fn sites_in_a_group_are_ordered_by_newest_post_with_empty_sites_last() {
         let harness = Harness::new();
         let (user, _) = harness.user_with_session("alice");
-        let older = harness.add_ok_feed("https://older.example/feed.xml", "Older");
-        let newer = harness.add_ok_feed("https://newer.example/feed.xml", "Newer");
-        let empty = harness.add_ok_feed("https://empty.example/feed.xml", "Empty");
+        let older = harness.add_ok_feed(user, "https://older.example/feed.xml", "Older");
+        let newer = harness.add_ok_feed(user, "https://newer.example/feed.xml", "Newer");
+        let empty = harness.add_ok_feed(user, "https://empty.example/feed.xml", "Empty");
         harness.add_posts(older, "older", 1, LAST_WEEK);
         harness.add_posts(newer, "newer", 1, LAST_WEEK + DAY);
-        for feed in [empty, older, newer] {
-            harness.subscribe_to(user, feed);
-        }
         let groups = harness.groups_at(user, MORNING);
         assert_eq!(heading_order(&groups), [Frequency::Occasional]);
         assert_eq!(site_ids(&groups[0]), [newer, older, empty]);
@@ -664,14 +671,20 @@ mod tests {
         let harness = Harness::new();
         let (alice, alice_cookie) = harness.subscribed_user("alice");
         let (bob, bob_cookie) = harness.subscribed_user("bob");
-        let article = harness.insert_article("post", PUBLISHED_AT, "<p>x</p>");
-        let uri = format!("/articles/{article}");
-        harness.get_with_cookie(&uri, &alice_cookie).await;
+        let alices_article =
+            harness.insert_article(harness.feed_of(alice), "post", PUBLISHED_AT, "<p>x</p>");
+        let bobs_article =
+            harness.insert_article(harness.feed_of(bob), "post", PUBLISHED_AT, "<p>x</p>");
+        harness
+            .get_with_cookie(&format!("/articles/{alices_article}"), &alice_cookie)
+            .await;
         assert_eq!(
             (harness.read_marks_of(alice), harness.read_marks_of(bob)),
             (1, 0)
         );
-        harness.get_with_cookie(&uri, &bob_cookie).await;
+        harness
+            .get_with_cookie(&format!("/articles/{bobs_article}"), &bob_cookie)
+            .await;
         assert_eq!(
             (harness.read_marks_of(alice), harness.read_marks_of(bob)),
             (1, 1)
@@ -682,7 +695,8 @@ mod tests {
     async fn reopening_a_read_article_writes_nothing() {
         let harness = Harness::new();
         let (user, cookie) = harness.subscribed_user("alice");
-        let article = harness.insert_article("post", PUBLISHED_AT, "<p>x</p>");
+        let article =
+            harness.insert_article(harness.feed_of(user), "post", PUBLISHED_AT, "<p>x</p>");
         let uri = format!("/articles/{article}");
         harness.get_with_cookie(&uri, &cookie).await;
         let before = harness.conn().total_changes();
@@ -696,7 +710,8 @@ mod tests {
     async fn head_requests_are_served_without_marking() {
         let harness = Harness::new();
         let (user, cookie) = harness.subscribed_user("alice");
-        let article = harness.insert_article("post", PUBLISHED_AT, "<p>x</p>");
+        let article =
+            harness.insert_article(harness.feed_of(user), "post", PUBLISHED_AT, "<p>x</p>");
         let before = harness.conn().total_changes();
         let uri = format!("/articles/{article}");
         let response = harness
@@ -711,7 +726,8 @@ mod tests {
     async fn prefetch_requests_are_served_without_marking() {
         let harness = Harness::new();
         let (user, cookie) = harness.subscribed_user("alice");
-        let article = harness.insert_article("post", PUBLISHED_AT, "<p>x</p>");
+        let article =
+            harness.insert_article(harness.feed_of(user), "post", PUBLISHED_AT, "<p>x</p>");
         let speculative = [
             ("sec-purpose", "prefetch"),
             ("sec-purpose", "prefetch;prerender"),
@@ -733,11 +749,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn another_users_open_attempt_leaves_the_owners_article_unread() {
+        let harness = Harness::new();
+        let (alice_id, alice) = harness.subscribed_user("alice");
+        let (_, bob) = harness.subscribed_user("bob");
+        let article = harness.insert_article(
+            harness.feed_of(alice_id),
+            "shared",
+            PUBLISHED_AT,
+            "<p>x</p>",
+        );
+        let unread_item = format!(r#"<li><a href="/articles/{article}">shared</a>"#);
+        let read_item = format!(
+            r#"<li class="muted"><a href="/articles/{article}">shared<span class="visually-hidden">（已讀）</span></a>"#
+        );
+        assert_eq!(
+            harness
+                .get_with_cookie(&format!("/articles/{article}"), &bob)
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        let after_bob = text(harness.get_with_cookie("/", &alice).await).await;
+        assert!(after_bob.contains(&unread_item));
+        assert_eq!(harness.read_marks_of(alice_id), 0);
+        assert_eq!(
+            harness
+                .get_with_cookie(&format!("/articles/{article}"), &alice)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        let after_alice = text(harness.get_with_cookie("/", &alice).await).await;
+        assert!(after_alice.contains(&read_item));
+    }
+
+    #[tokio::test]
     async fn articles_the_user_cannot_see_are_not_found_and_never_marked() {
         let harness = Harness::new();
         let (alice, _) = harness.subscribed_user("alice");
         let (bob, bob_cookie) = harness.user_with_session("bob");
-        let article = harness.insert_article("secret", PUBLISHED_AT, "<p>x</p>");
+        let article =
+            harness.insert_article(harness.feed_of(alice), "secret", PUBLISHED_AT, "<p>x</p>");
         let before = harness.conn().total_changes();
         for id in [article, article + 1] {
             let response = harness

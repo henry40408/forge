@@ -1,7 +1,7 @@
 use crate::feed::{self, FeedError, ParsedEntry, ParsedFeed};
 use crate::net::{Conditional, FEED_LIMIT, FetchError, Fetched, Fetcher};
 use crate::store::articles::{self, NewArticle};
-use crate::store::feeds::{self, FeedFields};
+use crate::store::feeds::{self, FetchedMetadata};
 use rusqlite::{Connection, Transaction};
 use url::Url;
 
@@ -31,19 +31,15 @@ pub enum FetchOutcome {
 pub struct SaveOutcome<'a> {
     pub feed_id: i64,
     pub feed_url: &'a str,
-    pub outcome: FetchOutcome,
+    pub outcome: &'a FetchOutcome,
     pub now: i64,
 }
 
-pub fn fetch_feed(fetcher: &Fetcher, feed: &FeedToFetch) -> FetchOutcome {
-    let Ok(url) = Url::parse(&feed.url) else {
+pub fn fetch_feed(fetcher: &Fetcher, url: &str, conditional: &Conditional) -> FetchOutcome {
+    let Ok(url) = Url::parse(url) else {
         return FetchOutcome::Failed(FetchError::Connect);
     };
-    let conditional = Conditional {
-        etag: feed.etag.clone(),
-        last_modified: feed.last_modified.clone(),
-    };
-    match fetcher.get(&url, &conditional, FEED_LIMIT) {
+    match fetcher.get(&url, conditional, FEED_LIMIT) {
         Ok(Fetched::NotModified) => FetchOutcome::NotModified,
         Ok(Fetched::Body {
             bytes,
@@ -80,7 +76,7 @@ pub fn save_outcome(tx: &Transaction, save: &SaveOutcome<'_>) -> rusqlite::Resul
 }
 
 fn apply_outcome(tx: &Connection, save: &SaveOutcome<'_>) -> rusqlite::Result<()> {
-    match &save.outcome {
+    match save.outcome {
         FetchOutcome::NotModified => {
             feeds::set_fetch_result(tx, save.feed_id, OK, None)?;
             Ok(())
@@ -95,15 +91,14 @@ fn apply_outcome(tx: &Connection, save: &SaveOutcome<'_>) -> rusqlite::Result<()
             etag,
             last_modified,
         } => {
-            let fields = FeedFields {
-                url: save.feed_url,
-                title: &feed.title,
+            let metadata = FetchedMetadata {
+                title: Some(feed.title.as_str()).filter(|title| !title.trim().is_empty()),
                 site_url: feed.site_url.as_str(),
                 icon_url: feed.icon_url.as_ref().map(Url::as_str),
                 etag: etag.as_deref(),
                 last_modified: last_modified.as_deref(),
             };
-            save_parsed(tx, save, &fields, &feed.entries)
+            save_parsed(tx, save, &metadata, &feed.entries)
         }
     }
 }
@@ -111,10 +106,10 @@ fn apply_outcome(tx: &Connection, save: &SaveOutcome<'_>) -> rusqlite::Result<()
 fn save_parsed(
     tx: &Connection,
     save: &SaveOutcome<'_>,
-    fields: &FeedFields,
+    metadata: &FetchedMetadata,
     entries: &[ParsedEntry],
 ) -> rusqlite::Result<()> {
-    feeds::update_metadata(tx, save.feed_id, fields)?;
+    feeds::update_metadata(tx, save.feed_id, metadata)?;
     feeds::set_fetch_result(tx, save.feed_id, OK, None)?;
     if insert_entries(tx, save.feed_id, entries, save.now)? {
         feeds::touch_updated_at(tx, save.feed_id, save.now)?;
@@ -157,22 +152,26 @@ fn published_at(published: Option<i64>, now: i64) -> i64 {
 mod tests {
     use super::*;
     use crate::net::test_server::{TestServer, response};
-    use crate::store::test_support::{add_feed, open};
+    use crate::store::test_support::{add_feed, add_user, open};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     const NOW: i64 = 1_700_000_000;
+    const BLANK_TITLE_RSS: &str = r#"<?xml version="1.0"?><rss version="2.0"><channel><title>   </title><link>https://example.com/</link><item><guid>a</guid><title>First</title><link>https://example.com/a</link><pubDate>Tue, 01 Nov 2022 10:00:00 +0000</pubDate><description>one</description></item></channel></rss>"#;
     const ETAG: &str = "\"v1\"";
     const RSS: &str = r#"<?xml version="1.0"?><rss version="2.0"><channel><title>Example</title><link>https://example.com/</link><item><guid>a</guid><title>First</title><link>https://example.com/a</link><pubDate>Tue, 01 Nov 2022 10:00:00 +0000</pubDate><description>one</description></item><item><guid>b</guid><title>Second</title><link>https://example.com/b</link><pubDate>Wed, 02 Nov 2022 10:00:00 +0000</pubDate><description>two</description></item></channel></rss>"#;
+
+    fn add_alices_feed(conn: &Connection, url: &str) -> i64 {
+        let user = add_user(conn, "alice");
+        add_feed(conn, user, url)
+    }
 
     fn feed_url(server: &TestServer) -> String {
         server.url("/feed.xml").to_string()
     }
 
-    fn to_fetch(id: i64, url: &str, etag: Option<&str>) -> FeedToFetch {
-        FeedToFetch {
-            id,
-            url: url.to_owned(),
+    fn conditional(etag: Option<&str>) -> Conditional {
+        Conditional {
             etag: etag.map(str::to_owned),
             last_modified: None,
         }
@@ -182,7 +181,7 @@ mod tests {
         conn: &mut Connection,
         id: i64,
         url: &str,
-        outcome: FetchOutcome,
+        outcome: &FetchOutcome,
     ) -> rusqlite::Result<()> {
         let save = SaveOutcome {
             feed_id: id,
@@ -233,9 +232,9 @@ mod tests {
         let fetcher = server.fetcher();
         let url = feed_url(&server);
         let mut conn = open();
-        let id = add_feed(&conn, &url);
-        let outcome = fetch_feed(&fetcher, &to_fetch(id, &url, None));
-        save(&mut conn, id, &url, outcome).unwrap();
+        let id = add_alices_feed(&conn, &url);
+        let outcome = fetch_feed(&fetcher, &url, &conditional(None));
+        save(&mut conn, id, &url, &outcome).unwrap();
         assert_eq!(article_count(&conn), 2);
         assert_eq!(feed_state(&conn, id), ("ok".to_owned(), None));
         assert_eq!(feed_title(&conn, id), "Example");
@@ -254,13 +253,13 @@ mod tests {
         let fetcher = server.fetcher();
         let url = feed_url(&server);
         let mut conn = open();
-        let id = add_feed(&conn, &url);
-        let first = fetch_feed(&fetcher, &to_fetch(id, &url, None));
-        save(&mut conn, id, &url, first).unwrap();
+        let id = add_alices_feed(&conn, &url);
+        let first = fetch_feed(&fetcher, &url, &conditional(None));
+        save(&mut conn, id, &url, &first).unwrap();
         let before = conn.total_changes();
-        let second = fetch_feed(&fetcher, &to_fetch(id, &url, Some(ETAG)));
+        let second = fetch_feed(&fetcher, &url, &conditional(Some(ETAG)));
         assert_eq!(second, FetchOutcome::NotModified);
-        save(&mut conn, id, &url, second).unwrap();
+        save(&mut conn, id, &url, &second).unwrap();
         assert_eq!(conn.total_changes(), before);
     }
 
@@ -270,13 +269,13 @@ mod tests {
         let fetcher = server.fetcher();
         let url = feed_url(&server);
         let mut conn = open();
-        let id = add_feed(&conn, &url);
+        let id = add_alices_feed(&conn, &url);
         for now in [NOW, NOW + 60] {
-            let outcome = fetch_feed(&fetcher, &to_fetch(id, &url, None));
+            let outcome = fetch_feed(&fetcher, &url, &conditional(None));
             let save = SaveOutcome {
                 feed_id: id,
                 feed_url: &url,
-                outcome,
+                outcome: &outcome,
                 now,
             };
             commit_save(&mut conn, &save).unwrap();
@@ -299,21 +298,21 @@ mod tests {
         let fetcher = server.fetcher();
         let url = feed_url(&server);
         let mut conn = open();
-        let id = add_feed(&conn, &url);
-        let first = fetch_feed(&fetcher, &to_fetch(id, &url, None));
-        save(&mut conn, id, &url, first).unwrap();
+        let id = add_alices_feed(&conn, &url);
+        let first = fetch_feed(&fetcher, &url, &conditional(None));
+        save(&mut conn, id, &url, &first).unwrap();
         failing.store(true, Ordering::SeqCst);
-        let failure = fetch_feed(&fetcher, &to_fetch(id, &url, None));
+        let failure = fetch_feed(&fetcher, &url, &conditional(None));
         assert_eq!(failure, FetchOutcome::Failed(FetchError::Status(500)));
-        save(&mut conn, id, &url, failure).unwrap();
+        save(&mut conn, id, &url, &failure).unwrap();
         assert_eq!(article_count(&conn), 2);
         assert_eq!(
             feed_state(&conn, id),
             ("failed".to_owned(), Some("伺服器回應 HTTP 500".to_owned()))
         );
         let before = conn.total_changes();
-        let again = fetch_feed(&fetcher, &to_fetch(id, &url, None));
-        save(&mut conn, id, &url, again).unwrap();
+        let again = fetch_feed(&fetcher, &url, &conditional(None));
+        save(&mut conn, id, &url, &again).unwrap();
         assert_eq!(conn.total_changes(), before);
     }
 
@@ -323,13 +322,14 @@ mod tests {
         let fetcher = server.fetcher();
         let url = feed_url(&server);
         let mut conn = open();
-        let id = add_feed(&conn, &url);
-        let outcome = fetch_feed(&fetcher, &to_fetch(id, &url, None));
+        let user = add_user(&conn, "alice");
+        let id = add_feed(&conn, user, &url);
+        let outcome = fetch_feed(&fetcher, &url, &conditional(None));
         conn.execute("DELETE FROM feeds WHERE id = ?1", [id])
             .unwrap();
-        let resubscribed = add_feed(&conn, &url);
+        let resubscribed = add_feed(&conn, user, &url);
         let before = conn.total_changes();
-        save(&mut conn, id, &url, outcome).unwrap();
+        save(&mut conn, id, &url, &outcome).unwrap();
         assert_eq!(conn.total_changes(), before);
         assert_ne!(resubscribed, id);
         assert_eq!(article_count(&conn), 0);
@@ -337,6 +337,35 @@ mod tests {
             feed_state(&conn, resubscribed),
             ("pending".to_owned(), None)
         );
+    }
+
+    #[test]
+    fn blank_fetched_title_never_replaces_a_stored_name() {
+        let server = TestServer::start(|_| response("200 OK", &[], BLANK_TITLE_RSS.as_bytes()));
+        let fetcher = server.fetcher();
+        let url = feed_url(&server);
+        let mut conn = open();
+        let id = add_alices_feed(&conn, &url);
+        conn.execute("UPDATE feeds SET title = 'Manual Name' WHERE id = ?1", [id])
+            .unwrap();
+        let outcome = fetch_feed(&fetcher, &url, &conditional(None));
+        save(&mut conn, id, &url, &outcome).unwrap();
+        assert_eq!(feed_state(&conn, id), ("ok".to_owned(), None));
+        assert_eq!(feed_title(&conn, id), "Manual Name");
+    }
+
+    #[test]
+    fn fetched_title_replaces_a_stored_manual_name() {
+        let server = TestServer::start(|_| response("200 OK", &[], RSS.as_bytes()));
+        let fetcher = server.fetcher();
+        let url = feed_url(&server);
+        let mut conn = open();
+        let id = add_alices_feed(&conn, &url);
+        conn.execute("UPDATE feeds SET title = 'Manual Name' WHERE id = ?1", [id])
+            .unwrap();
+        let outcome = fetch_feed(&fetcher, &url, &conditional(None));
+        save(&mut conn, id, &url, &outcome).unwrap();
+        assert_eq!(feed_title(&conn, id), "Example");
     }
 
     #[test]

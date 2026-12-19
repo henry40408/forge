@@ -217,16 +217,16 @@ fn store_subscription(
         url: url.as_str(),
         title: &title,
         site_url: &site_url,
+        title_from_opml: false,
     };
     let tx = conn.transaction()?;
-    let added = add_feed_for(&tx, user_id, &new_feed, now)?;
-    if !added.newly_subscribed {
+    let Some(feed_id) = add_feed_for(&tx, user_id, &new_feed)? else {
         return Ok(false);
-    }
+    };
     let save = SaveOutcome {
-        feed_id: added.feed_id,
+        feed_id,
         feed_url: url.as_str(),
-        outcome,
+        outcome: &outcome,
         now,
     };
     ingest::save_outcome(&tx, &save)?;
@@ -249,19 +249,10 @@ struct NewFeed<'a> {
     url: &'a str,
     title: &'a str,
     site_url: &'a str,
+    title_from_opml: bool,
 }
 
-struct AddedFeed {
-    feed_id: i64,
-    newly_subscribed: bool,
-}
-
-fn add_feed_for(
-    conn: &Connection,
-    user_id: i64,
-    feed: &NewFeed,
-    now: i64,
-) -> rusqlite::Result<AddedFeed> {
+fn add_feed_for(conn: &Connection, user_id: i64, feed: &NewFeed) -> rusqlite::Result<Option<i64>> {
     let fields = FeedFields {
         url: feed.url,
         title: feed.title,
@@ -269,13 +260,9 @@ fn add_feed_for(
         icon_url: None,
         etag: None,
         last_modified: None,
+        title_from_opml: feed.title_from_opml,
     };
-    let feed_id = feeds::find_or_insert(conn, &fields)?;
-    let newly_subscribed = subscriptions::subscribe(conn, user_id, feed_id, now)?;
-    Ok(AddedFeed {
-        feed_id,
-        newly_subscribed,
-    })
+    feeds::insert_for_user(conn, user_id, &fields)
 }
 
 async fn import(
@@ -351,7 +338,6 @@ fn import_entries(
     let tx = conn.transaction()?;
     let mut batch = ImportBatch {
         user_id,
-        now: now(),
         seen: HashSet::new(),
     };
     let mut summary = ImportSummary {
@@ -371,7 +357,6 @@ fn import_entries(
 
 struct ImportBatch {
     user_id: i64,
-    now: i64,
     seen: HashSet<String>,
 }
 
@@ -398,8 +383,9 @@ fn import_entry(
         url: url.as_str(),
         title: &entry.title,
         site_url: &site_url,
+        title_from_opml: !entry.title.is_empty(),
     };
-    Ok(add_feed_for(conn, batch.user_id, &new_feed, batch.now)?.newly_subscribed)
+    Ok(add_feed_for(conn, batch.user_id, &new_feed)?.is_some())
 }
 
 async fn export(
@@ -458,14 +444,13 @@ async fn unsubscribe(
     let Some(feed_id) = feed_id_from(path) else {
         return Ok(StatusCode::NOT_FOUND.into_response());
     };
-    remove_subscription(&mut state.lock_db(), current.id, feed_id)?;
+    remove_subscription(&state.lock_db(), current.id, feed_id)?;
     Ok(Redirect::to(MANAGE_PATH).into_response())
 }
 
-fn remove_subscription(conn: &mut Connection, user_id: i64, feed_id: i64) -> rusqlite::Result<()> {
-    let tx = conn.transaction()?;
-    subscriptions::unsubscribe(&tx, user_id, feed_id)?;
-    tx.commit()
+fn remove_subscription(conn: &Connection, user_id: i64, feed_id: i64) -> rusqlite::Result<()> {
+    subscriptions::unsubscribe(conn, user_id, feed_id)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -584,13 +569,14 @@ pub(super) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::test_support::{App, anonymous, get, post_form, request, text};
-    use crate::net::Fetcher;
+    use crate::html::feed_display_name;
+    use crate::ingest::{self, SaveOutcome};
     use crate::net::test_server::{TestServer, response};
+    use crate::net::{Conditional, Fetcher};
     use crate::opml::parse_opml;
     use crate::store::articles::{self, NewArticle};
     use crate::store::favicons::{self, Icon};
     use crate::store::feeds::{self, FeedFields};
-    use crate::store::subscriptions;
     use crate::worker::Wake;
     use axum::body::Body;
     use axum::http::header::{
@@ -606,6 +592,8 @@ mod tests {
     const MIB: usize = 1024 * 1024;
     const SLOW_FETCH: Duration = Duration::from_secs(10);
     const RSS: &str = r#"<?xml version="1.0"?><rss version="2.0"><channel><title>Example Feed</title><link>https://example.com/</link><item><guid>a</guid><title>First</title><pubDate>Tue, 01 Nov 2022 10:00:00 +0000</pubDate><description>one</description></item><item><guid>b</guid><title>Second</title><pubDate>Wed, 02 Nov 2022 10:00:00 +0000</pubDate><description>two</description></item></channel></rss>"#;
+    const RSS_BLANK_TITLE: &str = r#"<?xml version="1.0"?><rss version="2.0"><channel><title>  </title><link>https://example.com/</link><item><guid>a</guid><title>First</title><pubDate>Tue, 01 Nov 2022 10:00:00 +0000</pubDate><description>one</description></item></channel></rss>"#;
+    const FETCH_TIME: i64 = 1_700_000_000;
     const RSS_LINK: &str = r#"<link rel="alternate" type="application/rss+xml" href="/feed.xml">"#;
     const NESTED_OPML: &str = r#"<?xml version="1.0"?><opml version="2.0"><body>
         <outline text="Tech"><outline text="Programming">
@@ -670,10 +658,99 @@ mod tests {
             icon_url: None,
             etag: None,
             last_modified: None,
+            title_from_opml: false,
         };
-        let feed_id = feeds::find_or_insert(&conn, &fields).unwrap();
-        subscriptions::subscribe(&conn, user_id, feed_id, 0).unwrap();
-        feed_id
+        feeds::insert_for_user(&conn, user_id, &fields)
+            .unwrap()
+            .unwrap()
+    }
+
+    fn named_opml(name: Option<&str>, url: &str) -> String {
+        let name_attribute = name.map_or_else(String::new, |name| format!(r#" text="{name}""#));
+        format!(
+            r#"<?xml version="1.0"?><opml version="2.0"><body><outline type="rss"{name_attribute} xmlUrl="{url}"/></body></opml>"#
+        )
+    }
+
+    async fn import_then_fetch(app: &App, server: &TestServer, user: &str, opml: &str) {
+        app.send(upload(user, opml.as_bytes())).await;
+        fetch_pending(app, server);
+    }
+
+    fn fetch_pending(app: &App, server: &TestServer) {
+        let fetcher = server.fetcher();
+        let pending = feeds::pending_feeds(&app.state.lock_db()).unwrap();
+        for feed in pending {
+            let outcome = ingest::fetch_feed(&fetcher, &feed.url, &Conditional::default());
+            let mut conn = app.state.lock_db();
+            let tx = conn.transaction().unwrap();
+            let save = SaveOutcome {
+                feed_id: feed.id,
+                feed_url: &feed.url,
+                outcome: &outcome,
+                now: FETCH_TIME,
+            };
+            ingest::save_outcome(&tx, &save).unwrap();
+            tx.commit().unwrap();
+        }
+    }
+
+    fn stored_title(app: &App, feed_url: &str) -> String {
+        app.state
+            .lock_db()
+            .query_row(
+                "SELECT title FROM feeds WHERE url = ?1",
+                [feed_url],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn opml_name_survives_a_fetch_with_a_different_feed_title() {
+        let server = feed_server();
+        let app = App::with_fetcher(server.fetcher());
+        app.add_user("alice");
+        let url = server.url("/feed.xml").to_string();
+        import_then_fetch(&app, &server, "alice", &named_opml(Some("My Name"), &url)).await;
+        assert_eq!(stored_title(&app, &url), "My Name");
+    }
+
+    #[tokio::test]
+    async fn opml_name_survives_a_fetch_with_a_blank_feed_title() {
+        let server = TestServer::start(|_| response("200 OK", &[], RSS_BLANK_TITLE.as_bytes()));
+        let app = App::with_fetcher(server.fetcher());
+        app.add_user("alice");
+        let url = server.url("/feed.xml").to_string();
+        import_then_fetch(&app, &server, "alice", &named_opml(Some("My Name"), &url)).await;
+        assert_eq!(stored_title(&app, &url), "My Name");
+    }
+
+    #[tokio::test]
+    async fn unnamed_opml_entry_shows_the_url_then_the_feed_title() {
+        let server = feed_server();
+        let app = App::with_fetcher(server.fetcher());
+        app.add_user("alice");
+        let url = server.url("/feed.xml").to_string();
+        app.send(upload("alice", named_opml(None, &url).as_bytes()))
+            .await;
+        let before = stored_title(&app, &url);
+        assert_eq!(feed_display_name(&before, &url), url);
+        fetch_pending(&app, &server);
+        assert_eq!(stored_title(&app, &url), "Example Feed");
+    }
+
+    #[tokio::test]
+    async fn export_writes_the_opml_name_after_a_fetch() {
+        let server = feed_server();
+        let app = App::with_fetcher(server.fetcher());
+        app.add_user("alice");
+        let url = server.url("/feed.xml").to_string();
+        import_then_fetch(&app, &server, "alice", &named_opml(Some("My Name"), &url)).await;
+        let body = text(app.send(get("alice", "/subscriptions/export")).await).await;
+        let entries = parse_opml(body.as_bytes()).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].title, "My Name");
     }
 
     fn add_article(app: &App, feed_id: i64, key: &str) {
@@ -695,7 +772,6 @@ mod tests {
 
     fn assert_nothing_created(app: &App) {
         assert_eq!(app.count("feeds"), 0);
-        assert_eq!(app.count("subscriptions"), 0);
     }
 
     async fn rejected_page(app: &App, request: Request<Body>) -> String {
@@ -806,7 +882,7 @@ mod tests {
         let page = rejected_page(&app, subscribe_request("alice", home.as_str())).await;
         assert!(page.contains("已經訂閱過這個 feed"));
         assert_eq!(app.state.lock_db().total_changes(), changes_before);
-        assert_eq!(app.count("subscriptions"), 1);
+        assert_eq!(app.count("feeds"), 1);
         assert!(app.wakes.try_recv().is_err());
     }
 
@@ -822,13 +898,13 @@ mod tests {
         let page = rejected_page(&app, subscribe_request("alice", server.url("/").as_str())).await;
         assert!(page.contains(r#"<p role="alert">已經訂閱過這個 feed</p>"#));
         assert_eq!(app.state.lock_db().total_changes(), changes_before);
-        assert_eq!(app.count("subscriptions"), 1);
+        assert_eq!(app.count("feeds"), 1);
         assert_eq!(app.count("articles"), 2);
         assert!(app.wakes.try_recv().is_err());
     }
 
     #[tokio::test]
-    async fn two_users_discovering_the_same_feed_share_one_feed_row() {
+    async fn two_users_discovering_the_same_feed_get_independent_rows() {
         let server = site_with_feed_link(RSS_LINK);
         let app = App::with_fetcher(server.fetcher());
         app.add_user("alice");
@@ -837,8 +913,7 @@ mod tests {
             app.send(subscribe_request(user, server.url("/").as_str()))
                 .await;
         }
-        assert_eq!(app.count("feeds"), 1);
-        assert_eq!(app.count("subscriptions"), 2);
+        assert_eq!(app.count("feeds"), 2);
     }
 
     #[tokio::test]
@@ -935,11 +1010,11 @@ mod tests {
         let page = rejected_page(&app, subscribe_request("alice", url.as_str())).await;
         assert!(page.contains(r#"<p role="alert">已經訂閱過這個 feed</p>"#));
         assert_eq!(server.requests().len(), 1);
-        assert_eq!(app.count("subscriptions"), 1);
+        assert_eq!(app.count("feeds"), 1);
     }
 
     #[tokio::test]
-    async fn two_users_share_one_feed_row() {
+    async fn two_users_subscribing_to_the_same_feed_get_independent_rows() {
         let server = feed_server();
         let app = App::with_fetcher(server.fetcher());
         let alice = app.add_user("alice");
@@ -948,9 +1023,8 @@ mod tests {
         for user in ["alice", "bob"] {
             app.send(subscribe_request(user, url.as_str())).await;
         }
-        assert_eq!(app.count("feeds"), 1);
-        assert_eq!(app.count("subscriptions"), 2);
-        assert_eq!(app.count("articles"), 2);
+        assert_eq!(app.count("feeds"), 2);
+        assert_eq!(app.count("articles"), 4);
         assert_eq!(visible_articles(&app, alice), 2);
         assert_eq!(visible_articles(&app, bob), 2);
     }
@@ -978,7 +1052,7 @@ mod tests {
                 .unwrap();
             let retry = app.send(subscribe_request("alice", url.as_str())).await;
             assert_eq!(retry.status(), StatusCode::SEE_OTHER, "{failure}");
-            assert_eq!(app.count("subscriptions"), 1);
+            assert_eq!(app.count("feeds"), 1);
         }
     }
 
@@ -990,7 +1064,7 @@ mod tests {
         let response = app.send(upload("alice", NESTED_OPML.as_bytes())).await;
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
         assert_eq!(location(&response), "/subscriptions?imported=3&skipped=3");
-        assert_eq!(app.count("subscriptions"), 4);
+        assert_eq!(app.count("feeds"), 4);
         let not_pending = "SELECT count(*) FROM feeds WHERE fetch_status != 'pending'";
         let fetched: i64 = app
             .state
@@ -999,6 +1073,20 @@ mod tests {
             .unwrap();
         assert_eq!(fetched, 0);
         assert_eq!(app.wakes.try_recv(), Ok(Wake::NewFeeds));
+    }
+
+    #[tokio::test]
+    async fn another_users_copy_of_an_imported_url_is_not_a_skip() {
+        let app = App::new();
+        app.add_user("alice");
+        let bob = app.add_user("bob");
+        add_feed(&app, bob, "https://shared.example/rss", "Bob");
+        let opml = named_opml(Some("Shared"), "https://shared.example/rss");
+        let first = app.send(upload("alice", opml.as_bytes())).await;
+        assert_eq!(location(&first), "/subscriptions?imported=1&skipped=0");
+        let again = app.send(upload("alice", opml.as_bytes())).await;
+        assert_eq!(location(&again), "/subscriptions?imported=0&skipped=1");
+        assert_eq!(app.count("feeds"), 2);
     }
 
     #[tokio::test]
@@ -1120,7 +1208,7 @@ mod tests {
             location(&response),
             "/subscriptions?imported=1000&skipped=0"
         );
-        assert_eq!(app.count("subscriptions"), 1000);
+        assert_eq!(app.count("feeds"), 1000);
     }
 
     #[tokio::test]
@@ -1208,7 +1296,7 @@ mod tests {
         assert!(page.contains("https://a.example/rss"));
         assert!(page.contains(&format!(r#"<form method="post" action="{uri}">"#)));
         assert_eq!(app.state.lock_db().total_changes(), before);
-        assert_eq!(app.count("subscriptions"), 1);
+        assert_eq!(app.count("feeds"), 1);
         assert_eq!(visible_articles(&app, alice), 1);
     }
 
@@ -1226,6 +1314,10 @@ mod tests {
             let response = app.send(get("bob", &uri)).await;
             assert_eq!(response.status(), StatusCode::NOT_FOUND, "{uri}");
         }
+        let owner = app
+            .send(get("alice", &format!("/subscriptions/{feed}/delete")))
+            .await;
+        assert_eq!(owner.status(), StatusCode::OK);
     }
 
     fn unsubscribe_request(user: &str, feed_id: i64) -> Request<Body> {
@@ -1233,14 +1325,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unsubscribing_hides_articles_and_collects_orphan_feeds() {
+    async fn unsubscribing_removes_only_the_users_own_row_with_its_articles_and_favicon() {
         let app = App::new();
         let alice = app.add_user("alice");
         let bob = app.add_user("bob");
-        let shared = add_feed(&app, alice, "https://shared.example/rss", "Shared");
-        subscriptions::subscribe(&app.state.lock_db(), bob, shared, 0).unwrap();
+        let alices_shared = add_feed(&app, alice, "https://shared.example/rss", "Shared");
+        let bobs_shared = add_feed(&app, bob, "https://shared.example/rss", "Shared");
         let solo = add_feed(&app, alice, "https://solo.example/rss", "Solo");
-        add_article(&app, shared, "shared-article");
+        add_article(&app, alices_shared, "shared-article");
+        add_article(&app, bobs_shared, "shared-article");
         add_article(&app, solo, "solo-article");
         favicons::store(
             &app.state.lock_db(),
@@ -1252,13 +1345,16 @@ mod tests {
             1,
         )
         .unwrap();
+        assert_eq!(app.count("feeds"), 3);
+        assert_eq!(app.count("articles"), 3);
 
-        let response = app.send(unsubscribe_request("alice", shared)).await;
+        let response = app.send(unsubscribe_request("alice", alices_shared)).await;
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
         assert_eq!(location(&response), "/subscriptions");
         assert_eq!(visible_articles(&app, alice), 1);
         assert_eq!(visible_articles(&app, bob), 1);
         assert_eq!(app.count("feeds"), 2);
+        assert_eq!(app.count("articles"), 2);
 
         app.send(unsubscribe_request("alice", solo)).await;
         assert_eq!(visible_articles(&app, alice), 0);
@@ -1266,7 +1362,7 @@ mod tests {
         assert_eq!(app.count("articles"), 1);
         assert_eq!(app.count("favicons"), 0);
 
-        app.send(unsubscribe_request("bob", shared)).await;
+        app.send(unsubscribe_request("bob", bobs_shared)).await;
         assert_eq!(app.count("feeds"), 0);
         assert_eq!(app.count("articles"), 0);
     }
@@ -1280,10 +1376,12 @@ mod tests {
         add_article(&app, feed, "one");
         let response = app.send(unsubscribe_request("bob", feed)).await;
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
-        assert_eq!(app.count("subscriptions"), 1);
+        assert_eq!(app.count("feeds"), 1);
         assert_eq!(visible_articles(&app, alice), 1);
         let missing = app.send(unsubscribe_request("bob", 999)).await;
         assert_eq!(missing.status(), StatusCode::SEE_OTHER);
+        app.send(unsubscribe_request("alice", feed)).await;
+        assert_eq!(app.count("feeds"), 0);
     }
 
     #[tokio::test]
@@ -1307,7 +1405,7 @@ mod tests {
             let response = app.send(Request::from_parts(parts, body)).await;
             assert_eq!(response.status(), StatusCode::FORBIDDEN);
         }
-        assert_eq!(app.count("subscriptions"), 1);
+        assert_eq!(app.count("feeds"), 1);
         assert!(server.requests().is_empty());
         assert!(app.wakes.try_recv().is_err());
     }

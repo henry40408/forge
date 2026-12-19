@@ -1,11 +1,11 @@
 use crate::frequency::Day;
 use rusqlite::{Connection, OptionalExtension, params};
 
-const REFRESH_FREQUENCIES_SQL: &str = "WITH stale AS MATERIALIZED (SELECT s.feed_id AS id, (SELECT count(*) FROM (SELECT 1 FROM articles a WHERE a.feed_id = s.feed_id AND a.published_at >= ?3 AND a.published_at < ?4 LIMIT 31)) AS recent FROM subscriptions s JOIN feeds f ON f.id = s.feed_id WHERE s.user_id = ?1 AND f.frequency_day IS NOT ?2 AND f.fetch_status <> 'pending') UPDATE feeds SET frequency = CASE WHEN stale.recent <= 4 THEN 'occasional' WHEN stale.recent <= 30 THEN 'regular' ELSE 'frequent' END, frequency_day = ?2 FROM stale WHERE feeds.id = stale.id";
+const REFRESH_FREQUENCIES_SQL: &str = "WITH stale AS MATERIALIZED (SELECT f.id AS id, (SELECT count(*) FROM (SELECT 1 FROM articles a WHERE a.feed_id = f.id AND a.published_at >= ?3 AND a.published_at < ?4 LIMIT 31)) AS recent FROM feeds f WHERE f.user_id = ?1 AND f.frequency_day IS NOT ?2 AND f.fetch_status <> 'pending') UPDATE feeds SET frequency = CASE WHEN stale.recent <= 4 THEN 'occasional' WHEN stale.recent <= 30 THEN 'regular' ELSE 'frequent' END, frequency_day = ?2 FROM stale WHERE feeds.id = stale.id";
 
-const LIST_SQL: &str = "SELECT f.id, f.title, f.url, f.frequency, v.version FROM subscriptions s JOIN feeds f ON f.id = s.feed_id LEFT JOIN favicons v ON v.feed_id = f.id WHERE s.user_id = ?1";
+const LIST_SQL: &str = "SELECT f.id, f.title, f.url, f.frequency, v.version FROM feeds f LEFT JOIN favicons v ON v.feed_id = f.id WHERE f.user_id = ?1";
 
-const FIND_SQL: &str = "SELECT f.id, f.title, f.url, f.site_url, v.version FROM subscriptions s JOIN feeds f ON f.id = s.feed_id LEFT JOIN favicons v ON v.feed_id = f.id WHERE s.user_id = ?1 AND s.feed_id = ?2";
+const FIND_SQL: &str = "SELECT f.id, f.title, f.url, f.site_url, v.version FROM feeds f LEFT JOIN favicons v ON v.feed_id = f.id WHERE f.user_id = ?1 AND f.id = ?2";
 
 pub struct Site {
     pub id: i64,
@@ -71,7 +71,6 @@ mod tests {
     use crate::frequency;
     use crate::store::articles::{NewArticle, insert_new};
     use crate::store::favicons::{self, Icon};
-    use crate::store::subscriptions::subscribe;
     use crate::store::test_support::{add_feed, add_user, open};
 
     const DAY: i64 = 86_400;
@@ -81,8 +80,8 @@ mod tests {
         frequency::today(number * DAY)
     }
 
-    fn ok_feed(conn: &Connection, url: &str) -> i64 {
-        let feed = add_feed(conn, url);
+    fn ok_feed(conn: &Connection, user: i64, url: &str) -> i64 {
+        let feed = add_feed(conn, user, url);
         conn.execute("UPDATE feeds SET fetch_status = 'ok' WHERE id = ?1", [feed])
             .unwrap();
         feed
@@ -116,8 +115,7 @@ mod tests {
     }
 
     fn feed_with_posts(conn: &Connection, user: i64, count: i64, published_at: i64) -> i64 {
-        let feed = ok_feed(conn, "https://example.com/feed.xml");
-        subscribe(conn, user, feed, 0).unwrap();
+        let feed = ok_feed(conn, user, "https://example.com/feed.xml");
         add_posts(conn, feed, count, published_at);
         feed
     }
@@ -126,8 +124,7 @@ mod tests {
     fn subscriber_finds_the_site_with_its_fields() {
         let conn = open();
         let user = add_user(&conn, "alice");
-        let feed = add_feed(&conn, "https://example.com/feed.xml");
-        subscribe(&conn, user, feed, 0).unwrap();
+        let feed = add_feed(&conn, user, "https://example.com/feed.xml");
         let site = find_for_user(&conn, user, feed).unwrap().unwrap();
         assert_eq!(site.id, feed);
         assert_eq!(site.title, "Feed");
@@ -140,8 +137,7 @@ mod tests {
     fn site_carries_the_favicon_version_when_one_is_stored() {
         let conn = open();
         let user = add_user(&conn, "alice");
-        let feed = add_feed(&conn, "https://example.com/feed.xml");
-        subscribe(&conn, user, feed, 0).unwrap();
+        let feed = add_feed(&conn, user, "https://example.com/feed.xml");
         let icon = Icon {
             content_type: "image/png",
             body: &[1, 2, 3],
@@ -156,9 +152,9 @@ mod tests {
         let conn = open();
         let alice = add_user(&conn, "alice");
         let bob = add_user(&conn, "bob");
-        let feed = add_feed(&conn, "https://example.com/feed.xml");
-        subscribe(&conn, alice, feed, 0).unwrap();
+        let feed = add_feed(&conn, alice, "https://example.com/feed.xml");
         assert!(find_for_user(&conn, bob, feed).unwrap().is_none());
+        assert!(find_for_user(&conn, alice, feed).unwrap().is_some());
         assert!(find_for_user(&conn, alice, feed + 1).unwrap().is_none());
         assert!(find_for_user(&conn, alice, -1).unwrap().is_none());
     }
@@ -208,10 +204,8 @@ mod tests {
     fn first_refresh_of_a_day_writes_each_stale_feed_once() {
         let conn = open();
         let user = add_user(&conn, "alice");
-        let first = ok_feed(&conn, "https://one.example/feed.xml");
-        let second = ok_feed(&conn, "https://two.example/feed.xml");
-        subscribe(&conn, user, first, 0).unwrap();
-        subscribe(&conn, user, second, 0).unwrap();
+        ok_feed(&conn, user, "https://one.example/feed.xml");
+        ok_feed(&conn, user, "https://two.example/feed.xml");
         let today = day(DAY_NUMBER);
         assert_eq!(refresh_frequencies(&conn, user, &today).unwrap(), 2);
         let settled = conn.total_changes();
@@ -254,10 +248,8 @@ mod tests {
         let conn = open();
         let alice = add_user(&conn, "alice");
         let bob = add_user(&conn, "bob");
-        let alices = ok_feed(&conn, "https://alice.example/feed.xml");
-        let bobs = ok_feed(&conn, "https://bob.example/feed.xml");
-        subscribe(&conn, alice, alices, 0).unwrap();
-        subscribe(&conn, bob, bobs, 0).unwrap();
+        let alices = ok_feed(&conn, alice, "https://example.com/feed.xml");
+        let bobs = ok_feed(&conn, bob, "https://example.com/feed.xml");
         assert_eq!(
             refresh_frequencies(&conn, alice, &day(DAY_NUMBER)).unwrap(),
             1
@@ -270,12 +262,10 @@ mod tests {
     fn a_feed_subscribed_mid_day_is_computed_on_the_next_refresh() {
         let conn = open();
         let user = add_user(&conn, "alice");
-        let early = ok_feed(&conn, "https://early.example/feed.xml");
-        subscribe(&conn, user, early, 0).unwrap();
+        ok_feed(&conn, user, "https://early.example/feed.xml");
         let today = day(DAY_NUMBER);
         refresh_frequencies(&conn, user, &today).unwrap();
-        let late = ok_feed(&conn, "https://late.example/feed.xml");
-        subscribe(&conn, user, late, 0).unwrap();
+        let late = ok_feed(&conn, user, "https://late.example/feed.xml");
         assert_eq!(refresh_frequencies(&conn, user, &today).unwrap(), 1);
         assert_eq!(stored(&conn, late).1, Some(DAY_NUMBER));
     }
@@ -284,15 +274,13 @@ mod tests {
     fn pending_feeds_are_skipped_and_failed_feeds_are_computed() {
         let conn = open();
         let user = add_user(&conn, "alice");
-        let pending = add_feed(&conn, "https://pending.example/feed.xml");
-        let failed = add_feed(&conn, "https://failed.example/feed.xml");
+        let pending = add_feed(&conn, user, "https://pending.example/feed.xml");
+        let failed = add_feed(&conn, user, "https://failed.example/feed.xml");
         conn.execute(
             "UPDATE feeds SET fetch_status = 'failed' WHERE id = ?1",
             [failed],
         )
         .unwrap();
-        subscribe(&conn, user, pending, 0).unwrap();
-        subscribe(&conn, user, failed, 0).unwrap();
         assert_eq!(
             refresh_frequencies(&conn, user, &day(DAY_NUMBER)).unwrap(),
             1
@@ -307,8 +295,7 @@ mod tests {
         let user = add_user(&conn, "alice");
         let today = day(DAY_NUMBER);
         let busy = feed_with_posts(&conn, user, 31, today.window_start + DAY);
-        let quiet = ok_feed(&conn, "https://quiet.example/feed.xml");
-        subscribe(&conn, user, quiet, 0).unwrap();
+        let quiet = ok_feed(&conn, user, "https://quiet.example/feed.xml");
         add_posts(&conn, quiet, 2, today.window_start + DAY);
         refresh_frequencies(&conn, user, &today).unwrap();
         assert_eq!(stored_group(&conn, busy).as_deref(), Some("frequent"));
@@ -341,10 +328,8 @@ mod tests {
         let conn = open();
         let alice = add_user(&conn, "alice");
         let bob = add_user(&conn, "bob");
-        let alices = ok_feed(&conn, "https://alice.example/feed.xml");
-        let bobs = ok_feed(&conn, "https://bob.example/feed.xml");
-        subscribe(&conn, alice, alices, 0).unwrap();
-        subscribe(&conn, bob, bobs, 0).unwrap();
+        let alices = ok_feed(&conn, alice, "https://alice.example/feed.xml");
+        ok_feed(&conn, bob, "https://bob.example/feed.xml");
         let icon = Icon {
             content_type: "image/png",
             body: &[1],

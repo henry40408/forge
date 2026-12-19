@@ -90,16 +90,13 @@ mod tests {
     use crate::store::articles::{NewArticle, insert_new};
     use crate::store::favicons::{self, Icon};
     use crate::store::read_marks;
-    use crate::store::subscriptions::subscribe;
     use crate::store::test_support::add_feed;
     use axum::http::header::CONTENT_SECURITY_POLICY;
     use ui::PAGE_CSP;
 
     fn subscribed_feed(app: &App, user: i64) -> i64 {
         let conn = app.state.lock_db();
-        let feed = add_feed(&conn, "https://example.com/feed.xml");
-        subscribe(&conn, user, feed, 0).unwrap();
-        feed
+        add_feed(&conn, user, "https://example.com/feed.xml")
     }
 
     fn add_article(app: &App, feed: i64, title: &str, published_at: i64) -> i64 {
@@ -190,6 +187,8 @@ mod tests {
             assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
         }
         assert_eq!(app.state.lock_db().total_changes(), before);
+        let owner = app.send(get("alice", &format!("/sites/{feed}"))).await;
+        assert_eq!(owner.status(), StatusCode::OK);
     }
 
     #[tokio::test]
@@ -198,9 +197,11 @@ mod tests {
         let alice = app.add_user("alice");
         let bob = app.add_user("bob");
         let feed = subscribed_feed(&app, alice);
-        subscribe(&app.state.lock_db(), bob, feed, 0).unwrap();
+        let bobs_feed = subscribed_feed(&app, bob);
         let unread = add_article(&app, feed, "unread", 20);
         let read = add_article(&app, feed, "read", 10);
+        add_article(&app, bobs_feed, "unread", 20);
+        add_article(&app, bobs_feed, "read", 10);
         read_marks::mark(&app.state.lock_db(), alice, read).unwrap();
         let uri = format!("/sites/{feed}");
         let for_alice = text(app.send(get("alice", &uri)).await).await;
@@ -208,7 +209,8 @@ mod tests {
         assert!(for_alice.contains(&format!(
             r#"<li class="muted"><a href="/articles/{read}">read<span class="visually-hidden">（已讀）</span></a>"#
         )));
-        let for_bob = text(app.send(get("bob", &uri)).await).await;
+        let for_bob = text(app.send(get("bob", &format!("/sites/{bobs_feed}"))).await).await;
+        assert!(for_bob.contains(">read</a>"));
         assert!(!for_bob.contains(r#"class="muted""#));
         assert!(!for_bob.contains("已讀"));
     }

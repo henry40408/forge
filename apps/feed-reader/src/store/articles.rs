@@ -1,12 +1,12 @@
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
-const LATEST_SQL: &str = "SELECT a.id, a.feed_id, a.title, a.published_at, r.article_id IS NOT NULL FROM subscriptions s JOIN articles a ON a.id IN (SELECT x.id FROM articles x WHERE x.feed_id = s.feed_id ORDER BY x.published_at DESC, x.id DESC LIMIT 3) LEFT JOIN read_articles r ON r.user_id = s.user_id AND r.article_id = a.id WHERE s.user_id = ?1";
+const LATEST_SQL: &str = "SELECT a.id, a.feed_id, a.title, a.published_at, r.article_id IS NOT NULL FROM feeds f JOIN articles a ON a.id IN (SELECT x.id FROM articles x WHERE x.feed_id = f.id ORDER BY x.published_at DESC, x.id DESC LIMIT 3) LEFT JOIN read_articles r ON r.article_id = a.id WHERE f.user_id = ?1";
 
-const FEED_FIRST_PAGE_SQL: &str = "SELECT a.id, a.title, a.published_at, r.article_id IS NOT NULL FROM articles a LEFT JOIN read_articles r ON r.user_id = ?1 AND r.article_id = a.id WHERE a.feed_id = ?2 AND EXISTS (SELECT 1 FROM subscriptions s WHERE s.user_id = ?1 AND s.feed_id = ?2) ORDER BY a.published_at DESC, a.id DESC LIMIT ?3";
+const FEED_FIRST_PAGE_SQL: &str = "SELECT a.id, a.title, a.published_at, r.article_id IS NOT NULL FROM articles a LEFT JOIN read_articles r ON r.article_id = a.id WHERE a.feed_id = ?2 AND EXISTS (SELECT 1 FROM feeds f WHERE f.id = ?2 AND f.user_id = ?1) ORDER BY a.published_at DESC, a.id DESC LIMIT ?3";
 
-const FEED_NEXT_PAGE_SQL: &str = "SELECT a.id, a.title, a.published_at, r.article_id IS NOT NULL FROM articles a LEFT JOIN read_articles r ON r.user_id = ?1 AND r.article_id = a.id WHERE a.feed_id = ?2 AND EXISTS (SELECT 1 FROM subscriptions s WHERE s.user_id = ?1 AND s.feed_id = ?2) AND (a.published_at, a.id) < (?3, ?4) ORDER BY a.published_at DESC, a.id DESC LIMIT ?5";
+const FEED_NEXT_PAGE_SQL: &str = "SELECT a.id, a.title, a.published_at, r.article_id IS NOT NULL FROM articles a LEFT JOIN read_articles r ON r.article_id = a.id WHERE a.feed_id = ?2 AND EXISTS (SELECT 1 FROM feeds f WHERE f.id = ?2 AND f.user_id = ?1) AND (a.published_at, a.id) < (?3, ?4) ORDER BY a.published_at DESC, a.id DESC LIMIT ?5";
 
-const FIND_SQL: &str = "SELECT a.id, a.feed_id, f.title, f.url, a.title, a.url, a.published_at, a.content, r.article_id IS NOT NULL FROM articles a CROSS JOIN subscriptions s ON s.feed_id = a.feed_id JOIN feeds f ON f.id = a.feed_id LEFT JOIN read_articles r ON r.user_id = s.user_id AND r.article_id = a.id WHERE s.user_id = ?1 AND a.id = ?2";
+const FIND_SQL: &str = "SELECT a.id, a.feed_id, f.title, f.url, a.title, a.url, a.published_at, a.content, r.article_id IS NOT NULL FROM articles a JOIN feeds f ON f.id = a.feed_id LEFT JOIN read_articles r ON r.article_id = a.id WHERE f.user_id = ?1 AND a.id = ?2";
 
 const INSERT_ARTICLE_SQL: &str = "INSERT INTO articles (feed_id, dedup_key, title, url, published_at, content) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (feed_id, dedup_key) DO NOTHING";
 
@@ -160,9 +160,12 @@ fn summary_from_row(row: &Row) -> rusqlite::Result<ArticleSummary> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::subscriptions::subscribe;
+    use crate::store::read_marks;
     use crate::store::test_support::{add_feed, add_user, open};
     use std::cmp::Reverse;
+
+    const URL: &str = "https://example.com/feed.xml";
+    const OTHER_URL: &str = "https://other.example/feed.xml";
 
     fn article(dedup_key: &str, published_at: i64) -> NewArticle<'_> {
         NewArticle {
@@ -174,10 +177,16 @@ mod tests {
         }
     }
 
+    fn insert_article(conn: &Connection, feed_id: i64, dedup_key: &str, published_at: i64) -> i64 {
+        insert_new(conn, feed_id, &article(dedup_key, published_at)).unwrap();
+        conn.last_insert_rowid()
+    }
+
     #[test]
     fn duplicate_dedup_key_is_not_inserted_twice() {
         let conn = open();
-        let feed = add_feed(&conn, "https://example.com/feed.xml");
+        let user = add_user(&conn, "alice");
+        let feed = add_feed(&conn, user, URL);
         assert!(insert_new(&conn, feed, &article("a", 10)).unwrap());
         assert!(!insert_new(&conn, feed, &article("a", 10)).unwrap());
         let count: i64 = conn
@@ -191,12 +200,8 @@ mod tests {
         let conn = open();
         let alice = add_user(&conn, "alice");
         let bob = add_user(&conn, "bob");
-        let feed = add_feed(&conn, "https://example.com/feed.xml");
-        insert_new(&conn, feed, &article("a", 10)).unwrap();
-        subscribe(&conn, alice, feed, 0).unwrap();
-        let article_id: i64 = conn
-            .query_row("SELECT id FROM articles", [], |row| row.get(0))
-            .unwrap();
+        let feed = add_feed(&conn, alice, URL);
+        let article_id = insert_article(&conn, feed, "a", 10);
         assert_eq!(latest_for_user(&conn, alice).unwrap().len(), 1);
         assert!(latest_for_user(&conn, bob).unwrap().is_empty());
         assert!(find_for_user(&conn, alice, article_id).unwrap().is_some());
@@ -213,10 +218,8 @@ mod tests {
     fn latest_keeps_only_the_newest_three_posts_of_each_feed() {
         let conn = open();
         let user = add_user(&conn, "alice");
-        let feed = add_feed(&conn, "https://example.com/feed.xml");
-        let other = add_feed(&conn, "https://other.example/feed.xml");
-        subscribe(&conn, user, feed, 0).unwrap();
-        subscribe(&conn, user, other, 0).unwrap();
+        let feed = add_feed(&conn, user, URL);
+        let other = add_feed(&conn, user, OTHER_URL);
         for (key, published) in [("a", 10), ("b", 20), ("c", 30), ("d", 40), ("e", 50)] {
             insert_new(&conn, feed, &article(key, published)).unwrap();
         }
@@ -228,8 +231,7 @@ mod tests {
     fn latest_breaks_publish_ties_by_newest_id() {
         let conn = open();
         let user = add_user(&conn, "alice");
-        let feed = add_feed(&conn, "https://example.com/feed.xml");
-        subscribe(&conn, user, feed, 0).unwrap();
+        let feed = add_feed(&conn, user, URL);
         for key in ["a", "b", "c", "d"] {
             insert_new(&conn, feed, &article(key, 10)).unwrap();
         }
@@ -241,14 +243,11 @@ mod tests {
         let conn = open();
         let alice = add_user(&conn, "alice");
         let bob = add_user(&conn, "bob");
-        let feed = add_feed(&conn, "https://example.com/feed.xml");
-        subscribe(&conn, alice, feed, 0).unwrap();
-        subscribe(&conn, bob, feed, 0).unwrap();
-        insert_new(&conn, feed, &article("a", 10)).unwrap();
-        let article_id: i64 = conn
-            .query_row("SELECT id FROM articles", [], |row| row.get(0))
-            .unwrap();
-        crate::store::read_marks::mark(&conn, alice, article_id).unwrap();
+        let alices = add_feed(&conn, alice, URL);
+        let bobs = add_feed(&conn, bob, URL);
+        let alices_article = insert_article(&conn, alices, "a", 10);
+        insert_article(&conn, bobs, "a", 10);
+        read_marks::mark(&conn, alice, alices_article).unwrap();
         let flag = |user| latest_for_user(&conn, user).unwrap()[0].is_read;
         assert!(flag(alice));
         assert!(!flag(bob));
@@ -259,10 +258,8 @@ mod tests {
         let conn = open();
         let alice = add_user(&conn, "alice");
         let bob = add_user(&conn, "bob");
-        let feed = add_feed(&conn, "https://example.com/feed.xml");
-        let private = add_feed(&conn, "https://private.example/feed.xml");
-        subscribe(&conn, alice, feed, 0).unwrap();
-        subscribe(&conn, bob, private, 0).unwrap();
+        let feed = add_feed(&conn, alice, URL);
+        let private = add_feed(&conn, bob, "https://private.example/feed.xml");
         insert_new(&conn, feed, &article("public", 10)).unwrap();
         insert_new(&conn, private, &article("secret", 10)).unwrap();
         assert_eq!(latest_titles(&conn, alice), ["public"]);
@@ -295,10 +292,8 @@ mod tests {
     fn feed_page_lists_one_feed_newest_first_with_ties_by_id() {
         let conn = open();
         let user = add_user(&conn, "alice");
-        let feed = add_feed(&conn, "https://example.com/feed.xml");
-        let other = add_feed(&conn, "https://other.example/feed.xml");
-        subscribe(&conn, user, feed, 0).unwrap();
-        subscribe(&conn, user, other, 0).unwrap();
+        let feed = add_feed(&conn, user, URL);
+        let other = add_feed(&conn, user, OTHER_URL);
         for (key, published) in [("old", 10), ("tie-1", 20), ("tie-2", 20), ("new", 30)] {
             insert_new(&conn, feed, &article(key, published)).unwrap();
         }
@@ -311,8 +306,7 @@ mod tests {
     fn feed_page_follows_the_cursor_without_gaps() {
         let conn = open();
         let user = add_user(&conn, "alice");
-        let feed = add_feed(&conn, "https://example.com/feed.xml");
-        subscribe(&conn, user, feed, 0).unwrap();
+        let feed = add_feed(&conn, user, URL);
         for (key, published) in [("a", 30), ("b", 20), ("c", 20), ("d", 10)] {
             insert_new(&conn, feed, &article(key, published)).unwrap();
         }
@@ -332,19 +326,15 @@ mod tests {
         let conn = open();
         let alice = add_user(&conn, "alice");
         let bob = add_user(&conn, "bob");
-        let feed = add_feed(&conn, "https://example.com/feed.xml");
-        subscribe(&conn, alice, feed, 0).unwrap();
-        subscribe(&conn, bob, feed, 0).unwrap();
-        insert_new(&conn, feed, &article("a", 10)).unwrap();
-        insert_new(&conn, feed, &article("b", 20)).unwrap();
-        let read_id = conn
-            .query_row("SELECT id FROM articles WHERE title = 'a'", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
-        crate::store::read_marks::mark(&conn, alice, read_id).unwrap();
-        let for_alice = list_for_feed(&conn, &feed_page(alice, feed, None, 50)).unwrap();
-        let for_bob = list_for_feed(&conn, &feed_page(bob, feed, None, 50)).unwrap();
+        let alices = add_feed(&conn, alice, URL);
+        let bobs = add_feed(&conn, bob, URL);
+        let read_id = insert_article(&conn, alices, "a", 10);
+        insert_article(&conn, alices, "b", 20);
+        insert_article(&conn, bobs, "a", 10);
+        insert_article(&conn, bobs, "b", 20);
+        read_marks::mark(&conn, alice, read_id).unwrap();
+        let for_alice = list_for_feed(&conn, &feed_page(alice, alices, None, 50)).unwrap();
+        let for_bob = list_for_feed(&conn, &feed_page(bob, bobs, None, 50)).unwrap();
         let flags =
             |items: &[FeedArticle]| items.iter().map(|item| item.is_read).collect::<Vec<_>>();
         assert_eq!(flags(&for_alice), [false, true]);
@@ -356,8 +346,7 @@ mod tests {
         let conn = open();
         let alice = add_user(&conn, "alice");
         let bob = add_user(&conn, "bob");
-        let feed = add_feed(&conn, "https://example.com/feed.xml");
-        subscribe(&conn, alice, feed, 0).unwrap();
+        let feed = add_feed(&conn, alice, URL);
         insert_new(&conn, feed, &article("a", 10)).unwrap();
         let cursor = Cursor {
             published_at: 99,

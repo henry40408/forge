@@ -1,6 +1,6 @@
 use crate::feed::decode::to_utf8;
 use crate::html_links::{LinkTag, head_links};
-use crate::ingest::{self, FeedToFetch, FetchOutcome};
+use crate::ingest::{self, FetchOutcome};
 use crate::net::{Conditional, FEED_LIMIT, FetchError, Fetched, Fetcher, HOMEPAGE_LIMIT};
 use crate::url_input::{absolute_http_url, normalize_user_url};
 use url::Url;
@@ -68,13 +68,7 @@ fn discover(fetcher: &Fetcher, landing: &Landing, parse_error: FetchError) -> Re
 }
 
 fn fetch_linked_feed(fetcher: &Fetcher, url: Url) -> Resolved {
-    let feed = FeedToFetch {
-        id: 0,
-        url: url.to_string(),
-        etag: None,
-        last_modified: None,
-    };
-    let outcome = ingest::fetch_feed(fetcher, &feed);
+    let outcome = ingest::fetch_feed(fetcher, url.as_str(), &Conditional::default());
     resolved(url, outcome)
 }
 
