@@ -1,6 +1,6 @@
 use std::net::{IpAddr, SocketAddr};
 
-const DEFAULT_ADDR: &str = "127.0.0.1:3000";
+const DEFAULT_ADDR: &str = "127.0.0.1:8080";
 const DEFAULT_DATABASE_PATH: &str = "feed-reader.sqlite3";
 
 #[derive(Debug, PartialEq)]
@@ -58,17 +58,13 @@ mod tests {
     use super::*;
     use std::net::Ipv4Addr;
 
-    fn default_addr() -> SocketAddr {
-        DEFAULT_ADDR.parse().unwrap()
-    }
-
     #[test]
     fn defaults_when_all_unset() {
         let config = parse(None, None, None).unwrap();
         assert_eq!(
             config,
             Config {
-                addr: default_addr(),
+                addr: "127.0.0.1:8080".parse().unwrap(),
                 database_path: "feed-reader.sqlite3".to_owned(),
                 trusted_proxies: Vec::new(),
             }
