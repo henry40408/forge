@@ -275,9 +275,27 @@ mod tests {
         assert!(body.contains(
             r#"href="https://s.example/?a=1&amp;b=2" rel="noopener noreferrer">網站</a>"#
         ));
-        assert!(body.contains(r#"<a href="/subscriptions">管理訂閱</a></p>"#));
+        assert!(body.contains(&format!(
+            r#"<a href="/subscriptions#feed-{feed}">管理訂閱</a></p>"#
+        )));
         assert!(body.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
         assert_eq!(body.matches("<script").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn manage_link_fragment_names_the_row_on_the_subscriptions_page() {
+        let app = App::new();
+        let alice = app.add_user("alice");
+        let feed = subscribed_feed(&app, alice);
+        let body = text(app.send(get("alice", &format!("/sites/{feed}"))).await).await;
+        let fragment = body
+            .split_once(r#"<a href="/subscriptions#"#)
+            .and_then(|(_, rest)| rest.split_once('"'))
+            .map(|(fragment, _)| fragment)
+            .expect("manage link has a fragment");
+        assert_eq!(fragment, format!("feed-{feed}"));
+        let subscriptions = text(app.send(get("alice", "/subscriptions")).await).await;
+        assert!(subscriptions.contains(&format!(r#"id="{fragment}""#)));
     }
 
     #[tokio::test]
