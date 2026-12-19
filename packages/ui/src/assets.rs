@@ -1,18 +1,47 @@
-use crate::assets::{LOCAL_TIME, STYLE, local_time_query, style_query};
-use crate::state::AppState;
 use axum::Router;
 use axum::extract::RawQuery;
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 
+const STYLE: &str = include_str!("../static/style.css");
+const LOCAL_TIME: &str = include_str!("../static/local-time.js");
+const STYLE_VERSION: u64 = content_version(STYLE.as_bytes());
+const LOCAL_TIME_VERSION: u64 = content_version(LOCAL_TIME.as_bytes());
 const VERSIONED: &str = "public, max-age=31536000, immutable";
 const UNVERSIONED: &str = "no-cache";
 
-pub fn router() -> Router<AppState> {
+pub fn router<S: Clone + Send + Sync + 'static>() -> Router<S> {
     Router::new()
-        .route("/style.css", get(style))
-        .route("/local-time.js", get(local_time))
+        .route("/ui/style.css", get(style))
+        .route("/ui/local-time.js", get(local_time))
+}
+
+pub fn style_href() -> String {
+    format!("/ui/style.css?{}", style_query())
+}
+
+pub fn local_time_href() -> String {
+    format!("/ui/local-time.js?{}", local_time_query())
+}
+
+fn style_query() -> String {
+    format!("v={STYLE_VERSION:016x}")
+}
+
+fn local_time_query() -> String {
+    format!("v={LOCAL_TIME_VERSION:016x}")
+}
+
+const fn content_version(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut index = 0;
+    while index < bytes.len() {
+        hash ^= bytes[index] as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+        index += 1;
+    }
+    hash
 }
 
 async fn style(RawQuery(query): RawQuery) -> Response {
@@ -49,6 +78,35 @@ mod tests {
     use super::*;
     use axum::body::to_bytes;
 
+    fn file_version(name: &str) -> String {
+        let path = format!("{}/static/{name}", env!("CARGO_MANIFEST_DIR"));
+        format!("{:016x}", content_version(&std::fs::read(path).unwrap()))
+    }
+
+    #[test]
+    fn content_version_is_fnv_1a() {
+        assert_eq!(content_version(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(content_version(b"a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(content_version(b"foobar"), 0x8594_4171_f739_67e8);
+    }
+
+    #[test]
+    fn any_content_change_changes_the_version() {
+        assert_ne!(content_version(b"a{}"), content_version(b"a{ }"));
+    }
+
+    #[test]
+    fn hrefs_carry_the_version_of_the_files_on_disk() {
+        assert_eq!(
+            style_href(),
+            format!("/ui/style.css?v={}", file_version("style.css"))
+        );
+        assert_eq!(
+            local_time_href(),
+            format!("/ui/local-time.js?v={}", file_version("local-time.js"))
+        );
+    }
+
     #[tokio::test]
     async fn style_serves_the_file_as_css() {
         let response = style(RawQuery(None)).await;
@@ -70,13 +128,6 @@ mod tests {
             let response = style(RawQuery(query.clone())).await;
             assert_eq!(response.headers()[CACHE_CONTROL], UNVERSIONED, "{query:?}");
         }
-    }
-
-    #[test]
-    fn visited_links_keep_the_unread_color_and_read_items_stay_gray() {
-        let visited = STYLE.find("a:visited{color:LinkText}").unwrap();
-        let read = STYLE.find("ul.list li.read a{color:#767676}").unwrap();
-        assert!(visited < read);
     }
 
     #[tokio::test]

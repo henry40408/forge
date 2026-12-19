@@ -1,6 +1,7 @@
-use crate::html::{self, escape, fallback_icon, feed_display_name, time_element};
+use crate::html::{self, feed_display_name};
 use crate::store::subscriptions::Subscription;
 use axum::response::Html;
+use ui::{escape, fallback_icon, icon_label, image_icon, time_element};
 
 const NO_TIME: &str = "—";
 
@@ -43,19 +44,18 @@ pub fn manage_page(
     let body = format!(
         r#"<h1>管理訂閱</h1>{notice}<h2>訂閱</h2>{subscribe_error}{subscribe_form}<h2>OPML</h2>{import_error}{IMPORT_FORM}<p><a href="/subscriptions/export" download="subscriptions.opml">匯出 OPML</a></p><h2>訂閱清單</h2>{list}"#
     );
-    html::page("管理訂閱", can_log_out, &body)
+    html::page("管理訂閱", "/subscriptions", can_log_out, &body)
 }
 
 pub fn unsubscribe_page(can_log_out: bool, row: &SubscriptionRow) -> Html<String> {
     let subscription = &row.subscription;
-    let name = escape(&display_name(subscription));
-    let icon = icon(row);
+    let label = row_label(row);
     let feed_url = escape(&subscription.feed_url);
     let action = format!("/subscriptions/{}/delete", subscription.feed_id);
     let body = format!(
-        r#"<h1>取消訂閱</h1><p>{icon}<strong>{name}</strong></p><p class="feed-url">{feed_url}</p><p>取消後，這個網站的文章會從你的列表消失。</p><form method="post" action="{action}"><button type="submit">取消訂閱</button></form><p><a href="/subscriptions">返回</a></p>"#
+        r#"<h1>取消訂閱</h1><p><strong>{label}</strong></p><p class="meta">{feed_url}</p><p>取消後，這個網站的文章會從你的列表消失。</p><form method="post" action="{action}"><button type="submit">取消訂閱</button></form><p><a href="/subscriptions">返回</a></p>"#
     );
-    html::page("取消訂閱", can_log_out, &body)
+    html::page("取消訂閱", "", can_log_out, &body)
 }
 
 const IMPORT_FORM: &str = r#"<form method="post" action="/subscriptions/import" enctype="multipart/form-data"><label>OPML 檔<input type="file" name="file" accept=".opml,.xml,text/x-opml,application/xml" required></label><button type="submit">匯入</button></form>"#;
@@ -95,24 +95,27 @@ fn subscription_list(rows: &[SubscriptionRow]) -> String {
 
 fn list_item(row: &SubscriptionRow) -> String {
     let subscription = &row.subscription;
-    let icon = icon(row);
-    let name = escape(&display_name(subscription));
+    let label = row_label(row);
     let site_url = escape(&subscription.site_url);
     let feed_url = escape(&subscription.feed_url);
     let status = status(subscription);
     let updated = updated_at(subscription.updated_at);
     let feed_id = subscription.feed_id;
     format!(
-        r#"<li><div>{icon}<a href="{site_url}">{name}</a></div><div class="feed-url">{feed_url}</div><div class="meta">{status} · 最後更新：{updated}</div><div><a href="/subscriptions/{feed_id}/delete">取消訂閱</a></div></li>"#
+        r#"<li><div><a href="{site_url}">{label}</a></div><div class="meta">{feed_url}</div><div class="meta">{status} · 最後更新：{updated}</div><div><a href="/subscriptions/{feed_id}/delete">取消訂閱</a></div></li>"#
     )
+}
+
+fn row_label(row: &SubscriptionRow) -> String {
+    icon_label(&icon(row), &display_name(&row.subscription))
 }
 
 fn icon(row: &SubscriptionRow) -> String {
     match row.favicon_version {
-        Some(version) => format!(
-            r#"<img class="icon" src="/favicons/{}?v={version}" alt="" width="16" height="16">"#,
+        Some(version) => image_icon(&format!(
+            "/favicons/{}?v={version}",
             row.subscription.feed_id
-        ),
+        )),
         None => fallback_icon(&display_name(&row.subscription)),
     }
 }
@@ -130,7 +133,7 @@ fn failure(reason: Option<&str>) -> String {
         Some(reason) => format!("失敗：{}", escape(reason)),
         None => "失敗".to_owned(),
     };
-    format!(r#"<span class="failed">{text}</span>"#)
+    format!(r#"<span class="error">{text}</span>"#)
 }
 
 fn updated_at(timestamp: Option<i64>) -> String {
@@ -161,7 +164,15 @@ mod tests {
     }
 
     fn render(rows: &[SubscriptionRow], messages: &Messages) -> String {
-        manage_page(true, rows, messages).0
+        let html = manage_page(true, rows, messages).0;
+        ui::assert_contract(&html);
+        html
+    }
+
+    fn render_unsubscribe(row: &SubscriptionRow) -> String {
+        let html = unsubscribe_page(true, row).0;
+        ui::assert_contract(&html);
+        html
     }
 
     #[test]
@@ -188,7 +199,7 @@ mod tests {
         ];
         let html = render(&rows, &Messages::default());
         assert!(html.contains("正常 · 最後更新：—"));
-        assert!(html.contains(r#"<span class="failed">失敗：伺服器回應 HTTP 503</span>"#));
+        assert!(html.contains(r#"<span class="error">失敗：伺服器回應 HTTP 503</span>"#));
         assert!(html.contains("等待第一次抓取 · 最後更新：—"));
         assert!(html.contains(r#"<a href="/subscriptions/2/delete">取消訂閱</a>"#));
     }
@@ -214,7 +225,9 @@ mod tests {
         assert!(html.contains(
             r#"<img class="icon" src="/favicons/7?v=42" alt="" width="16" height="16">"#
         ));
-        assert!(html.contains(r#"<span class="icon" aria-hidden="true">T</span>"#));
+        assert!(html.contains(
+            r#"<span class="icon" aria-hidden="true">T</span><span>Title 8</span></span>"#
+        ));
         assert!(!html.contains("data:"));
     }
 
@@ -223,8 +236,36 @@ mod tests {
         let mut untitled = row(1, "pending", None);
         untitled.subscription.title = "  ".to_owned();
         let html = render(&[untitled], &Messages::default());
-        assert!(html.contains(r#">https://feed1.example/rss</a>"#));
-        assert!(html.contains(r#"<span class="icon" aria-hidden="true">h</span>"#));
+        assert!(html.contains(
+            r#"<span class="icon" aria-hidden="true">h</span><span>https://feed1.example/rss</span></span></a>"#
+        ));
+    }
+
+    fn ampersand_row(title: &str) -> SubscriptionRow {
+        let mut feed = row(1, "ok", None);
+        feed.subscription.title = title.to_owned();
+        feed.subscription.feed_url = "https://feed.example/rss?a=1&b=2".to_owned();
+        feed
+    }
+
+    #[test]
+    fn ampersands_in_the_manage_page_are_escaped_exactly_once() {
+        let html = render(
+            &[ampersand_row("Q&A"), ampersand_row("")],
+            &Messages::default(),
+        );
+        assert!(html.contains(r#"<div class="meta">https://feed.example/rss?a=1&amp;b=2</div>"#));
+        assert!(html.contains("<span>Q&amp;A</span></span></a>"));
+        assert!(html.contains("<span>https://feed.example/rss?a=1&amp;b=2</span></span></a>"));
+        assert!(!html.contains("&amp;amp;"));
+    }
+
+    #[test]
+    fn ampersands_in_the_unsubscribe_page_are_escaped_exactly_once() {
+        let html = render_unsubscribe(&ampersand_row(""));
+        assert!(html.contains(r#"<p class="meta">https://feed.example/rss?a=1&amp;b=2</p>"#));
+        assert!(html.contains("<span>https://feed.example/rss?a=1&amp;b=2</span></span></strong>"));
+        assert!(!html.contains("&amp;amp;"));
     }
 
     #[test]
@@ -301,20 +342,35 @@ mod tests {
         assert!(html.contains(
             r#"<a href="/subscriptions/export" download="subscriptions.opml">匯出 OPML</a>"#
         ));
-        assert!(html.contains(r#"<link rel="stylesheet" href="/style.css?v="#));
+        assert!(html.contains(r#"<link rel="stylesheet" href="/ui/style.css?v="#));
         for forbidden in ["<style", "style="] {
             assert!(!html.contains(forbidden), "{forbidden}");
         }
         assert_eq!(html.matches("<script").count(), 1);
-        assert!(html.contains(r#"<script src="/local-time.js?v="#));
+        assert!(html.contains(r#"<script src="/ui/local-time.js?v="#));
+    }
+
+    #[test]
+    fn manage_page_marks_the_subscriptions_link_as_current() {
+        let html = render(&[], &Messages::default());
+        assert!(html.contains(r#"<a href="/subscriptions" aria-current="page">管理訂閱</a>"#));
+        assert_eq!(html.matches("aria-current").count(), 1);
+    }
+
+    #[test]
+    fn unsubscribe_page_marks_no_link_as_current() {
+        let html = render_unsubscribe(&row(5, "ok", None));
+        assert!(!html.contains("aria-current"));
     }
 
     #[test]
     fn unsubscribe_page_posts_to_delete_route() {
-        let html = unsubscribe_page(true, &row(5, "ok", None)).0;
+        let html = render_unsubscribe(&row(5, "ok", None));
         assert!(html.contains(r#"<form method="post" action="/subscriptions/5/delete">"#));
-        assert!(html.contains("<strong>Title 5</strong>"));
-        assert!(html.contains(r#"<p class="feed-url">https://feed5.example/rss</p>"#));
+        assert!(html.contains(
+            r#"<p><strong><span><span class="icon" aria-hidden="true">T</span><span>Title 5</span></span></strong></p>"#
+        ));
+        assert!(html.contains(r#"<p class="meta">https://feed5.example/rss</p>"#));
         assert!(html.contains("取消後，這個網站的文章會從你的列表消失。"));
         assert!(html.contains(r#"<a href="/subscriptions">返回</a>"#));
     }

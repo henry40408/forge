@@ -15,6 +15,8 @@ url = { workspace = true }
 rusqlite = { workspace = true }
 auth = { workspace = true }
 db-migrate = { workspace = true }
+ui = { workspace = true }
 
 [dev-dependencies]
 tower = { workspace = true, features = ["util"] }
+ui = { workspace = true, features = ["contract"] }

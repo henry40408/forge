@@ -124,6 +124,7 @@ fn internal(error: rusqlite::Error) -> StatusCode {
 
 #[cfg(test)]
 mod tests {
+    use super::super::subscriptions::test_support::text;
     use super::*;
     use crate::frequency::Frequency;
     use crate::net::Fetcher;
@@ -134,7 +135,7 @@ mod tests {
     use crate::store::test_support::{add_feed, add_user, open};
     use crate::worker;
     use auth::Auth;
-    use axum::body::{Body, to_bytes};
+    use axum::body::Body;
     use axum::extract::ConnectInfo;
     use axum::http::header::{CONTENT_SECURITY_POLICY, COOKIE};
     use axum::http::{Request, Response};
@@ -301,11 +302,6 @@ mod tests {
         }
     }
 
-    async fn text(response: Response<Body>) -> String {
-        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        String::from_utf8(bytes.to_vec()).unwrap()
-    }
-
     fn position(html: &str, needle: &str) -> usize {
         html.find(needle)
             .unwrap_or_else(|| panic!("missing {needle}"))
@@ -340,7 +336,7 @@ mod tests {
         let body = text(response).await;
         assert!(!body.contains("alert(1)"));
         assert_eq!(body.matches("<script").count(), 1);
-        assert!(body.contains(r#"<script src="/local-time.js?v="#));
+        assert!(body.contains(r#"<script src="/ui/local-time.js?v="#));
         assert!(!body.contains("img.example.net"));
         assert!(body.contains(&format!(r#"src="/images/{article}/0""#)));
         assert!(body.contains(&format!(r#"src="/images/{article}/1""#)));
@@ -395,12 +391,12 @@ mod tests {
         let detail_uri = format!("/articles/{article}");
         let detail = text(harness.get_with_cookie(&detail_uri, &cookie).await).await;
         assert!(home.contains(&format!(
-            r#"<h3><a href="/sites/{}"><span class="icon" aria-hidden="true">h</span>https://example.com/feed.xml</a></h3>"#,
+            r#"<h3><a href="/sites/{}"><span><span class="icon" aria-hidden="true">h</span><span>https://example.com/feed.xml</span></span></a></h3>"#,
             harness.feed
         )));
-        assert!(
-            detail.contains(r#"aria-hidden="true">h</span>https://example.com/feed.xml</a> ·"#)
-        );
+        assert!(detail.contains(
+            r#"aria-hidden="true">h</span><span>https://example.com/feed.xml</span></span></a> ·"#
+        ));
     }
 
     #[tokio::test]
@@ -412,7 +408,7 @@ mod tests {
         let body = text(harness.get_with_cookie(&uri, &cookie).await).await;
         let link = format!(r#"<p class="meta"><a href="/sites/{}">"#, harness.feed);
         assert!(body.contains(&link));
-        assert!(body.contains(r#"Feed</a> · <time"#));
+        assert!(body.contains(r#"<span>Feed</span></span></a> · <time"#));
     }
 
     #[tokio::test]
@@ -435,10 +431,7 @@ mod tests {
         let response = harness
             .get_with_cookie(&format!("/articles/{article}"), &cookie)
             .await;
-        assert_eq!(
-            response.headers()[CONTENT_SECURITY_POLICY],
-            crate::routes::PAGE_CSP
-        );
+        assert_eq!(response.headers()[CONTENT_SECURITY_POLICY], ui::PAGE_CSP);
     }
 
     #[tokio::test]
@@ -525,12 +518,15 @@ mod tests {
             .await;
         let for_alice = text(harness.get_with_cookie("/", &alice).await).await;
         let for_bob = text(harness.get_with_cookie("/", &bob).await).await;
-        let read_item = format!(r#"<li class="read"><a href="/articles/{opened}">opened</a>"#);
+        let read_item = format!(
+            r#"<li class="muted"><a href="/articles/{opened}">opened<span class="visually-hidden">（已讀）</span></a>"#
+        );
         let unread_item = format!(r#"<li><a href="/articles/{opened}">opened</a>"#);
         assert!(for_alice.contains(&read_item));
         assert!(for_alice.contains(">untouched</a>"));
         assert!(for_bob.contains(&unread_item));
-        assert!(!for_bob.contains(r#"class="read""#));
+        assert!(!for_bob.contains(r#"class="muted""#));
+        assert!(!for_bob.contains("已讀"));
     }
 
     #[tokio::test]
@@ -556,10 +552,7 @@ mod tests {
         let harness = Harness::new();
         let (_, cookie) = harness.subscribed_user("alice");
         let response = harness.get_with_cookie("/", &cookie).await;
-        assert_eq!(
-            response.headers()[CONTENT_SECURITY_POLICY],
-            crate::routes::PAGE_CSP
-        );
+        assert_eq!(response.headers()[CONTENT_SECURITY_POLICY], ui::PAGE_CSP);
     }
 
     #[test]

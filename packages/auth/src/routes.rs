@@ -624,13 +624,12 @@ mod tests {
 
     fn assert_secured_page(reply: &Reply) {
         assert_eq!(reply.header(CONTENT_SECURITY_POLICY), Some(PAGE_CSP));
-        assert!(
-            reply
-                .body
-                .contains(r#"<link rel="stylesheet" href="/style.css">"#)
-        );
+        let link = format!(r#"<link rel="stylesheet" href="{}">"#, ui::style_href());
+        assert!(reply.body.contains(&link));
+        assert!(!reply.body.contains("<script"));
         assert!(!reply.body.contains("<style"));
         assert!(!reply.body.contains("style="));
+        ui::assert_contract(&reply.body);
     }
 
     #[tokio::test]

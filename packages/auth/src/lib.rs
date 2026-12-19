@@ -15,9 +15,29 @@ pub const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_users_and_ses
 
 pub const PAGE_CSP: &str = "default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 
+pub fn logout_form(can_log_out: bool) -> &'static str {
+    if !can_log_out {
+        return "";
+    }
+    r#"<form method="post" action="/logout"><button type="submit">登出</button></form>"#
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn logout_form_posts_to_logout_when_the_user_can_log_out() {
+        assert_eq!(
+            logout_form(true),
+            r#"<form method="post" action="/logout"><button type="submit">登出</button></form>"#
+        );
+    }
+
+    #[test]
+    fn logout_form_is_empty_when_the_user_cannot_log_out() {
+        assert_eq!(logout_form(false), "");
+    }
 
     #[test]
     fn migrations_create_users_and_sessions_tables() {

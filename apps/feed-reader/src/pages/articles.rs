@@ -1,10 +1,12 @@
-use crate::html::{self, escape, feed_display_name, site_icon, time_element};
+use crate::html::{self, feed_display_name, site_icon};
 use crate::store::articles::ArticleSummary;
 use axum::response::Html;
+use ui::{escape, icon_label, time_element};
 use url::Url;
 
 const EMPTY_TITLE: &str = "（無標題）";
 pub const NO_ARTICLES: &str = "<p>還沒有文章。</p>";
+const READ_MARKER: &str = r#"<span class="visually-hidden">（已讀）</span>"#;
 
 pub struct Row {
     pub summary: ArticleSummary,
@@ -33,13 +35,17 @@ pub fn article_page(can_log_out: bool, detail: &Detail) -> Html<String> {
         detail.body,
         original_link(detail.original_url.as_ref()),
     );
-    html::page(title, can_log_out, &body)
+    html::page(title, "", can_log_out, &body)
 }
 
 pub fn article_item(item: &ItemView) -> String {
-    let class = if item.is_read { r#" class="read""# } else { "" };
+    let (class, marker) = if item.is_read {
+        (r#" class="muted""#, READ_MARKER)
+    } else {
+        ("", "")
+    };
     format!(
-        r#"<li{class}><a href="/articles/{}">{}</a> <span class="meta">{}</span></li>"#,
+        r#"<li{class}><a href="/articles/{}">{}{marker}</a> <span class="meta">{}</span></li>"#,
         item.id,
         escape(display_title(item.title)),
         time_element(item.published_at),
@@ -48,10 +54,9 @@ pub fn article_item(item: &ItemView) -> String {
 
 fn article_meta(row: &Row) -> String {
     format!(
-        r#"<a href="/sites/{}">{}{}</a> · {}"#,
+        r#"<a href="/sites/{}">{}</a> · {}"#,
         row.summary.feed_id,
-        icon(row),
-        escape(&feed_name(row)),
+        icon_label(&icon(row), &feed_name(row)),
         time_element(row.summary.published_at),
     )
 }
@@ -84,6 +89,7 @@ fn display_title(title: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sanitize::sanitize_article;
 
     fn summary(title: &str, url: Option<&str>) -> ArticleSummary {
         ArticleSummary {
@@ -104,6 +110,12 @@ mod tests {
         }
     }
 
+    fn render(detail: &Detail) -> String {
+        let html = article_page(true, detail).0;
+        ui::assert_contract(&html);
+        html
+    }
+
     fn item(title: &str, is_read: bool) -> String {
         article_item(&ItemView {
             id: 7,
@@ -122,8 +134,16 @@ mod tests {
     }
 
     #[test]
-    fn read_item_carries_the_read_class() {
-        assert!(item("hello", true).starts_with(r#"<li class="read"><a href="/articles/7">"#));
+    fn read_item_is_muted_and_says_read_to_screen_readers_inside_the_link() {
+        assert_eq!(
+            item("hello", true),
+            r#"<li class="muted"><a href="/articles/7">hello<span class="visually-hidden">（已讀）</span></a> <span class="meta"><time datetime="2023-11-14T22:13:20Z">2023-11-14 22:13 UTC</time></span></li>"#
+        );
+    }
+
+    #[test]
+    fn unread_item_has_no_read_marker() {
+        assert!(!item("hello", false).contains("已讀"));
     }
 
     #[test]
@@ -139,10 +159,20 @@ mod tests {
             body: String::new(),
             original_url: None,
         };
-        let html = article_page(true, &detail).0;
+        let html = render(&detail);
         assert!(html.contains(
-            r#"<p class="meta"><a href="/sites/3"><span class="icon" aria-hidden="true">F</span>Feed</a> · <time"#
+            r#"<p class="meta"><a href="/sites/3"><span><span class="icon" aria-hidden="true">F</span><span>Feed</span></span></a> · <time"#
         ));
+    }
+
+    #[test]
+    fn article_page_marks_no_link_as_current() {
+        let detail = Detail {
+            row: row("a"),
+            body: String::new(),
+            original_url: None,
+        };
+        assert!(!render(&detail).contains("aria-current"));
     }
 
     #[test]
@@ -152,8 +182,24 @@ mod tests {
             body: "<p>b</p>".into(),
             original_url: None,
         };
-        let html = article_page(true, &detail).0;
+        let html = render(&detail);
         assert!(html.contains("<p>b</p>"));
         assert!(!html.contains("閱讀原文"));
+    }
+
+    const RICH_BODY: &str = r#"<h2 class="x" style="color:red" onclick="a()">Heading</h2><p id="y">text <small>small</small> <code>code</code></p><pre>fn main() {}</pre><table><tr><td>cell</td></tr></table><ul><li>item</li></ul><figure><img src="https://img.example.net/a.png" alt="x"><figcaption>caption</figcaption></figure><blockquote>quote</blockquote><script>alert(1)</script><style>p{}</style><p>write style="x" or class="y" in text</p>"#;
+
+    #[test]
+    fn article_with_a_rich_sanitized_body_satisfies_the_contract() {
+        let detail = Detail {
+            row: row("a"),
+            body: sanitize_article(RICH_BODY, None, 7),
+            original_url: None,
+        };
+        let html = render(&detail);
+        assert!(html.contains(r#"<pre tabindex="0">fn main() {}</pre>"#));
+        assert!(html.contains("<figcaption>caption</figcaption>"));
+        assert!(html.contains(r#"write style="x" or class="y" in text"#));
+        assert!(!html.contains("alert(1)"));
     }
 }

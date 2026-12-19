@@ -1,13 +1,14 @@
-use crate::html::escape;
 use crate::url_input::absolute_http_url;
 use ammonia::{Builder, UrlRelative};
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ops::Range;
+use ui::escape;
 use url::Url;
 
 const LINK_REL: &str = "noopener noreferrer nofollow";
 const IMG_OPEN: &str = "<img";
+const FOCUSABLE_SCROLL_TAGS: [&str; 2] = ["pre", "table"];
 const NO_ALT_PLACEHOLDER: &str = "〔圖片無法顯示〕";
 const ATTRIBUTE_ENTITIES: [(&str, &str); 5] = [
     ("&amp;", "&"),
@@ -74,6 +75,9 @@ fn base_builder() -> Builder<'static> {
         .link_rel(Some(LINK_REL))
         .url_schemes(HashSet::from(["http", "https", "mailto"]))
         .rm_tag_attributes("img", &["align", "height", "width"]);
+    for tag in FOCUSABLE_SCROLL_TAGS {
+        builder.set_tag_attribute_value(tag, "tabindex", "0");
+    }
     builder
 }
 
@@ -281,6 +285,52 @@ mod tests {
             let html = article(&format!(r#"<a href="{href}">x</a>"#));
             assert_eq!(html, format!("<a {REL}>x</a>"), "{href}");
         }
+    }
+
+    #[test]
+    fn pre_and_table_become_keyboard_focusable() {
+        let html = article("<pre>code</pre><table><tr><td>x</td></tr></table>");
+        assert_eq!(
+            html,
+            concat!(
+                r#"<pre tabindex="0">code</pre>"#,
+                r#"<table tabindex="0"><tbody><tr><td>x</td></tr></tbody></table>"#,
+            )
+        );
+    }
+
+    #[test]
+    fn feed_tabindex_on_pre_and_table_is_overwritten() {
+        let html =
+            article(r#"<pre tabindex="-1">a</pre><table tabindex="5"><tr><td>b</td></tr></table>"#);
+        assert_eq!(html.matches(r#"tabindex="0""#).count(), 2);
+        assert!(!html.contains(r#"tabindex="-1""#));
+        assert!(!html.contains(r#"tabindex="5""#));
+    }
+
+    #[test]
+    fn feed_tabindex_on_other_elements_is_removed() {
+        let html = article(
+            r#"<p tabindex="0">a</p><div tabindex="-1">b</div><a href="https://example.com/" tabindex="0">c</a><span tabindex="3">d</span>"#,
+        );
+        assert!(!html.contains("tabindex"), "{html}");
+    }
+
+    #[test]
+    fn nested_pre_inside_table_cell_is_focusable_too() {
+        let html = article("<table><tr><td><pre>x</pre></td></tr></table>");
+        assert_eq!(html.matches(r#"tabindex="0""#).count(), 2);
+    }
+
+    #[test]
+    fn tabindex_does_not_change_image_numbering() {
+        let input = r#"<pre><img src="https://a.example/a.png"></pre><table><tr><td><img src="https://b.example/b.png"></td></tr></table>"#;
+        let sources = scan_images(&clean(input, None));
+        assert_eq!(sources.len(), 2);
+        let html = sanitize_article(input, None, ARTICLE_ID);
+        assert!(html.contains("/images/7/0"));
+        assert!(html.contains("/images/7/1"));
+        assert_only_proxy_images(&html);
     }
 
     #[test]
