@@ -71,6 +71,7 @@ fn wait_until(next_full_pass: i64, now: i64) -> Duration {
 
 fn full_pass(context: &WorkerContext) -> i64 {
     let started = (context.clock)();
+    context.fetcher.refresh_nat64_prefixes();
     pass(context, feeds::subscribed_feeds);
     started + FULL_PASS_INTERVAL_SECONDS
 }
@@ -416,7 +417,7 @@ mod tests {
         let db = database();
         let context = WorkerContext {
             db,
-            fetcher: Fetcher::new(),
+            fetcher: Fetcher::without_discovery(),
             clock: fixed_clock,
         };
         assert_eq!(full_pass(&context), START + HOUR);

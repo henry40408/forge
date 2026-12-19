@@ -1,3 +1,4 @@
+use super::nat64::{Nat64Prefixes, well_known_embedded_ipv4};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use ureq::Error;
@@ -36,14 +37,31 @@ const BLOCKED_V6: &[Ipv6Range] = &[
     (Ipv6Addr::new(0x3fff, 0, 0, 0, 0, 0, 0, 0), 20),
 ];
 
-pub fn is_public(ip: IpAddr) -> bool {
+pub fn is_public(ip: IpAddr, prefixes: &Nat64Prefixes) -> bool {
     match ip.to_canonical() {
-        IpAddr::V4(ip) => !BLOCKED_V4.iter().any(|range| in_v4_range(ip, *range)),
-        IpAddr::V6(ip) => {
-            in_v6_range(ip, GLOBAL_UNICAST_V6)
-                && !BLOCKED_V6.iter().any(|range| in_v6_range(ip, *range))
-        }
+        IpAddr::V4(ip) => is_public_v4(ip),
+        IpAddr::V6(ip) => is_public_v6_behind_nat64(ip, prefixes),
     }
+}
+
+fn is_public_v6_behind_nat64(ip: Ipv6Addr, prefixes: &Nat64Prefixes) -> bool {
+    if let Some(embedded) = well_known_embedded_ipv4(ip) {
+        return is_public_v4(embedded);
+    }
+    if !is_public_v6(ip) {
+        return false;
+    }
+    prefixes
+        .discovered_embedded_ipv4(ip)
+        .is_none_or(is_public_v4)
+}
+
+fn is_public_v4(ip: Ipv4Addr) -> bool {
+    !BLOCKED_V4.iter().any(|range| in_v4_range(ip, *range))
+}
+
+fn is_public_v6(ip: Ipv6Addr) -> bool {
+    in_v6_range(ip, GLOBAL_UNICAST_V6) && !BLOCKED_V6.iter().any(|range| in_v6_range(ip, *range))
 }
 
 fn in_v4_range(ip: Ipv4Addr, (network, length): Ipv4Range) -> bool {
@@ -70,17 +88,18 @@ impl std::error::Error for BlockedAddress {}
 #[derive(Debug)]
 pub struct GuardedResolver<R> {
     inner: R,
+    prefixes: Nat64Prefixes,
 }
 
 impl<R: Resolver> GuardedResolver<R> {
-    pub fn new(inner: R) -> Self {
-        GuardedResolver { inner }
+    pub fn new(inner: R, prefixes: Nat64Prefixes) -> Self {
+        GuardedResolver { inner, prefixes }
     }
 }
 
 impl GuardedResolver<DefaultResolver> {
-    pub fn system() -> Self {
-        GuardedResolver::new(DefaultResolver::default())
+    pub fn system(prefixes: Nat64Prefixes) -> Self {
+        GuardedResolver::new(DefaultResolver::default(), prefixes)
     }
 }
 
@@ -93,7 +112,10 @@ impl<R: Resolver> Resolver for GuardedResolver<R> {
     ) -> Result<ResolvedSocketAddrs, Error> {
         let resolved = self.inner.resolve(uri, config, timeout)?;
         let mut kept = self.empty();
-        for address in resolved.iter().filter(|address| is_public(address.ip())) {
+        for address in resolved
+            .iter()
+            .filter(|address| is_public(address.ip(), &self.prefixes))
+        {
             kept.push(*address);
         }
         if kept.is_empty() {
@@ -107,6 +129,7 @@ impl<R: Resolver> Resolver for GuardedResolver<R> {
 mod tests {
     use super::*;
     use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use url::{Host, Url};
 
     #[derive(Debug)]
@@ -135,18 +158,43 @@ mod tests {
     }
 
     fn assert_all_blocked(addresses: &[&str]) {
-        for address in addresses {
-            assert!(!is_public(ip(address)), "{address} must be blocked");
-        }
+        assert_blocked_with(&Nat64Prefixes::well_known_only(), addresses);
     }
 
     fn assert_all_allowed(addresses: &[&str]) {
+        assert_allowed_with(&Nat64Prefixes::well_known_only(), addresses);
+    }
+
+    fn assert_blocked_with(prefixes: &Nat64Prefixes, addresses: &[&str]) {
         for address in addresses {
-            assert!(is_public(ip(address)), "{address} must be allowed");
+            assert!(
+                !is_public(ip(address), prefixes),
+                "{address} must be blocked"
+            );
         }
     }
 
+    fn assert_allowed_with(prefixes: &Nat64Prefixes, addresses: &[&str]) {
+        for address in addresses {
+            assert!(
+                is_public(ip(address), prefixes),
+                "{address} must be allowed"
+            );
+        }
+    }
+
+    fn prefix_2a00_1234_96() -> Nat64Prefixes {
+        Nat64Prefixes::discover(|| Ok(vec![ip("2a00:1234::c000:aa")]))
+    }
+
     fn resolve_with(addresses: &[&str]) -> Result<Vec<IpAddr>, Error> {
+        resolve_with_prefixes(Nat64Prefixes::well_known_only(), addresses)
+    }
+
+    fn resolve_with_prefixes(
+        prefixes: Nat64Prefixes,
+        addresses: &[&str],
+    ) -> Result<Vec<IpAddr>, Error> {
         let inner = FixedResolver(
             addresses
                 .iter()
@@ -154,7 +202,7 @@ mod tests {
                 .collect(),
         );
         let uri: Uri = "http://feed.test/".parse().unwrap();
-        let kept = GuardedResolver::new(inner).resolve(
+        let kept = GuardedResolver::new(inner, prefixes).resolve(
             &uri,
             &Config::default(),
             NextTimeout::default(),
@@ -233,7 +281,6 @@ mod tests {
             "::7f00:1",
             "::a00:1",
             "64:ff9b::7f00:1",
-            "64:ff9b::808:808",
             "64:ff9b:1::1",
             "2002:7f00:1::1",
             "2002:808:808::1",
@@ -273,7 +320,10 @@ mod tests {
             let Some(Host::Ipv4(address)) = url.host() else {
                 panic!("{literal} is not parsed as an IPv4 address");
             };
-            assert!(!is_public(IpAddr::V4(address)), "{literal} must be blocked");
+            assert!(
+                !is_public(IpAddr::V4(address), &Nat64Prefixes::well_known_only()),
+                "{literal} must be blocked"
+            );
         }
     }
 
@@ -321,6 +371,101 @@ mod tests {
     }
 
     #[test]
+    fn well_known_prefix_follows_the_embedded_ipv4() {
+        assert_all_blocked(&[
+            "64:ff9b::a00:1",
+            "64:ff9b::7f00:1",
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b::c0a8:1",
+            "64:ff9b::6440:1",
+            "64:ff9b::",
+            "64:ff9b:1::5db8:d822",
+        ]);
+        assert_all_allowed(&["64:ff9b::5db8:d822", "64:ff9b::808:808"]);
+    }
+
+    #[test]
+    fn unknown_prefix_is_judged_as_plain_ipv6() {
+        assert_all_allowed(&["2a00:1234::a00:1", "2a00:1234::7f00:1"]);
+    }
+
+    #[test]
+    fn discovered_prefix_blocks_synthesized_special_addresses() {
+        assert_blocked_with(
+            &prefix_2a00_1234_96(),
+            &[
+                "2a00:1234::a00:1",
+                "2a00:1234::7f00:1",
+                "2a00:1234::a9fe:101",
+                "2a00:1234::a9fe:a9fe",
+                "2a00:1234::6440:1",
+                "2a00:1234::c0a8:1",
+                "2a00:1234::",
+            ],
+        );
+    }
+
+    #[test]
+    fn discovered_prefix_allows_synthesized_public_addresses() {
+        assert_allowed_with(
+            &prefix_2a00_1234_96(),
+            &["2a00:1234::5db8:d822", "2a00:1234::808:808"],
+        );
+    }
+
+    #[test]
+    fn address_outside_the_discovered_prefix_is_judged_as_plain_ipv6() {
+        assert_allowed_with(
+            &prefix_2a00_1234_96(),
+            &[
+                "2a00:1234:1::a00:1",
+                "2a00:1234::1:a00:1",
+                "2a00:1235::a00:1",
+            ],
+        );
+        assert_blocked_with(&prefix_2a00_1234_96(), &["2a00:1234::a00:1"]);
+    }
+
+    #[test]
+    fn discovered_prefix_of_another_length_blocks_its_synthesized_addresses() {
+        let prefixes = Nat64Prefixes::discover(|| Ok(vec![ip("2a00:1234:5678:c000:0:aa00::")]));
+        assert_blocked_with(
+            &prefixes,
+            &[
+                "2a00:1234:5678:a00:0:100::",
+                "2a00:1234:5678:a00:ff00:100:abcd:1",
+            ],
+        );
+        assert_allowed_with(&prefixes, &["2a00:1234:5678:5db8:d8:2200::"]);
+    }
+
+    #[test]
+    fn discovered_prefix_never_unblocks_addresses_the_ipv6_rules_block() {
+        let hostile = [
+            ("fc00::c000:aa", "fc00::5db8:d822"),
+            ("fe80::c000:aa", "fe80::5db8:d822"),
+            ("::c000:aa", "::5db8:d822"),
+            ("2001:db8::c000:aa", "2001:db8::5db8:d822"),
+            ("2002::c000:aa", "2002::5db8:d822"),
+            ("ff02::c000:aa", "ff02::5db8:d822"),
+        ];
+        for (synthesized, public) in hostile {
+            let prefixes = Nat64Prefixes::with_synthesized(&[ip(synthesized)]);
+            let IpAddr::V6(address) = ip(public) else {
+                panic!("{public} is not IPv6");
+            };
+            assert!(prefixes.discovered_embedded_ipv4(address).is_some());
+            assert_blocked_with(&prefixes, &[public]);
+        }
+    }
+
+    #[test]
+    fn discovered_prefix_keeps_the_well_known_prefix() {
+        assert_blocked_with(&prefix_2a00_1234_96(), &["64:ff9b::a00:1"]);
+        assert_allowed_with(&prefix_2a00_1234_96(), &["64:ff9b::5db8:d822"]);
+    }
+
+    #[test]
     fn resolver_keeps_only_public_addresses() {
         let kept = resolve_with(&["127.0.0.1", "1.1.1.1", "::1", "2606:4700::1111"]).unwrap();
         assert_eq!(kept, vec![ip("1.1.1.1"), ip("2606:4700::1111")]);
@@ -336,6 +481,51 @@ mod tests {
     }
 
     #[test]
+    fn resolver_filters_a_synthesized_private_address() {
+        let kept = resolve_with_prefixes(
+            prefix_2a00_1234_96(),
+            &["2a00:1234::a00:1", "2a00:1234::5db8:d822"],
+        )
+        .unwrap();
+        assert_eq!(kept, vec![ip("2a00:1234::5db8:d822")]);
+    }
+
+    #[test]
+    fn resolver_rejects_when_every_address_is_synthesized_private() {
+        let error = resolve_with_prefixes(
+            prefix_2a00_1234_96(),
+            &["2a00:1234::a00:1", "2a00:1234::a9fe:a9fe"],
+        )
+        .unwrap_err();
+        let Error::Other(inner) = error else {
+            panic!("expected Error::Other");
+        };
+        assert!(inner.is::<BlockedAddress>());
+    }
+
+    #[test]
+    fn resolver_follows_a_refresh_of_the_shared_prefixes() {
+        static NAT64_PRESENT: AtomicBool = AtomicBool::new(false);
+        fn lookup() -> std::io::Result<Vec<IpAddr>> {
+            if NAT64_PRESENT.load(Ordering::SeqCst) {
+                return Ok(vec![ip("2a00:1234::c000:aa")]);
+            }
+            Ok(Vec::new())
+        }
+        let prefixes = Nat64Prefixes::discover(lookup);
+        let resolver = GuardedResolver::new(
+            FixedResolver(vec![SocketAddr::new(ip("2a00:1234::a00:1"), 80)]),
+            prefixes.clone(),
+        );
+        let uri: Uri = "http://feed.test/".parse().unwrap();
+        let resolve = || resolver.resolve(&uri, &Config::default(), NextTimeout::default());
+        assert!(resolve().is_ok());
+        NAT64_PRESENT.store(true, Ordering::SeqCst);
+        prefixes.refresh();
+        assert!(matches!(resolve(), Err(Error::Other(inner)) if inner.is::<BlockedAddress>()));
+    }
+
+    #[test]
     fn resolver_passes_inner_errors_through() {
         assert!(matches!(resolve_with(&[]), Err(Error::HostNotFound)));
     }
@@ -343,7 +533,7 @@ mod tests {
     #[test]
     fn localhost_name_is_blocked() {
         let uri: Uri = "http://localhost:9/".parse().unwrap();
-        let error = GuardedResolver::system()
+        let error = GuardedResolver::system(Nat64Prefixes::well_known_only())
             .resolve(&uri, &Config::default(), NextTimeout::default())
             .unwrap_err();
         assert!(matches!(error, Error::Other(inner) if inner.is::<BlockedAddress>()));

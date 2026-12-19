@@ -499,7 +499,7 @@ pub(super) mod test_support {
 
     impl App {
         pub fn new() -> App {
-            App::with_fetcher(Fetcher::new())
+            App::with_fetcher(Fetcher::without_discovery())
         }
 
         pub fn with_fetcher(fetcher: Fetcher) -> App {
