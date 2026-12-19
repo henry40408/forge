@@ -15,6 +15,7 @@ pub fn site_page(can_log_out: bool, page: &SitePage) -> Html<String> {
     let name = feed_display_name(&page.site.title, &page.site.url);
     let icon = site_icon(page.site.id, page.site.icon_version, &name);
     let site_url = escape(&page.site.site_url);
+    let feed_id = page.site.id;
     let articles = article_list(&page.articles);
     let older = page
         .older
@@ -22,7 +23,7 @@ pub fn site_page(can_log_out: bool, page: &SitePage) -> Html<String> {
         .map(|cursor| older_link(page.site.id, cursor))
         .unwrap_or_default();
     let body = format!(
-        r#"<h1>{}</h1><p class="meta"><a href="{site_url}" rel="noopener noreferrer">網站</a> · <a href="/subscriptions">管理訂閱</a></p>{articles}{older}"#,
+        r#"<h1>{}</h1><p class="meta"><a href="{site_url}" rel="noopener noreferrer">網站</a> · <a href="/subscriptions#feed-{feed_id}">管理訂閱</a></p>{articles}{older}"#,
         icon_label(&icon, &name),
     );
     html::page(&name, "", can_log_out, &body)
@@ -101,7 +102,7 @@ mod tests {
         assert!(html.contains(
             r#"<h1><span><span class="icon" aria-hidden="true">小</span><span>小明的技術筆記</span></span></h1>"#
         ));
-        assert!(html.contains(r#"<p class="meta"><a href="https://example.com/" rel="noopener noreferrer">網站</a> · <a href="/subscriptions">管理訂閱</a></p>"#));
+        assert!(html.contains(r#"<p class="meta"><a href="https://example.com/" rel="noopener noreferrer">網站</a> · <a href="/subscriptions#feed-3">管理訂閱</a></p>"#));
         assert!(html.contains("<title>小明的技術筆記</title>"));
     }
 
