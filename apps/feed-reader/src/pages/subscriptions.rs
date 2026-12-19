@@ -103,7 +103,7 @@ fn list_item(row: &SubscriptionRow) -> String {
     let level = level_block(subscription);
     let feed_id = subscription.feed_id;
     format!(
-        r#"<li id="feed-{feed_id}"><div><a href="/sites/{feed_id}">{label}</a></div><div class="meta">{feed_url}</div><div class="meta">{status} · 最後更新：{updated}</div>{level}<div><a href="/subscriptions/{feed_id}/delete">取消訂閱</a></div></li>"#
+        r#"<li id="feed-{feed_id}"><div><a href="/sites/{feed_id}">{label}</a></div><div class="meta">{feed_url}</div><div class="meta">{status} · 最後更新：{updated}</div><div><a href="/subscriptions/{feed_id}/delete">取消訂閱</a></div>{level}</li>"#
     )
 }
 
@@ -310,9 +310,26 @@ mod tests {
         })
         .collect();
         let expected = format!(
-            r#"<div><p class="meta">層級：每週顯示（自動決定）</p><form method="post" action="/subscriptions/2/level"><fieldset class="group"><legend class="visually-hidden">層級：Title 2</legend>{buttons}</fieldset></form></div><div><a href="/subscriptions/2/delete">取消訂閱</a></div></li>"#
+            r#"<div><a href="/subscriptions/2/delete">取消訂閱</a></div><div><p class="meta">層級：每週顯示（自動決定）</p><form method="post" action="/subscriptions/2/level"><fieldset class="group"><legend class="visually-hidden">層級：Title 2</legend>{buttons}</fieldset></form></div></li>"#
         );
         assert!(html.contains(&expected), "{html}");
+    }
+
+    #[test]
+    fn delete_link_comes_before_the_level_block_which_ends_the_row() {
+        let html = render(
+            &[leveled_row(2, Level::Weekly, false)],
+            &Messages::default(),
+        );
+        let start = html.find(r#"<li id="feed-2">"#).expect("row starts");
+        let row = &html[start..];
+        let row = &row[..row.find("</li>").expect("row ends") + "</li>".len()];
+        let delete = row
+            .find(r#"<a href="/subscriptions/2/delete">取消訂閱</a>"#)
+            .expect("delete link");
+        let level = row.find("層級：").expect("level line");
+        assert!(delete < level, "{row}");
+        assert!(row.ends_with("</form></div></li>"), "{row}");
     }
 
     #[test]
