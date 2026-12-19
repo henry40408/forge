@@ -1,10 +1,10 @@
-use crate::frequency::{self, Group};
+use crate::level;
 use crate::pages::articles::{self as pages, Detail, Row};
-use crate::pages::home::home_page;
+use crate::pages::home::{HomeView, home_page};
 use crate::sanitize::sanitize_article;
 use crate::state::{AppState, lock_db, now};
 use crate::store::articles::{self, Article};
-use crate::store::{favicons, read_marks, sites};
+use crate::store::{favicons, levels, read_marks, sites};
 use crate::url_input::absolute_http_url;
 use auth::CurrentUser;
 use axum::Router;
@@ -31,8 +31,8 @@ async fn index(
     current: CurrentUser,
     State(state): State<AppState>,
 ) -> Result<Html<String>, StatusCode> {
-    let groups = load_groups(&state.db, current.id, now()).map_err(internal)?;
-    Ok(home_page(current.can_log_out, &groups))
+    let view = load_home(&state.db, current.id, now()).map_err(internal)?;
+    Ok(home_page(current.can_log_out, &view))
 }
 
 async fn show(
@@ -72,13 +72,17 @@ fn is_prefetch(token: &[u8]) -> bool {
     token.trim_ascii().eq_ignore_ascii_case(PREFETCH)
 }
 
-fn load_groups(db: &Mutex<Connection>, user_id: i64, now: i64) -> rusqlite::Result<Vec<Group>> {
+fn load_home(db: &Mutex<Connection>, user_id: i64, now: i64) -> rusqlite::Result<HomeView> {
     let conn = lock_db(db);
-    sites::refresh_frequencies(&conn, user_id, &frequency::today(now))?;
-    let listed = sites::list_for_user(&conn, user_id)?;
-    let latest = articles::latest_for_user(&conn, user_id)?;
+    let week_start = levels::week_start(&conn, now)?;
+    let listed = sites::list_for_user(&conn, user_id, week_start)?;
+    let latest = articles::latest_for_user(&conn, user_id, week_start)?;
+    let has_saved = sites::has_saved(&conn, user_id)?;
     drop(conn);
-    Ok(frequency::group(listed, latest))
+    Ok(HomeView {
+        groups: level::group(listed, latest),
+        has_saved,
+    })
 }
 
 fn load_article(
@@ -126,7 +130,7 @@ fn internal(error: rusqlite::Error) -> StatusCode {
 mod tests {
     use super::super::subscriptions::test_support::text;
     use super::*;
-    use crate::frequency::Frequency;
+    use crate::level::{Group, Level};
     use crate::net::Fetcher;
     use crate::sanitize::{clean, scan_images};
     use crate::state::now;
@@ -148,11 +152,7 @@ mod tests {
     const PROXY: &str = "10.0.0.1";
     const PUBLISHED_AT: i64 = 1_700_000_000;
     const DAY: i64 = 86_400;
-    const TODAY_START: i64 = 19_675 * DAY;
-    const MORNING: i64 = TODAY_START + 3_600;
-    const EVENING: i64 = TODAY_START + 20 * 3_600;
-    const TOMORROW: i64 = TODAY_START + DAY + 3_600;
-    const LAST_WEEK: i64 = TODAY_START - 7 * DAY;
+    const LAST_WEEK: i64 = PUBLISHED_AT - 7 * DAY;
 
     struct Harness {
         db: Arc<Mutex<Connection>>,
@@ -210,6 +210,7 @@ mod tests {
                 title,
                 url: Some("https://example.com/post"),
                 published_at,
+                fetched_at: published_at,
                 content,
             };
             articles::insert_new(&conn, feed, &article).unwrap();
@@ -236,24 +237,44 @@ mod tests {
                     title: &key,
                     url: None,
                     published_at: newest - number,
+                    fetched_at: newest - number,
                     content: "",
                 };
                 articles::insert_new(&conn, feed, &article).unwrap();
             }
         }
 
-        fn store_of(&self, feed: i64) -> (Option<String>, Option<i64>) {
+        fn set_level(&self, feed: i64, level: &str) {
             self.conn()
-                .query_row(
-                    "SELECT frequency, frequency_day FROM feeds WHERE id = ?1",
-                    [feed],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                .execute(
+                    "UPDATE feeds SET level = ?2, level_is_manual = 1 WHERE id = ?1",
+                    rusqlite::params![feed, level],
                 )
-                .unwrap()
+                .unwrap();
         }
 
         fn groups_at(&self, user: i64, now: i64) -> Vec<Group> {
-            load_groups(&self.db, user, now).unwrap()
+            load_home(&self.db, user, now).unwrap().groups
+        }
+
+        fn groups_of(&self, user: i64) -> Vec<Group> {
+            self.groups_at(user, now())
+        }
+
+        fn week_start(&self) -> i64 {
+            levels::week_start(&self.conn(), now()).unwrap()
+        }
+
+        fn add_post_fetched_at(&self, feed: i64, key: &str, fetched_at: i64) {
+            let article = NewArticle {
+                dedup_key: key,
+                title: key,
+                url: None,
+                published_at: fetched_at,
+                fetched_at,
+                content: "",
+            };
+            articles::insert_new(&self.conn(), feed, &article).unwrap();
         }
 
         async fn get(&self, uri: &str, headers: &[(&str, &str)]) -> Response<Body> {
@@ -456,8 +477,8 @@ mod tests {
         assert!(!body.contains(r#"aria-hidden="true">F<"#));
     }
 
-    fn heading_order(groups: &[Group]) -> Vec<Frequency> {
-        groups.iter().map(|group| group.frequency).collect()
+    fn heading_order(groups: &[Group]) -> Vec<Level> {
+        groups.iter().map(|group| group.level).collect()
     }
 
     fn site_ids(group: &Group) -> Vec<i64> {
@@ -465,28 +486,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn home_groups_sites_by_frequency_with_their_latest_three_posts() {
+    async fn home_groups_sites_by_level_with_their_latest_three_posts() {
         let harness = Harness::new();
         let (user, cookie) = harness.user_with_session("alice");
         let recent = now() - 2 * DAY;
-        let quiet = harness.add_ok_feed(user, "https://quiet.example/feed.xml", "Quiet Site");
-        let steady = harness.add_ok_feed(user, "https://steady.example/feed.xml", "Steady Site");
-        let busy = harness.add_ok_feed(user, "https://busy.example/feed.xml", "Busy Site");
-        harness.add_posts(quiet, "quiet", 1, recent);
-        harness.add_posts(steady, "steady", 6, recent);
-        harness.add_posts(busy, "busy", 31, recent);
+        let prompt = harness.add_ok_feed(user, "https://prompt.example/feed.xml", "Prompt Site");
+        let weekly = harness.add_ok_feed(user, "https://weekly.example/feed.xml", "Weekly Site");
+        let saved = harness.add_ok_feed(user, "https://saved.example/feed.xml", "Saved Site");
+        harness.set_level(weekly, "weekly");
+        harness.set_level(saved, "saved");
+        harness.add_posts(prompt, "prompt", 1, recent);
+        harness.add_posts(weekly, "weekly", 6, harness.week_start() - DAY);
+        harness.add_posts(saved, "saved", 2, recent);
         let body = text(harness.get_with_cookie("/", &cookie).await).await;
-        let occasional = position(&body, "<h2>偶爾更新</h2>");
-        let regular = position(&body, "<h2>經常更新</h2>");
-        let frequent = position(&body, "<h2>頻繁更新</h2>");
-        assert!(occasional < position(&body, "Quiet Site"));
-        assert!(position(&body, "Quiet Site") < regular);
-        assert!(regular < position(&body, "Steady Site"));
-        assert!(position(&body, "Steady Site") < frequent);
-        assert!(frequent < position(&body, "Busy Site"));
-        assert_eq!(body.matches(r#"<a href="/articles/"#).count(), 1 + 3 + 3);
-        assert!(body.contains("steady-0"));
-        assert!(!body.contains("steady-3"));
+        let now_heading = position(&body, "<h2>立刻顯示</h2>");
+        let weekly_heading = position(&body, "<h2>每週顯示</h2>");
+        assert!(now_heading < position(&body, "Prompt Site"));
+        assert!(position(&body, "Prompt Site") < weekly_heading);
+        assert!(weekly_heading < position(&body, "Weekly Site"));
+        assert_eq!(body.matches(r#"<a href="/articles/"#).count(), 1 + 3);
+        assert!(body.contains("weekly-0"));
+        assert!(!body.contains("weekly-3"));
+        assert!(!body.contains("只收藏"));
+        assert!(!body.contains("Saved Site"));
+        assert!(!body.contains("saved-0"));
     }
 
     #[tokio::test]
@@ -562,93 +585,143 @@ mod tests {
     }
 
     #[test]
-    fn groups_are_fixed_for_the_day_when_a_late_backdated_article_arrives() {
-        let harness = Harness::new();
-        let (user, _) = harness.subscribed_user("alice");
-        harness
-            .conn()
-            .execute("UPDATE feeds SET fetch_status = 'ok'", [])
-            .unwrap();
-        let feed = harness.feed_of(user);
-        harness.add_posts(feed, "early", 4, TODAY_START - 2 * DAY);
-        assert_eq!(
-            heading_order(&harness.groups_at(user, MORNING)),
-            [Frequency::Occasional]
-        );
-        harness.add_posts(feed, "late", 1, TODAY_START - DAY);
-        assert_eq!(
-            heading_order(&harness.groups_at(user, EVENING)),
-            [Frequency::Occasional]
-        );
-        assert_eq!(
-            heading_order(&harness.groups_at(user, TOMORROW)),
-            [Frequency::Regular]
-        );
-    }
-
-    #[test]
-    fn groups_are_fixed_for_the_day_when_an_old_backlog_is_inserted() {
-        let harness = Harness::new();
-        let (user, _) = harness.subscribed_user("alice");
-        harness
-            .conn()
-            .execute("UPDATE feeds SET fetch_status = 'ok'", [])
-            .unwrap();
-        let feed = harness.feed_of(user);
-        harness.add_posts(feed, "early", 2, LAST_WEEK);
-        harness.groups_at(user, MORNING);
-        harness.add_posts(feed, "regenerated", 40, LAST_WEEK - DAY);
-        assert_eq!(
-            heading_order(&harness.groups_at(user, EVENING)),
-            [Frequency::Occasional]
-        );
-        assert_eq!(
-            heading_order(&harness.groups_at(user, TOMORROW)),
-            [Frequency::Frequent]
-        );
-    }
-
-    #[test]
-    fn pending_feed_is_shown_as_occasional_without_writing_until_fetched() {
+    fn a_new_subscription_is_listed_at_now_without_posts() {
         let harness = Harness::new();
         let (user, _) = harness.subscribed_user("alice");
         let feed = harness.feed_of(user);
-        let before = harness.conn().total_changes();
-        let groups = harness.groups_at(user, MORNING);
-        assert_eq!(harness.conn().total_changes(), before);
-        assert_eq!(heading_order(&groups), [Frequency::Occasional]);
+        let groups = harness.groups_of(user);
+        assert_eq!(heading_order(&groups), [Level::Now]);
         assert_eq!(site_ids(&groups[0]), [feed]);
         assert!(groups[0].sites[0].posts.is_empty());
-        assert_eq!(harness.store_of(feed), (None, None));
-        harness.add_posts(feed, "first-fetch", 40, LAST_WEEK);
-        harness
-            .conn()
-            .execute("UPDATE feeds SET fetch_status = 'ok'", [])
-            .unwrap();
-        let groups = harness.groups_at(user, EVENING);
-        assert_eq!(heading_order(&groups), [Frequency::Frequent]);
-        let stored_day = Some(TODAY_START / DAY);
-        assert_eq!(
-            harness.store_of(feed),
-            (Some("frequent".to_owned()), stored_day)
-        );
     }
 
     #[test]
-    fn a_second_load_on_the_same_day_writes_nothing() {
+    fn home_load_writes_nothing() {
         let harness = Harness::new();
         let (user, _) = harness.subscribed_user("alice");
-        harness
-            .conn()
-            .execute("UPDATE feeds SET fetch_status = 'ok'", [])
-            .unwrap();
         let feed = harness.feed_of(user);
         harness.add_posts(feed, "post", 7, LAST_WEEK);
-        let first = harness.groups_at(user, MORNING);
-        assert_ne!(harness.store_of(feed), (None, None));
         let settled = harness.conn().total_changes();
-        let second = harness.groups_at(user, EVENING);
-        assert_eq!(site_ids(&second[0]), site_ids(&first[0]));
+        harness.groups_of(user);
+        assert_eq!(harness.conn().total_changes(), settled);
+    }
+
+    fn shown_titles(group: &Group) -> Vec<String> {
+        let posts = group.sites.iter().flat_map(|entry| &entry.posts);
+        posts.map(|post| post.title.clone()).collect()
+    }
+
+    fn weekly_feed_with_held_and_released(harness: &Harness) -> (i64, i64) {
+        let (user, _) = harness.user_with_session("alice");
+        let feed = harness.add_ok_feed(user, "https://weekly.example/feed.xml", "Weekly Site");
+        harness.set_level(feed, "weekly");
+        let monday = harness.week_start();
+        harness.add_post_fetched_at(feed, "released-1", monday - 2 * DAY);
+        harness.add_post_fetched_at(feed, "released-2", monday - 1);
+        harness.add_post_fetched_at(feed, "held-1", monday);
+        harness.add_post_fetched_at(feed, "held-2", now());
+        (user, feed)
+    }
+
+    #[test]
+    fn a_weekly_site_shows_what_was_fetched_before_this_monday_and_holds_the_rest() {
+        let harness = Harness::new();
+        let (user, _) = weekly_feed_with_held_and_released(&harness);
+        let groups = harness.groups_of(user);
+        assert_eq!(heading_order(&groups), [Level::Weekly]);
+        assert_eq!(shown_titles(&groups[0]), ["released-2", "released-1"]);
+        assert!(groups[0].sites[0].site.has_held);
+    }
+
+    #[test]
+    fn the_held_articles_are_shown_once_the_next_week_starts() {
+        let harness = Harness::new();
+        let (user, _) = weekly_feed_with_held_and_released(&harness);
+        let next_monday = harness.week_start() + 7 * DAY;
+        let groups = harness.groups_at(user, next_monday);
+        let expected = ["held-2", "held-1", "released-2"];
+        assert_eq!(shown_titles(&groups[0]), expected);
+        assert!(!groups[0].sites[0].site.has_held);
+    }
+
+    #[test]
+    fn switching_a_weekly_site_to_now_shows_its_held_articles_at_once() {
+        let harness = Harness::new();
+        let (user, feed) = weekly_feed_with_held_and_released(&harness);
+        harness.set_level(feed, "now");
+        let groups = harness.groups_of(user);
+        assert_eq!(heading_order(&groups), [Level::Now]);
+        let expected = ["held-2", "held-1", "released-2"];
+        assert_eq!(shown_titles(&groups[0]), expected);
+    }
+
+    #[test]
+    fn switching_a_now_site_to_weekly_holds_the_articles_fetched_this_week() {
+        let harness = Harness::new();
+        let (user, feed) = weekly_feed_with_held_and_released(&harness);
+        harness.set_level(feed, "now");
+        assert_eq!(shown_titles(&harness.groups_of(user)[0]).len(), 3);
+        harness.set_level(feed, "weekly");
+        let groups = harness.groups_of(user);
+        assert_eq!(shown_titles(&groups[0]), ["released-2", "released-1"]);
+    }
+
+    #[tokio::test]
+    async fn the_home_page_tells_a_weekly_site_with_only_held_articles_when_they_come() {
+        let harness = Harness::new();
+        let (user, cookie) = harness.user_with_session("alice");
+        let held = harness.add_ok_feed(user, "https://held.example/feed.xml", "Held Site");
+        let empty = harness.add_ok_feed(user, "https://empty.example/feed.xml", "Empty Site");
+        harness.set_level(held, "weekly");
+        harness.set_level(empty, "weekly");
+        harness.add_post_fetched_at(held, "this-week", now());
+        let body = text(harness.get_with_cookie("/", &cookie).await).await;
+        assert!(body.contains(
+            "<h2>每週顯示</h2><div><p class=\"meta\">每週一 00:00 顯示上一週抓到的新文章。</p>"
+        ));
+        assert!(!body.contains("this-week"));
+        assert!(body.contains(
+            r#"<span>Held Site</span></span></a></h3><p class="meta">下週一顯示新文章</p>"#
+        ));
+        assert!(
+            body.contains(
+                r#"<span>Empty Site</span></span></a></h3><p class="meta">還沒有文章</p>"#
+            )
+        );
+        assert_eq!(body.matches("還沒有文章").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn when_every_subscription_is_saved_the_home_page_says_so() {
+        let harness = Harness::new();
+        let (user, cookie) = harness.user_with_session("alice");
+        let feed = harness.add_ok_feed(user, "https://saved.example/feed.xml", "Saved Site");
+        harness.set_level(feed, "saved");
+        harness.add_posts(feed, "saved", 2, PUBLISHED_AT);
+        let body = text(harness.get_with_cookie("/", &cookie).await).await;
+        assert!(body.contains("所有訂閱都設為只收藏。"));
+        assert!(!body.contains("Saved Site"));
+        assert!(!body.contains("還沒有任何訂閱"));
+        assert!(!body.contains("<h2>"));
+    }
+
+    #[tokio::test]
+    async fn without_any_subscription_the_home_page_points_to_subscribing() {
+        let harness = Harness::new();
+        let (_, cookie) = harness.user_with_session("alice");
+        let body = text(harness.get_with_cookie("/", &cookie).await).await;
+        assert!(body.contains("還沒有任何訂閱"));
+        assert!(!body.contains("所有訂閱都設為只收藏"));
+    }
+
+    #[test]
+    fn the_home_load_with_held_and_saved_sites_writes_nothing() {
+        let harness = Harness::new();
+        let (user, _) = weekly_feed_with_held_and_released(&harness);
+        let saved = harness.add_ok_feed(user, "https://saved.example/feed.xml", "Saved");
+        harness.set_level(saved, "saved");
+        let settled = harness.conn().total_changes();
+        harness.groups_of(user);
         assert_eq!(harness.conn().total_changes(), settled);
     }
 
@@ -661,8 +734,8 @@ mod tests {
         let empty = harness.add_ok_feed(user, "https://empty.example/feed.xml", "Empty");
         harness.add_posts(older, "older", 1, LAST_WEEK);
         harness.add_posts(newer, "newer", 1, LAST_WEEK + DAY);
-        let groups = harness.groups_at(user, MORNING);
-        assert_eq!(heading_order(&groups), [Frequency::Occasional]);
+        let groups = harness.groups_of(user);
+        assert_eq!(heading_order(&groups), [Level::Now]);
         assert_eq!(site_ids(&groups[0]), [newer, older, empty]);
     }
 

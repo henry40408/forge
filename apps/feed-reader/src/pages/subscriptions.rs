@@ -1,4 +1,5 @@
 use crate::html::{self, feed_display_name};
+use crate::level::Choice;
 use crate::store::subscriptions::Subscription;
 use axum::response::Html;
 use ui::{escape, fallback_icon, icon_label, image_icon, time_element};
@@ -96,13 +97,52 @@ fn subscription_list(rows: &[SubscriptionRow]) -> String {
 fn list_item(row: &SubscriptionRow) -> String {
     let subscription = &row.subscription;
     let label = row_label(row);
-    let site_url = escape(&subscription.site_url);
     let feed_url = escape(&subscription.feed_url);
     let status = status(subscription);
     let updated = updated_at(subscription.updated_at);
+    let level = level_block(subscription);
     let feed_id = subscription.feed_id;
     format!(
-        r#"<li><div><a href="{site_url}">{label}</a></div><div class="meta">{feed_url}</div><div class="meta">{status} · 最後更新：{updated}</div><div><a href="/subscriptions/{feed_id}/delete">取消訂閱</a></div></li>"#
+        r#"<li id="feed-{feed_id}"><div><a href="/sites/{feed_id}">{label}</a></div><div class="meta">{feed_url}</div><div class="meta">{status} · 最後更新：{updated}</div>{level}<div><a href="/subscriptions/{feed_id}/delete">取消訂閱</a></div></li>"#
+    )
+}
+
+fn level_block(subscription: &Subscription) -> String {
+    let line = level_line(subscription);
+    let form = level_form(subscription);
+    format!("<div>{line}{form}</div>")
+}
+
+fn level_line(subscription: &Subscription) -> String {
+    let decided_by = if subscription.level_is_manual {
+        "手動設定"
+    } else {
+        "自動決定"
+    };
+    format!(
+        r#"<p class="meta">層級：{}（{decided_by}）</p>"#,
+        subscription.level.label()
+    )
+}
+
+fn level_form(subscription: &Subscription) -> String {
+    let name = escape(&display_name(subscription));
+    let current = Choice::current(subscription.level, subscription.level_is_manual);
+    let buttons: String = Choice::ALL
+        .into_iter()
+        .map(|choice| level_button(choice, choice == current, &name))
+        .collect();
+    format!(
+        r#"<form method="post" action="/subscriptions/{}/level"><fieldset class="group"><legend class="visually-hidden">層級：{name}</legend>{buttons}</fieldset></form>"#,
+        subscription.feed_id
+    )
+}
+
+fn level_button(choice: Choice, pressed: bool, name: &str) -> String {
+    format!(
+        r#"<button type="submit" name="level" value="{}" aria-pressed="{pressed}">{}<span class="visually-hidden">：{name}</span></button>"#,
+        choice.value(),
+        choice.label()
     )
 }
 
@@ -143,6 +183,7 @@ fn updated_at(timestamp: Option<i64>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::level::Level;
 
     fn subscription(feed_id: i64, status: &str, error: Option<&str>) -> Subscription {
         Subscription {
@@ -153,6 +194,8 @@ mod tests {
             fetch_status: status.to_owned(),
             fetch_error: error.map(str::to_owned),
             updated_at: None,
+            level: Level::Now,
+            level_is_manual: false,
         }
     }
 
@@ -202,6 +245,122 @@ mod tests {
         assert!(html.contains(r#"<span class="error">失敗：伺服器回應 HTTP 503</span>"#));
         assert!(html.contains("等待第一次抓取 · 最後更新：—"));
         assert!(html.contains(r#"<a href="/subscriptions/2/delete">取消訂閱</a>"#));
+    }
+
+    fn leveled_row(feed_id: i64, level: Level, is_manual: bool) -> SubscriptionRow {
+        let mut leveled = row(feed_id, "ok", None);
+        leveled.subscription.level = level;
+        leveled.subscription.level_is_manual = is_manual;
+        leveled
+    }
+
+    fn pressed_values(html: &str) -> Vec<&'static str> {
+        Choice::ALL
+            .iter()
+            .map(|choice| choice.value())
+            .filter(|value| html.contains(&format!(r#"value="{value}" aria-pressed="true""#)))
+            .collect()
+    }
+
+    #[test]
+    fn list_item_links_the_name_to_the_site_page_and_can_be_targeted() {
+        let html = render(&[row(7, "ok", None)], &Messages::default());
+        assert!(html.contains(
+            r#"<li id="feed-7"><div><a href="/sites/7"><span><span class="icon" aria-hidden="true">T</span><span>Title 7</span></span></a></div>"#
+        ));
+        assert!(!html.contains("https://site7.example/"));
+    }
+
+    #[test]
+    fn list_item_shows_the_level_and_who_decided_it() {
+        let cases = [
+            (Level::Now, false, "層級：立刻顯示（自動決定）"),
+            (Level::Weekly, false, "層級：每週顯示（自動決定）"),
+            (Level::Now, true, "層級：立刻顯示（手動設定）"),
+            (Level::Weekly, true, "層級：每週顯示（手動設定）"),
+            (Level::Saved, true, "層級：只收藏（手動設定）"),
+        ];
+        for (level, is_manual, line) in cases {
+            let html = render(&[leveled_row(2, level, is_manual)], &Messages::default());
+            assert!(
+                html.contains(&format!(r#"<p class="meta">{line}</p>"#)),
+                "{line}"
+            );
+            assert_eq!(html.matches("層級：").count(), 2, "{line}");
+        }
+    }
+
+    #[test]
+    fn list_item_offers_four_level_buttons_in_one_named_group() {
+        let html = render(
+            &[leveled_row(2, Level::Weekly, false)],
+            &Messages::default(),
+        );
+        let buttons: String = [
+            ("auto", "自動", "true"),
+            ("now", "立刻顯示", "false"),
+            ("weekly", "每週顯示", "false"),
+            ("saved", "只收藏", "false"),
+        ]
+        .iter()
+        .map(|(value, label, pressed)| {
+            format!(
+                r#"<button type="submit" name="level" value="{value}" aria-pressed="{pressed}">{label}<span class="visually-hidden">：Title 2</span></button>"#
+            )
+        })
+        .collect();
+        let expected = format!(
+            r#"<div><p class="meta">層級：每週顯示（自動決定）</p><form method="post" action="/subscriptions/2/level"><fieldset class="group"><legend class="visually-hidden">層級：Title 2</legend>{buttons}</fieldset></form></div><div><a href="/subscriptions/2/delete">取消訂閱</a></div></li>"#
+        );
+        assert!(html.contains(&expected), "{html}");
+    }
+
+    #[test]
+    fn exactly_one_button_is_pressed_and_it_is_auto_unless_set_by_hand() {
+        let cases = [
+            (Level::Now, false, "auto"),
+            (Level::Weekly, false, "auto"),
+            (Level::Now, true, "now"),
+            (Level::Weekly, true, "weekly"),
+            (Level::Saved, true, "saved"),
+        ];
+        for (level, is_manual, pressed) in cases {
+            let html = render(&[leveled_row(2, level, is_manual)], &Messages::default());
+            assert_eq!(pressed_values(&html), [pressed], "{level:?} {is_manual}");
+            assert_eq!(html.matches(r#"aria-pressed="true""#).count(), 1);
+            assert_eq!(html.matches(r#"aria-pressed="false""#).count(), 3);
+        }
+    }
+
+    #[test]
+    fn every_row_has_its_own_level_line_and_group() {
+        let rows = [
+            row(1, "ok", None),
+            row(2, "failed", None),
+            row(3, "pending", None),
+        ];
+        let html = render(&rows, &Messages::default());
+        assert_eq!(html.matches(r#"<fieldset class="group">"#).count(), 3);
+        assert_eq!(html.matches(r#"<p class="meta">層級："#).count(), 3);
+        for feed_id in 1..=3 {
+            assert!(html.contains(&format!(r#"action="/subscriptions/{feed_id}/level""#)));
+        }
+    }
+
+    #[test]
+    fn the_group_name_is_escaped_and_falls_back_to_the_feed_url() {
+        let mut hostile = row(1, "ok", None);
+        hostile.subscription.title = r#"<b>"x"</b>"#.to_owned();
+        let mut untitled = row(2, "ok", None);
+        untitled.subscription.title = " ".to_owned();
+        let html = render(&[hostile, untitled], &Messages::default());
+        assert!(html.contains(
+            "<legend class=\"visually-hidden\">層級：&lt;b&gt;&quot;x&quot;&lt;/b&gt;</legend>"
+        ));
+        assert!(html.contains(
+            r#"<legend class="visually-hidden">層級：https://feed2.example/rss</legend>"#
+        ));
+        assert!(!html.contains("<b>"));
     }
 
     #[test]

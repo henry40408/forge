@@ -1,8 +1,9 @@
+use crate::level::Level;
 use rusqlite::{Connection, params};
 
 const DELETE_FEED_SQL: &str = "DELETE FROM feeds WHERE id = ?2 AND user_id = ?1";
 
-const LIST_SQL: &str = "SELECT id, url, title, site_url, fetch_status, fetch_error, updated_at FROM feeds WHERE user_id = ?1 ORDER BY CASE WHEN trim(title) = '' THEN url ELSE title END";
+const LIST_SQL: &str = "SELECT id, url, title, site_url, fetch_status, fetch_error, updated_at, level, level_is_manual FROM feeds WHERE user_id = ?1 ORDER BY CASE WHEN trim(title) = '' THEN url ELSE title END";
 
 pub struct Subscription {
     pub feed_id: i64,
@@ -12,6 +13,8 @@ pub struct Subscription {
     pub fetch_status: String,
     pub fetch_error: Option<String>,
     pub updated_at: Option<i64>,
+    pub level: Level,
+    pub level_is_manual: bool,
 }
 
 pub fn unsubscribe(conn: &Connection, user_id: i64, feed_id: i64) -> rusqlite::Result<bool> {
@@ -30,6 +33,8 @@ pub fn list_for_user(conn: &Connection, user_id: i64) -> rusqlite::Result<Vec<Su
             fetch_status: row.get(4)?,
             fetch_error: row.get(5)?,
             updated_at: row.get(6)?,
+            level: row.get(7)?,
+            level_is_manual: row.get(8)?,
         })
     })?;
     rows.collect()
@@ -68,6 +73,7 @@ mod tests {
             title: "a",
             url: None,
             published_at: 1,
+            fetched_at: 1,
             content: "",
         };
         insert_new(conn, feed_id, &article).unwrap();

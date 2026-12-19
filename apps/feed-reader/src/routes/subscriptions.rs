@@ -1,5 +1,6 @@
 use crate::discover::{self, Resolved};
 use crate::ingest::{self, FetchOutcome, SaveOutcome};
+use crate::level::Choice;
 use crate::net::Fetcher;
 use crate::opml::{self, OpmlEntry, OpmlError};
 use crate::pages::subscriptions::{
@@ -8,7 +9,7 @@ use crate::pages::subscriptions::{
 use crate::state::{AppState, now};
 use crate::store::favicons;
 use crate::store::feeds::{self, FeedFields};
-use crate::store::subscriptions;
+use crate::store::{levels, subscriptions};
 use crate::url_input::normalize_user_url;
 use auth::{CurrentUser, require_same_origin};
 use axum::Router;
@@ -45,6 +46,10 @@ pub fn router() -> Router<AppState> {
             post(import).layer(DefaultBodyLimit::max(IMPORT_BODY_LIMIT)),
         )
         .route("/subscriptions/{feed_id}/delete", post(unsubscribe))
+        .route(
+            "/subscriptions/{feed_id}/level",
+            post(change_level).layer(DefaultBodyLimit::max(FORM_BODY_LIMIT)),
+        )
         .route_layer(middleware::from_fn(require_same_origin));
     Router::new()
         .route("/subscriptions", get(manage))
@@ -218,6 +223,7 @@ fn store_subscription(
         title: &title,
         site_url: &site_url,
         title_from_opml: false,
+        level_week: levels::week_start(conn, now)?,
     };
     let tx = conn.transaction()?;
     let Some(feed_id) = add_feed_for(&tx, user_id, &new_feed)? else {
@@ -250,6 +256,7 @@ struct NewFeed<'a> {
     title: &'a str,
     site_url: &'a str,
     title_from_opml: bool,
+    level_week: i64,
 }
 
 fn add_feed_for(conn: &Connection, user_id: i64, feed: &NewFeed) -> rusqlite::Result<Option<i64>> {
@@ -261,6 +268,7 @@ fn add_feed_for(conn: &Connection, user_id: i64, feed: &NewFeed) -> rusqlite::Re
         etag: None,
         last_modified: None,
         title_from_opml: feed.title_from_opml,
+        level_week: feed.level_week,
     };
     feeds::insert_for_user(conn, user_id, &fields)
 }
@@ -335,9 +343,11 @@ fn import_entries(
     user_id: i64,
     entries: &[OpmlEntry],
 ) -> rusqlite::Result<ImportSummary> {
+    let level_week = levels::week_start(conn, now())?;
     let tx = conn.transaction()?;
     let mut batch = ImportBatch {
         user_id,
+        level_week,
         seen: HashSet::new(),
     };
     let mut summary = ImportSummary {
@@ -357,6 +367,7 @@ fn import_entries(
 
 struct ImportBatch {
     user_id: i64,
+    level_week: i64,
     seen: HashSet<String>,
 }
 
@@ -384,6 +395,7 @@ fn import_entry(
         title: &entry.title,
         site_url: &site_url,
         title_from_opml: !entry.title.is_empty(),
+        level_week: batch.level_week,
     };
     Ok(add_feed_for(conn, batch.user_id, &new_feed)?.is_some())
 }
@@ -451,6 +463,45 @@ async fn unsubscribe(
 fn remove_subscription(conn: &Connection, user_id: i64, feed_id: i64) -> rusqlite::Result<()> {
     subscriptions::unsubscribe(conn, user_id, feed_id)?;
     Ok(())
+}
+
+async fn change_level(
+    State(state): State<AppState>,
+    current: CurrentUser,
+    path: Result<Path<i64>, PathRejection>,
+    body: Bytes,
+) -> Result<Response, ServerError> {
+    let Some(feed_id) = feed_id_from(path) else {
+        return Ok(StatusCode::NOT_FOUND.into_response());
+    };
+    let Some(choice) = Choice::parse(&form_value(&body, "level")) else {
+        return Ok(StatusCode::BAD_REQUEST.into_response());
+    };
+    if !apply_choice(&state.lock_db(), current.id, feed_id, choice)? {
+        return Ok(StatusCode::NOT_FOUND.into_response());
+    }
+    Ok(Redirect::to(&format!("{MANAGE_PATH}#feed-{feed_id}")).into_response())
+}
+
+fn apply_choice(
+    conn: &Connection,
+    user_id: i64,
+    feed_id: i64,
+    choice: Choice,
+) -> rusqlite::Result<bool> {
+    if !levels::owns_feed(conn, user_id, feed_id)? {
+        return Ok(false);
+    }
+    match choice {
+        Choice::Auto => {
+            let week_start = levels::week_start(conn, now())?;
+            levels::reset_to_auto(conn, user_id, feed_id, week_start)?;
+        }
+        Choice::Manual(level) => {
+            levels::set_manual(conn, user_id, feed_id, level)?;
+        }
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -574,9 +625,11 @@ mod tests {
     use crate::net::test_server::{TestServer, response};
     use crate::net::{Conditional, Fetcher};
     use crate::opml::parse_opml;
+    use crate::state::now;
     use crate::store::articles::{self, NewArticle};
     use crate::store::favicons::{self, Icon};
     use crate::store::feeds::{self, FeedFields};
+    use crate::store::levels;
     use crate::worker::Wake;
     use axum::body::Body;
     use axum::http::header::{
@@ -659,6 +712,7 @@ mod tests {
             etag: None,
             last_modified: None,
             title_from_opml: false,
+            level_week: 0,
         };
         feeds::insert_for_user(&conn, user_id, &fields)
             .unwrap()
@@ -759,13 +813,15 @@ mod tests {
             title: key,
             url: None,
             published_at: 10,
+            fetched_at: 10,
             content: "",
         };
         articles::insert_new(&app.state.lock_db(), feed_id, &article).unwrap();
     }
 
     fn visible_articles(app: &App, user_id: i64) -> usize {
-        articles::latest_for_user(&app.state.lock_db(), user_id)
+        let week = current_week(app);
+        articles::latest_for_user(&app.state.lock_db(), user_id, week)
             .unwrap()
             .len()
     }
@@ -1075,6 +1131,84 @@ mod tests {
         assert_eq!(app.wakes.try_recv(), Ok(Wake::NewFeeds));
     }
 
+    type LevelColumns = (String, i64, Option<i64>, Option<i64>);
+
+    fn level_columns(app: &App, feed_url: &str) -> LevelColumns {
+        app.state
+            .lock_db()
+            .query_row(
+                "SELECT level, level_is_manual, level_week, counting_since FROM feeds WHERE url = ?1",
+                [feed_url],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap()
+    }
+
+    fn current_week(app: &App) -> i64 {
+        levels::week_start(&app.state.lock_db(), now()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_new_subscription_is_automatic_at_now_this_week_and_counts_from_its_first_fetch() {
+        let server = feed_server();
+        let app = App::with_fetcher(server.fetcher());
+        app.add_user("alice");
+        let url = server.url("/feed.xml");
+        let before = now();
+        app.send(subscribe_request("alice", url.as_str())).await;
+        let (level, is_manual, level_week, counting_since) = level_columns(&app, url.as_str());
+        assert_eq!((level.as_str(), is_manual), ("now", 0));
+        assert_eq!(level_week, Some(current_week(&app)));
+        let counting_since = counting_since.unwrap();
+        assert!(counting_since >= before && counting_since <= now());
+        let counted =
+            "SELECT count(*) FROM articles WHERE fetched_at > (SELECT counting_since FROM feeds)";
+        let backlog: i64 = app
+            .state
+            .lock_db()
+            .query_row(counted, [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(backlog, 0);
+        assert_eq!(visible_articles(&app, 1), 2);
+    }
+
+    #[tokio::test]
+    async fn imported_subscriptions_are_automatic_at_now_this_week_and_start_counting_at_their_first_fetch()
+     {
+        let server = feed_server();
+        let app = App::with_fetcher(server.fetcher());
+        app.add_user("alice");
+        let url = server.url("/feed.xml").to_string();
+        app.send(upload("alice", named_opml(Some("Name"), &url).as_bytes()))
+            .await;
+        let imported = ("now".to_owned(), 0, Some(current_week(&app)), None);
+        assert_eq!(level_columns(&app, &url), imported);
+        fetch_pending(&app, &server);
+        let fetched = (
+            "now".to_owned(),
+            0,
+            Some(current_week(&app)),
+            Some(FETCH_TIME),
+        );
+        assert_eq!(level_columns(&app, &url), fetched);
+    }
+
+    #[tokio::test]
+    async fn every_imported_entry_starts_automatic_at_now_in_the_current_week() {
+        let app = App::new();
+        app.add_user("alice");
+        app.send(upload("alice", NESTED_OPML.as_bytes())).await;
+        let week = current_week(&app);
+        let started = "SELECT count(*) FROM feeds WHERE level = 'now' AND level_is_manual = 0 AND level_week = ?1 AND counting_since IS NULL";
+        let count: i64 = app
+            .state
+            .lock_db()
+            .query_row(started, [week], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 4);
+        assert_eq!(app.count("feeds"), 4);
+    }
+
     #[tokio::test]
     async fn another_users_copy_of_an_imported_url_is_not_a_skip() {
         let app = App::new();
@@ -1274,6 +1408,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn export_leaves_out_every_level_and_who_decided_it() {
+        let app = App::new();
+        let alice = app.add_user("alice");
+        let feeds = [
+            ("https://a.example/rss", "now", 0),
+            ("https://b.example/rss", "weekly", 0),
+            ("https://c.example/rss", "weekly", 1),
+            ("https://d.example/rss", "saved", 1),
+        ];
+        for (url, level, is_manual) in feeds {
+            let feed = add_feed(&app, alice, url, "Site");
+            set_state(&app, feed, level, is_manual);
+        }
+        let body = text(app.send(get("alice", "/subscriptions/export")).await).await;
+        assert_eq!(body.matches("<outline ").count(), 4);
+        for level_word in ["level", "weekly", "saved", "manual", "層級", "每週", "收藏"] {
+            assert!(!body.contains(level_word), "{level_word}");
+        }
+        let outline = body
+            .lines()
+            .find(|line| line.contains("a.example"))
+            .unwrap();
+        let expected = r#"<outline type="rss" text="Site" title="Site" xmlUrl="https://a.example/rss" htmlUrl="https://site.example/"/>"#;
+        assert_eq!(outline.trim(), expected);
+        assert_eq!(parse_opml(body.as_bytes()).unwrap().len(), 4);
+    }
+
+    #[tokio::test]
     async fn export_of_an_empty_list_is_still_an_opml_document() {
         let app = App::new();
         app.add_user("alice");
@@ -1384,6 +1546,191 @@ mod tests {
         assert_eq!(app.count("feeds"), 0);
     }
 
+    type FeedState = (String, i64, Option<i64>);
+
+    fn level_request(user: &str, feed_id: i64, value: &str) -> Request<Body> {
+        post_form(
+            user,
+            &format!("/subscriptions/{feed_id}/level"),
+            &[("level", value)],
+        )
+    }
+
+    fn feed_state(app: &App, feed_id: i64) -> FeedState {
+        app.state
+            .lock_db()
+            .query_row(
+                "SELECT level, level_is_manual, level_week FROM feeds WHERE id = ?1",
+                [feed_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap()
+    }
+
+    fn set_state(app: &App, feed_id: i64, level: &str, is_manual: i64) {
+        app.state
+            .lock_db()
+            .execute(
+                "UPDATE feeds SET level = ?2, level_is_manual = ?3 WHERE id = ?1",
+                rusqlite::params![feed_id, level, is_manual],
+            )
+            .unwrap();
+    }
+
+    fn manual(level: &str) -> FeedState {
+        (level.to_owned(), 1, Some(0))
+    }
+
+    #[tokio::test]
+    async fn choosing_a_level_makes_the_row_manual_and_returns_to_that_row() {
+        let app = App::new();
+        let alice = app.add_user("alice");
+        let feed = add_feed(&app, alice, "https://a.example/rss", "Alice");
+        let response = app.send(level_request("alice", feed, "weekly")).await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(location(&response), format!("/subscriptions#feed-{feed}"));
+        assert_eq!(feed_state(&app, feed), manual("weekly"));
+        for level in ["saved", "now"] {
+            app.send(level_request("alice", feed, level)).await;
+            assert_eq!(feed_state(&app, feed), manual(level));
+        }
+    }
+
+    #[tokio::test]
+    async fn pressing_the_current_level_of_an_automatic_row_pins_it() {
+        let app = App::new();
+        let alice = app.add_user("alice");
+        let feed = add_feed(&app, alice, "https://a.example/rss", "Alice");
+        set_state(&app, feed, "weekly", 0);
+        let response = app.send(level_request("alice", feed, "weekly")).await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(feed_state(&app, feed), manual("weekly"));
+    }
+
+    #[tokio::test]
+    async fn choosing_auto_keeps_the_level_without_recomputing_and_waits_for_next_monday() {
+        let cases = [("saved", "now"), ("weekly", "weekly"), ("now", "now")];
+        for (before, after) in cases {
+            let app = App::new();
+            let alice = app.add_user("alice");
+            let feed = add_feed(&app, alice, "https://a.example/rss", "Alice");
+            set_state(&app, feed, before, 1);
+            let response = app.send(level_request("alice", feed, "auto")).await;
+            assert_eq!(response.status(), StatusCode::SEE_OTHER, "{before}");
+            assert_eq!(location(&response), format!("/subscriptions#feed-{feed}"));
+            let this_week = Some(current_week(&app));
+            assert_eq!(
+                feed_state(&app, feed),
+                (after.to_owned(), 0, this_week),
+                "{before}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn pressing_the_pressed_button_is_a_redirect_that_writes_nothing() {
+        let app = App::new();
+        let alice = app.add_user("alice");
+        let automatic = add_feed(&app, alice, "https://a.example/rss", "Auto");
+        let by_hand = add_feed(&app, alice, "https://b.example/rss", "Manual");
+        set_state(&app, by_hand, "saved", 1);
+        let settled = app.state.lock_db().total_changes();
+        for (feed, value) in [(automatic, "auto"), (by_hand, "saved")] {
+            let response = app.send(level_request("alice", feed, value)).await;
+            assert_eq!(response.status(), StatusCode::SEE_OTHER, "{value}");
+            assert_eq!(location(&response), format!("/subscriptions#feed-{feed}"));
+        }
+        assert_eq!(app.state.lock_db().total_changes(), settled);
+        assert_eq!(feed_state(&app, automatic), ("now".to_owned(), 0, Some(0)));
+        assert_eq!(feed_state(&app, by_hand), manual("saved"));
+    }
+
+    #[tokio::test]
+    async fn an_unknown_level_is_a_bad_request_and_changes_nothing() {
+        let app = App::new();
+        let alice = app.add_user("alice");
+        let feed = add_feed(&app, alice, "https://a.example/rss", "Alice");
+        let settled = app.state.lock_db().total_changes();
+        for value in ["", "daily", "Auto", "now ", "manual", "自動"] {
+            let response = app.send(level_request("alice", feed, value)).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{value:?}");
+        }
+        let missing = post_form("alice", &format!("/subscriptions/{feed}/level"), &[]);
+        assert_eq!(app.send(missing).await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(app.state.lock_db().total_changes(), settled);
+    }
+
+    #[tokio::test]
+    async fn another_users_or_a_missing_feed_is_not_found_and_changes_nothing() {
+        let app = App::new();
+        let alice = app.add_user("alice");
+        app.add_user("bob");
+        let feed = add_feed(&app, alice, "https://a.example/rss", "Alice");
+        set_state(&app, feed, "weekly", 1);
+        let settled = app.state.lock_db().total_changes();
+        for value in ["auto", "now", "weekly", "saved"] {
+            let foreign = app.send(level_request("bob", feed, value)).await;
+            assert_eq!(foreign.status(), StatusCode::NOT_FOUND, "{value}");
+            let missing = app.send(level_request("alice", feed + 99, value)).await;
+            assert_eq!(missing.status(), StatusCode::NOT_FOUND, "{value}");
+        }
+        let malformed = app.send(post_form(
+            "alice",
+            "/subscriptions/abc/level",
+            &[("level", "now")],
+        ));
+        assert_eq!(malformed.await.status(), StatusCode::NOT_FOUND);
+        assert_eq!(app.state.lock_db().total_changes(), settled);
+        assert_eq!(feed_state(&app, feed), manual("weekly"));
+    }
+
+    #[tokio::test]
+    async fn a_level_form_beyond_the_form_limit_is_rejected_and_changes_nothing() {
+        let app = App::new();
+        let alice = app.add_user("alice");
+        let feed = add_feed(&app, alice, "https://a.example/rss", "Alice");
+        let padding = "x".repeat(17 * 1024);
+        let oversized = post_form(
+            "alice",
+            &format!("/subscriptions/{feed}/level"),
+            &[("level", "saved"), ("padding", &padding)],
+        );
+        let response = app.send(oversized).await;
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(feed_state(&app, feed), ("now".to_owned(), 0, Some(0)));
+    }
+
+    #[tokio::test]
+    async fn the_management_page_follows_each_change() {
+        let app = App::new();
+        let alice = app.add_user("alice");
+        let feed = add_feed(&app, alice, "https://a.example/rss", "Alice");
+        let page = text(app.send(get("alice", "/subscriptions")).await).await;
+        assert!(page.contains("層級：立刻顯示（自動決定）"));
+        assert!(page.contains(r#"value="auto" aria-pressed="true""#));
+        app.send(level_request("alice", feed, "saved")).await;
+        let page = text(app.send(get("alice", "/subscriptions")).await).await;
+        assert!(page.contains("層級：只收藏（手動設定）"));
+        assert!(page.contains(r#"value="saved" aria-pressed="true""#));
+        assert_eq!(page.matches(r#"aria-pressed="true""#).count(), 1);
+        app.send(level_request("alice", feed, "auto")).await;
+        let page = text(app.send(get("alice", "/subscriptions")).await).await;
+        assert!(page.contains("層級：立刻顯示（自動決定）"));
+        assert!(page.contains(r#"value="auto" aria-pressed="true""#));
+    }
+
+    #[tokio::test]
+    async fn the_management_page_links_each_name_to_its_site_page() {
+        let app = App::new();
+        let alice = app.add_user("alice");
+        let feed = add_feed(&app, alice, "https://a.example/rss", "Alice");
+        let page = text(app.send(get("alice", "/subscriptions")).await).await;
+        assert!(page.contains(&format!(
+            r#"<li id="feed-{feed}"><div><a href="/sites/{feed}">"#
+        )));
+        assert!(!page.contains("https://site.example/"));
+    }
+
     #[tokio::test]
     async fn cross_site_posts_are_forbidden_and_change_nothing() {
         let server = feed_server();
@@ -1396,6 +1743,7 @@ mod tests {
             post_form("alice", "/subscriptions", &[("url", url.as_str())]),
             upload("alice", NESTED_OPML.as_bytes()),
             post_form("alice", &delete_uri, &[]),
+            level_request("alice", feed, "saved"),
         ];
         for attempt in attempts {
             let (mut parts, body) = attempt.into_parts();
@@ -1406,6 +1754,7 @@ mod tests {
             assert_eq!(response.status(), StatusCode::FORBIDDEN);
         }
         assert_eq!(app.count("feeds"), 1);
+        assert_eq!(feed_state(&app, feed), ("now".to_owned(), 0, Some(0)));
         assert!(server.requests().is_empty());
         assert!(app.wakes.try_recv().is_err());
     }
@@ -1473,6 +1822,7 @@ mod tests {
             ("GET", "/subscriptions/export"),
             ("GET", "/subscriptions/1/delete"),
             ("POST", "/subscriptions/1/delete"),
+            ("POST", "/subscriptions/1/level"),
         ] {
             let response = app.send(anonymous(method, uri)).await;
             assert_eq!(response.status(), StatusCode::SEE_OTHER, "{method} {uri}");
