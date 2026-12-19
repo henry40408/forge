@@ -15,7 +15,7 @@ const FEED_TIMEOUT: Duration = Duration::from_secs(20);
 const IMAGE_TIMEOUT: Duration = Duration::from_secs(10);
 const USER_AGENT: &str = "feed-reader";
 const IMAGE_ACCEPT: &str = "image/avif,image/webp,image/png,image/svg+xml,image/*;q=0.8";
-pub const FEED_LIMIT: u64 = 5 * 1024 * 1024;
+pub const FEED_LIMIT: u64 = 10 * 1024 * 1024;
 pub const HOMEPAGE_LIMIT: u64 = 256 * 1024;
 pub const FAVICON_LIMIT: u64 = 102_400;
 pub const IMAGE_LIMIT: u64 = 5 * 1024 * 1024;
@@ -653,6 +653,20 @@ mod tests {
             fetch_body(&server, "/chunked", 1000),
             Err(FetchError::TooLarge)
         );
+    }
+
+    #[test]
+    fn feed_limit_accepts_six_mebibytes_and_rejects_one_more_byte() {
+        let at_six_mebibytes = sized_server(6 * 1024 * 1024);
+        for path in ["/length", "/chunked"] {
+            let bytes = fetch_body(&at_six_mebibytes, path, FEED_LIMIT).unwrap();
+            assert_eq!(bytes.len(), 6 * 1024 * 1024, "path {path}");
+        }
+        let over_limit = sized_server(FEED_LIMIT + 1);
+        for path in ["/length", "/chunked"] {
+            let result = fetch_body(&over_limit, path, FEED_LIMIT);
+            assert_eq!(result, Err(FetchError::TooLarge), "path {path}");
+        }
     }
 
     #[test]

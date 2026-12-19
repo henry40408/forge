@@ -559,7 +559,7 @@ mod tests {
     }
 
     #[test]
-    fn a_homepage_over_five_mebibytes_is_too_large() {
+    fn a_homepage_over_the_feed_limit_is_too_large() {
         let size = usize::try_from(FEED_LIMIT).unwrap() + 1;
         let server = site_serving(vec![b' '; size]);
         assert_eq!(
