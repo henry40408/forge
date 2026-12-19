@@ -42,6 +42,7 @@
   - 安全：文章的 HTML 清理過才顯示。
   - 安全：拒絕指向 loopback、link-local 和 private IP 的網址，包含 redirect 之後的位址。
   - 安全：每個使用者只看得到自己的訂閱。
+  - 安全：feed 超過 10 MB 時不抓取。
   - 安全：轉送圖片時套用和訂閱網址相同的 IP 限制，包含 redirect 之後的位址。
   - 安全：只轉送 PNG、GIF、JPEG、WebP、AVIF 和 SVG，單張超過 5 MB 不轉送。
   - 安全：轉送的圖片帶上阻擋程式碼的 header，SVG 裡的程式碼不會執行。
