@@ -152,7 +152,6 @@ mod tests {
         RecordedRequest, Reply as ServerReply, TestServer, chunked_response, redirect, response,
     };
     use crate::store::articles::{NewArticle, insert_new};
-    use crate::store::subscriptions::subscribe;
     use crate::store::test_support::{add_feed, add_user};
     use crate::worker;
     use axum::body::{Body, to_bytes};
@@ -228,8 +227,7 @@ mod tests {
         fn add_article(&self, owner: &str, content: &str) -> i64 {
             let conn = self.state.lock_db();
             let user = add_user(&conn, owner);
-            let feed = add_feed(&conn, &format!("https://{owner}.example/feed.xml"));
-            subscribe(&conn, user, feed, 0).unwrap();
+            let feed = add_feed(&conn, user, &format!("https://{owner}.example/feed.xml"));
             let article = NewArticle {
                 dedup_key: "post",
                 title: "Post",
@@ -334,9 +332,13 @@ mod tests {
         let server = png_server();
         let (app, id) = single_image_app(&server);
         app.add_user("bob");
-        let reply = app.get_as("bob", &format!("/images/{id}/0")).await;
+        let path = format!("/images/{id}/0");
+        let reply = app.get_as("bob", &path).await;
         assert_failure(&reply, StatusCode::NOT_FOUND);
         assert!(server.requests().is_empty());
+        let owner = app.get_as("alice", &path).await;
+        assert_eq!(owner.status, StatusCode::OK);
+        assert_eq!(server.requests().len(), 1);
     }
 
     #[tokio::test]

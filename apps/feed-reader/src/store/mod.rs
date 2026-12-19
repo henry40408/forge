@@ -20,7 +20,7 @@ pub mod test_support {
         conn.last_insert_rowid()
     }
 
-    pub fn add_feed(conn: &Connection, url: &str) -> i64 {
+    pub fn add_feed(conn: &Connection, user_id: i64, url: &str) -> i64 {
         let fields = FeedFields {
             url,
             title: "Feed",
@@ -28,7 +28,10 @@ pub mod test_support {
             icon_url: None,
             etag: None,
             last_modified: None,
+            title_from_opml: false,
         };
-        feeds::find_or_insert(conn, &fields).unwrap()
+        feeds::insert_for_user(conn, user_id, &fields)
+            .unwrap()
+            .unwrap()
     }
 }
