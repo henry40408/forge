@@ -13,6 +13,7 @@
 - Implement in a worktree under `.claude/worktrees/`
 - Merge commits over Squash merges
 - Every commit explains why
+- Every commit lists the known limits it accepts
 
 ## Process
 
