@@ -89,10 +89,8 @@ body > header {
   border-bottom: var(--rule-strong) solid var(--color-text);
 }
 
-body > header > p {
-  margin: 0;
+body > header > a {
   font-size: var(--text-lg);
-  font-weight: var(--weight-bold);
   letter-spacing: var(--tracking-tight);
 }
 
@@ -104,11 +102,13 @@ body > header > nav {
   gap: var(--space-2) var(--space-5);
 }
 
+body > header > a,
 body > header > nav a {
   font-weight: var(--weight-bold);
   text-decoration: none;
 }
 
+body > header > a:hover,
 body > header > nav a:hover,
 body > header > nav a[aria-current="page"] {
   text-decoration: underline;

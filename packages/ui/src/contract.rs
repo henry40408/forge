@@ -439,7 +439,14 @@ mod tests {
 
     #[test]
     fn both_shells_satisfy_the_contract() {
-        assert_contract(&page("首頁", "<header><p>app</p></header>", "<h1>x</h1>").0);
+        assert_contract(
+            &page(
+                "首頁",
+                r#"<header><a href="/">app</a></header>"#,
+                "<h1>x</h1>",
+            )
+            .0,
+        );
         assert_contract(&bare_page("登入", "<h1>x</h1>").0);
     }
 }

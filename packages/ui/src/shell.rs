@@ -41,7 +41,7 @@ pub fn header(header: &Header) -> String {
         .map(|(href, label)| nav_link(href, label, header.current))
         .collect();
     let logout = header.logout;
-    format!(r#"<header><p>{app}</p><nav aria-label="主要">{links}{logout}</nav></header>"#)
+    format!(r#"<header><a href="/">{app}</a><nav aria-label="主要">{links}{logout}</nav></header>"#)
 }
 
 fn nav_link(href: &str, label: &str, current: &str) -> String {
@@ -107,12 +107,22 @@ mod tests {
     }
 
     #[test]
-    fn header_names_the_app_in_a_paragraph_and_links_in_a_labelled_nav() {
+    fn header_names_the_app_in_a_link_home_and_links_in_a_labelled_nav() {
         let html = header_with("/", "");
-        assert!(html.starts_with("<header><p>feed-reader</p>"));
+        assert!(html.starts_with(r#"<header><a href="/">feed-reader</a>"#));
         assert!(html.contains(r#"<nav aria-label="主要">"#));
         assert!(html.contains(r#"<a href="/subscriptions">管理訂閱</a>"#));
         assert!(html.ends_with("</nav></header>"));
+    }
+
+    #[test]
+    fn app_name_link_comes_before_the_home_link_and_is_never_marked_current() {
+        let html = header_with("/", "");
+        let app_name = html.find(r#"<a href="/">feed-reader</a>"#).unwrap();
+        let home = html
+            .find(r#"<a href="/" aria-current="page">首頁</a>"#)
+            .unwrap();
+        assert!(app_name < home);
     }
 
     #[test]
@@ -148,7 +158,7 @@ mod tests {
             current: "",
             logout: "",
         });
-        assert!(html.contains("<p>&lt;app&gt;</p>"));
+        assert!(html.contains(r#"<a href="/">&lt;app&gt;</a>"#));
         assert!(html.contains(r#"<a href="/a?x=1&amp;y=&quot;2&quot;">&lt;b&gt;</a>"#));
     }
 

@@ -178,6 +178,16 @@ fn only_selects(rule: &Rule, selector: &str) -> bool {
     rule.selectors == [selector]
 }
 
+fn styles(selector: &str, property: &str, value: &str) -> bool {
+    rules().iter().any(|rule| {
+        selects(rule, selector)
+            && rule
+                .declarations
+                .iter()
+                .any(|declaration| declaration.property == property && declaration.value == value)
+    })
+}
+
 fn class_names(selector: &str) -> Vec<String> {
     let mut names = Vec::new();
     let mut rest = selector;
@@ -410,6 +420,22 @@ fn visited_links_keep_the_text_color_and_muted_rows_stay_gray() {
     };
     assert_eq!(color(&rules[visited]).as_deref(), Some("var(--color-text)"));
     assert_eq!(color(&rules[muted]).as_deref(), Some("var(--color-muted)"));
+}
+
+#[test]
+fn app_name_link_is_bold_and_plain_at_rest_and_underlined_on_hover() {
+    let link = "body > header > a";
+    let hover = "body > header > a:hover";
+    assert!(styles(link, "font-size", "var(--text-lg)"));
+    assert!(styles(link, "letter-spacing", "var(--tracking-tight)"));
+    assert!(styles(link, "font-weight", "var(--weight-bold)"));
+    assert!(styles(link, "text-decoration", "none"));
+    assert!(styles(hover, "text-decoration", "underline"));
+    assert!(styles(
+        hover,
+        "text-decoration-thickness",
+        "var(--rule-strong)"
+    ));
 }
 
 #[test]
