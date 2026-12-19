@@ -28,6 +28,7 @@
 ## Frontend
 
 - Works without JavaScript, enhanced with it
+- Every app follows @DESIGN.md
 
 ## Database
 
