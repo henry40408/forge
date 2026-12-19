@@ -24,6 +24,7 @@ mod tests {
             title: "a",
             url: None,
             published_at: 1,
+            fetched_at: 1,
             content: "",
         };
         insert_new(conn, feed_id, &article).unwrap();

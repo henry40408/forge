@@ -1,11 +1,14 @@
 use crate::ingest::FeedToFetch;
 use rusqlite::{Connection, OptionalExtension, params};
 
-const INSERT_FEED_SQL: &str = "INSERT INTO feeds (user_id, url, title, site_url, icon_url, etag, last_modified, title_from_opml) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT (user_id, url) DO NOTHING RETURNING id";
+const INSERT_FEED_SQL: &str = "INSERT INTO feeds (user_id, url, title, site_url, icon_url, etag, last_modified, title_from_opml, level_week) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT (user_id, url) DO NOTHING RETURNING id";
 
 const UPDATE_METADATA_SQL: &str = "UPDATE feeds SET title = CASE WHEN title_from_opml = 1 OR ?2 IS NULL THEN title ELSE ?2 END, site_url = ?3, icon_url = ?4, etag = ?5, last_modified = ?6 WHERE id = ?1 AND (title, site_url, icon_url, etag, last_modified) IS NOT (CASE WHEN title_from_opml = 1 OR ?2 IS NULL THEN title ELSE ?2 END, ?3, ?4, ?5, ?6)";
 
 const SET_FETCH_RESULT_SQL: &str = "UPDATE feeds SET fetch_status = ?2, fetch_error = ?3 WHERE id = ?1 AND (fetch_status, fetch_error) IS NOT (?2, ?3)";
+
+const START_COUNTING_SQL: &str =
+    "UPDATE feeds SET counting_since = ?2 WHERE id = ?1 AND counting_since IS NULL";
 
 const ALL_SQL: &str = "SELECT id, url, etag, last_modified FROM feeds ORDER BY url, id";
 
@@ -19,6 +22,7 @@ pub struct FeedFields<'a> {
     pub etag: Option<&'a str>,
     pub last_modified: Option<&'a str>,
     pub title_from_opml: bool,
+    pub level_week: i64,
 }
 
 pub struct FetchedMetadata<'a> {
@@ -44,7 +48,8 @@ pub fn insert_for_user(
             fields.icon_url,
             fields.etag,
             fields.last_modified,
-            fields.title_from_opml
+            fields.title_from_opml,
+            fields.level_week
         ],
         |row| row.get(0),
     )
@@ -109,6 +114,11 @@ pub fn set_fetch_result(
     Ok(changed > 0)
 }
 
+pub fn start_counting(conn: &Connection, feed_id: i64, now: i64) -> rusqlite::Result<bool> {
+    let changed = conn.execute(START_COUNTING_SQL, params![feed_id, now])?;
+    Ok(changed > 0)
+}
+
 pub fn touch_updated_at(conn: &Connection, feed_id: i64, now: i64) -> rusqlite::Result<()> {
     conn.execute(
         "UPDATE feeds SET updated_at = ?2 WHERE id = ?1",
@@ -133,6 +143,7 @@ mod tests {
             etag: Some("\"v1\""),
             last_modified: None,
             title_from_opml: false,
+            level_week: 0,
         }
     }
 

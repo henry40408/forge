@@ -3,7 +3,7 @@ use crate::ingest::{self, FeedToFetch, FetchOutcome, SaveOutcome};
 use crate::net::{Conditional, Fetcher};
 use crate::state::lock_db;
 use crate::store::favicons::{self, DueFavicon, Icon};
-use crate::store::feeds;
+use crate::store::{feeds, levels};
 use rusqlite::Connection;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -78,9 +78,21 @@ fn wait_until(next_full_pass: i64, now: i64) -> Duration {
 
 fn full_pass(context: &WorkerContext) -> i64 {
     let started = (context.clock)();
+    refresh_levels(&context.db, started);
     context.fetcher.refresh_nat64_prefixes();
     pass(context, feeds::all_feeds);
     started + FULL_PASS_INTERVAL_SECONDS
+}
+
+fn refresh_levels(db: &Mutex<Connection>, now: i64) {
+    if let Err(error) = decide_levels(&lock_db(db), now) {
+        eprintln!("worker: cannot refresh levels: {error}");
+    }
+}
+
+fn decide_levels(conn: &Connection, now: i64) -> rusqlite::Result<usize> {
+    let week_start = levels::week_start(conn, now)?;
+    levels::refresh_auto(conn, week_start)
 }
 
 fn pending_pass(context: &WorkerContext) {
@@ -287,6 +299,7 @@ mod tests {
     use super::*;
     use crate::image_type::ImageType;
     use crate::net::test_server::{RecordedRequest, Reply, TestServer, response};
+    use crate::store::articles::{NewArticle, insert_new};
     use crate::store::test_support::{add_feed, add_user, open};
     use rusqlite::params;
     use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
@@ -619,6 +632,67 @@ mod tests {
             clock: fixed_clock,
         };
         assert_eq!(full_pass(&context), START + HOUR);
+    }
+
+    fn add_unread_articles(db: &Db, feed: i64, published_at: i64) {
+        let conn = lock_db(db);
+        conn.execute(
+            "UPDATE feeds SET counting_since = ?2 WHERE id = ?1",
+            params![feed, published_at - DAY],
+        )
+        .unwrap();
+        for key in ["x", "y"] {
+            let article = NewArticle {
+                dedup_key: key,
+                title: key,
+                url: None,
+                published_at,
+                fetched_at: published_at,
+                content: "",
+            };
+            insert_new(&conn, feed, &article).unwrap();
+        }
+    }
+
+    fn level_of(db: &Db, feed: i64) -> String {
+        lock_db(db)
+            .query_row("SELECT level FROM feeds WHERE id = ?1", [feed], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn a_full_pass_decides_the_level_of_a_due_feed() {
+        let server = feed_server();
+        let db = database();
+        let feed = add_subscribed_feed(&db, &feed_path(&server, "/feed.xml"));
+        add_unread_articles(&db, feed, START - 10 * DAY);
+        full_pass(&context(&db, &server, fixed_clock));
+        assert_eq!(level_of(&db, feed), "weekly");
+        let week_start = lock_db(&db)
+            .query_row("SELECT level_week FROM feeds", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap();
+        assert!(week_start <= START && week_start > START - 8 * DAY);
+    }
+
+    #[test]
+    fn a_failed_level_decision_does_not_stop_the_fetch_pass() {
+        let server = feed_server();
+        let db = database();
+        let feed = add_subscribed_feed(&db, &feed_path(&server, "/feed.xml"));
+        add_unread_articles(&db, feed, START - 10 * DAY);
+        lock_db(&db)
+            .execute_batch(
+                "CREATE TRIGGER refuse_decisions BEFORE UPDATE OF level_week ON feeds BEGIN SELECT RAISE(ABORT, 'refused'); END",
+            )
+            .unwrap();
+        full_pass(&context(&db, &server, fixed_clock));
+        assert_eq!(level_of(&db, feed), "now");
+        assert!(is_ok(&db, feed));
+        assert_eq!(count(&server, "/feed.xml"), 1);
     }
 
     #[test]

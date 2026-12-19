@@ -234,6 +234,13 @@ mod tests {
     }
 
     #[test]
+    fn a_button_group_is_accepted() {
+        accepted(
+            r#"<form><fieldset class="group"><legend class="visually-hidden">x</legend><button aria-pressed="true">a</button><button aria-pressed="false">b</button></fieldset></form>"#,
+        );
+    }
+
+    #[test]
     fn text_is_never_inspected() {
         accepted(r#"<p>use style="x" or onclick="y" or class="z"</p>"#);
         accepted("<p>&lt;style&gt;a{}&lt;/style&gt; &lt;script&gt;alert(1)&lt;/script&gt;</p>");

@@ -406,6 +406,60 @@ fn hover_never_colors_anything_with_the_accent() {
     }
 }
 
+const GROUP: &str = ".group";
+const UNPRESSED: &str = ".group > button[aria-pressed=\"false\"]";
+const PRESSED: &str = ".group > button[aria-pressed=\"true\"]";
+
+fn group_rules() -> Vec<Rule> {
+    rules()
+        .into_iter()
+        .filter(|rule| {
+            rule.selectors
+                .iter()
+                .any(|selector| selector.starts_with(GROUP))
+        })
+        .collect()
+}
+
+#[test]
+fn group_wraps_with_equal_gaps() {
+    assert!(styles(GROUP, "display", "flex"));
+    assert!(styles(GROUP, "flex-wrap", "wrap"));
+    assert!(styles(GROUP, "gap", "var(--space-2)"));
+    for rule in group_rules() {
+        for declaration in &rule.declarations {
+            assert!(
+                declaration.property != "row-gap" && declaration.property != "column-gap",
+                "{:?}",
+                rule.selectors
+            );
+        }
+    }
+}
+
+#[test]
+fn group_pressed_state_swaps_text_and_background() {
+    assert!(styles(UNPRESSED, "background", "var(--color-bg)"));
+    assert!(styles(UNPRESSED, "color", "var(--color-text)"));
+    let pressed_hover = format!("{PRESSED}:hover");
+    assert!(styles(&pressed_hover, "background", "var(--color-text)"));
+    assert!(styles(&pressed_hover, "color", "var(--color-bg)"));
+    for rule in group_rules() {
+        assert!(
+            !rule.selectors.iter().any(|selector| selector == PRESSED),
+            "the pressed button keeps the default solid button"
+        );
+        for declaration in &rule.declarations {
+            assert!(
+                !declaration.value.contains("--color-accent"),
+                "{:?} {}",
+                rule.selectors,
+                declaration.property
+            );
+        }
+    }
+}
+
 #[test]
 fn visited_links_keep_the_text_color_and_muted_rows_stay_gray() {
     let rules = rules();

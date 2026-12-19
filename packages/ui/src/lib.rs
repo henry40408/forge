@@ -15,6 +15,7 @@ pub const PAGE_CSP: &str = "default-src 'none'; style-src 'self'; script-src 'se
 pub const CLASSES: &[&str] = &[
     "meta",
     "error",
+    "group",
     "icon",
     "list",
     "muted",

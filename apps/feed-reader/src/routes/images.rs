@@ -233,6 +233,7 @@ mod tests {
                 title: "Post",
                 url: Some(&self.article_url),
                 published_at: 1,
+                fetched_at: 1,
                 content,
             };
             insert_new(&conn, feed, &article).unwrap();

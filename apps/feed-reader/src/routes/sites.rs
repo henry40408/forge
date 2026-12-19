@@ -87,6 +87,7 @@ fn internal(error: rusqlite::Error) -> StatusCode {
 mod tests {
     use super::super::subscriptions::test_support::{App, anonymous, get, text};
     use super::*;
+    use crate::state::now;
     use crate::store::articles::{NewArticle, insert_new};
     use crate::store::favicons::{self, Icon};
     use crate::store::read_marks;
@@ -106,6 +107,7 @@ mod tests {
             title,
             url: None,
             published_at,
+            fetched_at: published_at,
             content: "<p>x</p>",
         };
         insert_new(&conn, feed, &article).unwrap();
@@ -136,6 +138,46 @@ mod tests {
         assert!(second.contains("post-01"));
         assert!(!second.contains("post-02"));
         assert!(!second.contains("較舊的文章"));
+    }
+
+    fn set_level(app: &App, feed: i64, level: &str) {
+        app.state
+            .lock_db()
+            .execute(
+                "UPDATE feeds SET level = ?2, level_is_manual = 1 WHERE id = ?1",
+                rusqlite::params![feed, level],
+            )
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_site_page_lists_articles_the_home_page_holds_back() {
+        let app = App::new();
+        let alice = app.add_user("alice");
+        let feed = subscribed_feed(&app, alice);
+        set_level(&app, feed, "weekly");
+        add_article(&app, feed, "held-this-week", now());
+        let home = text(app.send(get("alice", "/")).await).await;
+        assert!(!home.contains("held-this-week"));
+        let page = text(app.send(get("alice", &format!("/sites/{feed}"))).await).await;
+        assert!(page.contains("held-this-week"));
+        assert!(!page.contains("下週一顯示新文章"));
+    }
+
+    #[tokio::test]
+    async fn the_site_page_of_a_saved_site_lists_its_articles() {
+        let app = App::new();
+        let alice = app.add_user("alice");
+        let feed = subscribed_feed(&app, alice);
+        set_level(&app, feed, "saved");
+        add_article(&app, feed, "saved-old", 10);
+        add_article(&app, feed, "saved-new", now());
+        let home = text(app.send(get("alice", "/")).await).await;
+        assert!(!home.contains("saved-old") && !home.contains("saved-new"));
+        let response = app.send(get("alice", &format!("/sites/{feed}"))).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let page = text(response).await;
+        assert!(position(&page, "saved-new") < position(&page, "saved-old"));
     }
 
     #[tokio::test]

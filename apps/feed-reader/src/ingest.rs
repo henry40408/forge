@@ -111,6 +111,7 @@ fn save_parsed(
 ) -> rusqlite::Result<()> {
     feeds::update_metadata(tx, save.feed_id, metadata)?;
     feeds::set_fetch_result(tx, save.feed_id, OK, None)?;
+    feeds::start_counting(tx, save.feed_id, save.now)?;
     if insert_entries(tx, save.feed_id, entries, save.now)? {
         feeds::touch_updated_at(tx, save.feed_id, save.now)?;
     }
@@ -137,6 +138,7 @@ fn new_article(entry: &ParsedEntry, now: i64) -> NewArticle<'_> {
         title: entry.title.as_deref().unwrap_or_default(),
         url: entry.link.as_ref().map(Url::as_str),
         published_at: published_at(entry.published, now),
+        fetched_at: now,
         content: entry.content.as_deref().unwrap_or_default(),
     }
 }
@@ -152,6 +154,7 @@ fn published_at(published: Option<i64>, now: i64) -> i64 {
 mod tests {
     use super::*;
     use crate::net::test_server::{TestServer, response};
+    use crate::store::levels;
     use crate::store::test_support::{add_feed, add_user, open};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -366,6 +369,115 @@ mod tests {
         let outcome = fetch_feed(&fetcher, &url, &conditional(None));
         save(&mut conn, id, &url, &outcome).unwrap();
         assert_eq!(feed_title(&conn, id), "Example");
+    }
+
+    const DAY: i64 = 86_400;
+    const FIRST_FETCH: i64 = 1_667_400_000;
+    const EMPTY_RSS: &str = r#"<?xml version="1.0"?><rss version="2.0"><channel><title>Empty</title><link>https://example.com/</link></channel></rss>"#;
+    const RSS_WITH_THIRD: &str = r#"<?xml version="1.0"?><rss version="2.0"><channel><title>Example</title><link>https://example.com/</link><item><guid>a</guid><title>First</title><pubDate>Tue, 01 Nov 2022 10:00:00 +0000</pubDate></item><item><guid>b</guid><title>Second</title><pubDate>Wed, 02 Nov 2022 10:00:00 +0000</pubDate></item><item><guid>c</guid><title>Third</title><pubDate>Thu, 03 Nov 2022 10:00:00 +0000</pubDate></item></channel></rss>"#;
+
+    fn parsed(body: &str) -> FetchOutcome {
+        let base = Url::parse("https://example.com/feed.xml").unwrap();
+        parse_body(body.as_bytes(), &base, None, None)
+    }
+
+    fn save_at(conn: &mut Connection, id: i64, outcome: &FetchOutcome, now: i64) {
+        let save = SaveOutcome {
+            feed_id: id,
+            feed_url: "https://example.com/feed.xml",
+            outcome,
+            now,
+        };
+        commit_save(conn, &save).unwrap();
+    }
+
+    fn counting_since(conn: &Connection, id: i64) -> Option<i64> {
+        conn.query_row(
+            "SELECT counting_since FROM feeds WHERE id = ?1",
+            [id],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    fn subscribed(conn: &Connection) -> i64 {
+        add_alices_feed(conn, "https://example.com/feed.xml")
+    }
+
+    #[test]
+    fn articles_are_stamped_with_the_fetch_time_not_their_publication_time() {
+        let mut conn = open();
+        let id = subscribed(&conn);
+        save_at(&mut conn, id, &parsed(RSS), NOW);
+        let stamped = "SELECT count(*) FROM articles WHERE fetched_at = ?1 AND published_at < ?1";
+        let count: i64 = conn.query_row(stamped, [NOW], |row| row.get(0)).unwrap();
+        assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn the_first_successful_fetch_starts_counting_at_its_articles_fetch_time() {
+        let mut conn = open();
+        let id = subscribed(&conn);
+        assert_eq!(counting_since(&conn, id), None);
+        save_at(&mut conn, id, &parsed(RSS), NOW);
+        assert_eq!(counting_since(&conn, id), Some(NOW));
+        let backlog =
+            "SELECT count(*) FROM articles WHERE fetched_at > (SELECT counting_since FROM feeds)";
+        let counted: i64 = conn.query_row(backlog, [], |row| row.get(0)).unwrap();
+        assert_eq!(counted, 0);
+    }
+
+    #[test]
+    fn a_first_fetch_without_articles_starts_counting_too() {
+        let mut conn = open();
+        let id = subscribed(&conn);
+        save_at(&mut conn, id, &parsed(EMPTY_RSS), NOW);
+        assert_eq!(article_count(&conn), 0);
+        assert_eq!(counting_since(&conn, id), Some(NOW));
+    }
+
+    #[test]
+    fn later_fetches_keep_the_counting_start() {
+        let mut conn = open();
+        let id = subscribed(&conn);
+        save_at(&mut conn, id, &parsed(RSS), NOW);
+        save_at(&mut conn, id, &parsed(RSS_WITH_THIRD), NOW + DAY);
+        assert_eq!(counting_since(&conn, id), Some(NOW));
+        let before = conn.total_changes();
+        save_at(&mut conn, id, &parsed(RSS_WITH_THIRD), NOW + 2 * DAY);
+        assert_eq!(conn.total_changes(), before);
+    }
+
+    #[test]
+    fn a_failed_fetch_does_not_start_counting_and_a_later_success_does() {
+        let mut conn = open();
+        let id = subscribed(&conn);
+        let failure = FetchOutcome::Failed(FetchError::Status(500));
+        save_at(&mut conn, id, &failure, NOW);
+        assert_eq!(counting_since(&conn, id), None);
+        save_at(&mut conn, id, &parsed(RSS), NOW + DAY);
+        assert_eq!(counting_since(&conn, id), Some(NOW + DAY));
+    }
+
+    #[test]
+    fn the_backlog_of_the_first_fetch_is_not_counted_but_later_articles_are() {
+        let mut conn = open();
+        let id = subscribed(&conn);
+        let first_week = FIRST_FETCH + 2 * DAY;
+        let second_week = first_week + 7 * DAY;
+        save_at(&mut conn, id, &parsed(RSS), FIRST_FETCH);
+        levels::refresh_auto(&conn, first_week).unwrap();
+        assert_eq!(level_of(&conn, id), "now");
+        save_at(&mut conn, id, &parsed(RSS_WITH_THIRD), FIRST_FETCH + DAY);
+        levels::refresh_auto(&conn, second_week).unwrap();
+        assert_eq!(level_of(&conn, id), "weekly");
+    }
+
+    fn level_of(conn: &Connection, id: i64) -> String {
+        conn.query_row("SELECT level FROM feeds WHERE id = ?1", [id], |row| {
+            row.get(0)
+        })
+        .unwrap()
     }
 
     #[test]

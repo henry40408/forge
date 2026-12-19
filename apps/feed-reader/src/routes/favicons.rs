@@ -68,6 +68,7 @@ mod tests {
             etag: None,
             last_modified: None,
             title_from_opml: false,
+            level_week: 0,
         };
         let feed_id = crate::store::feeds::insert_for_user(&conn, owner, &fields)
             .unwrap()

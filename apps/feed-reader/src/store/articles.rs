@@ -1,6 +1,6 @@
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
-const LATEST_SQL: &str = "SELECT a.id, a.feed_id, a.title, a.published_at, r.article_id IS NOT NULL FROM feeds f JOIN articles a ON a.id IN (SELECT x.id FROM articles x WHERE x.feed_id = f.id ORDER BY x.published_at DESC, x.id DESC LIMIT 3) LEFT JOIN read_articles r ON r.article_id = a.id WHERE f.user_id = ?1";
+const LATEST_SQL: &str = "SELECT a.id, a.feed_id, a.title, a.published_at, r.article_id IS NOT NULL FROM feeds f JOIN articles a ON a.id IN (SELECT x.id FROM articles x WHERE x.feed_id = f.id AND (f.level = 'now' OR x.fetched_at < ?2) ORDER BY x.published_at DESC, x.id DESC LIMIT 3) LEFT JOIN read_articles r ON r.article_id = a.id WHERE f.user_id = ?1 AND f.level <> 'saved'";
 
 const FEED_FIRST_PAGE_SQL: &str = "SELECT a.id, a.title, a.published_at, r.article_id IS NOT NULL FROM articles a LEFT JOIN read_articles r ON r.article_id = a.id WHERE a.feed_id = ?2 AND EXISTS (SELECT 1 FROM feeds f WHERE f.id = ?2 AND f.user_id = ?1) ORDER BY a.published_at DESC, a.id DESC LIMIT ?3";
 
@@ -8,13 +8,14 @@ const FEED_NEXT_PAGE_SQL: &str = "SELECT a.id, a.title, a.published_at, r.articl
 
 const FIND_SQL: &str = "SELECT a.id, a.feed_id, f.title, f.url, a.title, a.url, a.published_at, a.content, r.article_id IS NOT NULL FROM articles a JOIN feeds f ON f.id = a.feed_id LEFT JOIN read_articles r ON r.article_id = a.id WHERE f.user_id = ?1 AND a.id = ?2";
 
-const INSERT_ARTICLE_SQL: &str = "INSERT INTO articles (feed_id, dedup_key, title, url, published_at, content) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (feed_id, dedup_key) DO NOTHING";
+const INSERT_ARTICLE_SQL: &str = "INSERT INTO articles (feed_id, dedup_key, title, url, published_at, fetched_at, content) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT (feed_id, dedup_key) DO NOTHING";
 
 pub struct NewArticle<'a> {
     pub dedup_key: &'a str,
     pub title: &'a str,
     pub url: Option<&'a str>,
     pub published_at: i64,
+    pub fetched_at: i64,
     pub content: &'a str,
 }
 
@@ -70,15 +71,20 @@ pub fn insert_new(conn: &Connection, feed_id: i64, article: &NewArticle) -> rusq
             article.title,
             article.url,
             article.published_at,
+            article.fetched_at,
             article.content
         ],
     )?;
     Ok(inserted > 0)
 }
 
-pub fn latest_for_user(conn: &Connection, user_id: i64) -> rusqlite::Result<Vec<LatestPost>> {
+pub fn latest_for_user(
+    conn: &Connection,
+    user_id: i64,
+    week_start: i64,
+) -> rusqlite::Result<Vec<LatestPost>> {
     let mut statement = conn.prepare(LATEST_SQL)?;
-    let rows = statement.query_map([user_id], |row| {
+    let rows = statement.query_map(params![user_id, week_start], |row| {
         Ok(LatestPost {
             id: row.get(0)?,
             feed_id: row.get(1)?,
@@ -166,6 +172,7 @@ mod tests {
 
     const URL: &str = "https://example.com/feed.xml";
     const OTHER_URL: &str = "https://other.example/feed.xml";
+    const WEEK: i64 = 1_000;
 
     fn article(dedup_key: &str, published_at: i64) -> NewArticle<'_> {
         NewArticle {
@@ -173,6 +180,7 @@ mod tests {
             title: dedup_key,
             url: Some("https://example.com/post"),
             published_at,
+            fetched_at: published_at,
             content: "<p>body</p>",
         }
     }
@@ -202,14 +210,14 @@ mod tests {
         let bob = add_user(&conn, "bob");
         let feed = add_feed(&conn, alice, URL);
         let article_id = insert_article(&conn, feed, "a", 10);
-        assert_eq!(latest_for_user(&conn, alice).unwrap().len(), 1);
-        assert!(latest_for_user(&conn, bob).unwrap().is_empty());
+        assert_eq!(latest_for_user(&conn, alice, WEEK).unwrap().len(), 1);
+        assert!(latest_for_user(&conn, bob, WEEK).unwrap().is_empty());
         assert!(find_for_user(&conn, alice, article_id).unwrap().is_some());
         assert!(find_for_user(&conn, bob, article_id).unwrap().is_none());
     }
 
     fn latest_titles(conn: &Connection, user_id: i64) -> Vec<String> {
-        let mut posts = latest_for_user(conn, user_id).unwrap();
+        let mut posts = latest_for_user(conn, user_id, WEEK).unwrap();
         posts.sort_by_key(|post| (post.feed_id, Reverse((post.published_at, post.id))));
         posts.into_iter().map(|post| post.title).collect()
     }
@@ -248,7 +256,7 @@ mod tests {
         let alices_article = insert_article(&conn, alices, "a", 10);
         insert_article(&conn, bobs, "a", 10);
         read_marks::mark(&conn, alice, alices_article).unwrap();
-        let flag = |user| latest_for_user(&conn, user).unwrap()[0].is_read;
+        let flag = |user| latest_for_user(&conn, user, WEEK).unwrap()[0].is_read;
         assert!(flag(alice));
         assert!(!flag(bob));
     }
@@ -266,10 +274,79 @@ mod tests {
         assert_eq!(latest_titles(&conn, bob), ["secret"]);
     }
 
+    fn set_level(conn: &Connection, feed_id: i64, level: &str) {
+        conn.execute(
+            "UPDATE feeds SET level = ?2, level_is_manual = 1 WHERE id = ?1",
+            params![feed_id, level],
+        )
+        .unwrap();
+    }
+
+    fn insert_fetched(conn: &Connection, feed_id: i64, key: &str, times: (i64, i64)) {
+        let fetched = NewArticle {
+            fetched_at: times.1,
+            ..article(key, times.0)
+        };
+        insert_new(conn, feed_id, &fetched).unwrap();
+    }
+
+    #[test]
+    fn latest_of_a_weekly_feed_leaves_out_articles_fetched_since_the_week_started() {
+        let conn = open();
+        let user = add_user(&conn, "alice");
+        let feed = add_feed(&conn, user, URL);
+        set_level(&conn, feed, "weekly");
+        insert_fetched(&conn, feed, "released", (10, WEEK - 1));
+        insert_fetched(&conn, feed, "on-monday", (20, WEEK));
+        insert_fetched(&conn, feed, "held", (30, WEEK + 500));
+        assert_eq!(latest_titles(&conn, user), ["released"]);
+    }
+
+    #[test]
+    fn held_articles_of_a_weekly_feed_do_not_take_one_of_the_three_places() {
+        let conn = open();
+        let user = add_user(&conn, "alice");
+        let feed = add_feed(&conn, user, URL);
+        set_level(&conn, feed, "weekly");
+        for (key, published) in [("a", 10), ("b", 20), ("c", 30), ("d", 40)] {
+            insert_fetched(&conn, feed, key, (published, WEEK - 1));
+        }
+        insert_fetched(&conn, feed, "held-newest", (50, WEEK));
+        assert_eq!(latest_titles(&conn, user), ["d", "c", "b"]);
+    }
+
+    #[test]
+    fn latest_of_a_now_feed_ignores_the_week() {
+        let conn = open();
+        let user = add_user(&conn, "alice");
+        let feed = add_feed(&conn, user, URL);
+        insert_fetched(&conn, feed, "old", (10, WEEK - 1));
+        insert_fetched(&conn, feed, "new", (20, WEEK + 500));
+        assert_eq!(latest_titles(&conn, user), ["new", "old"]);
+    }
+
+    #[test]
+    fn latest_leaves_out_saved_feeds() {
+        let conn = open();
+        let user = add_user(&conn, "alice");
+        let shown = add_feed(&conn, user, URL);
+        let saved = add_feed(&conn, user, OTHER_URL);
+        insert_fetched(&conn, shown, "shown", (10, WEEK - 1));
+        insert_fetched(&conn, saved, "saved", (10, WEEK - 1));
+        set_level(&conn, saved, "saved");
+        assert_eq!(latest_titles(&conn, user), ["shown"]);
+        assert_eq!(
+            list_for_feed(&conn, &feed_page(user, saved, None, 50))
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
     #[test]
     fn latest_uses_the_feed_index_without_sorting() {
         let conn = open();
-        let plan = query_plan(&conn, LATEST_SQL, params![1]);
+        let plan = query_plan(&conn, LATEST_SQL, params![1, WEEK]);
         assert!(plan.contains("articles_by_feed_published"), "{plan}");
         assert!(!plan.contains("TEMP B-TREE"), "{plan}");
         assert!(!plan.contains("SCAN"), "{plan}");
