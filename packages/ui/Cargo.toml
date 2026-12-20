@@ -9,6 +9,7 @@ contract = []
 
 [dependencies]
 axum = { workspace = true }
+forge-log = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt"] }

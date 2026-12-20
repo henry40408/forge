@@ -1,3 +1,4 @@
+use crate::audit::{Audit, Event, Reason};
 use crate::identity::forward_auth_username;
 use crate::routes::{Auth, ServerError};
 use axum::extract::{ConnectInfo, Request, State};
@@ -12,7 +13,9 @@ pub(crate) enum Denial {
     MissingRemoteUser,
 }
 
-pub(crate) fn reject(_cause: Denial, _peer: IpAddr, _method: &Method, _path: &str) -> Response {
+pub(crate) fn reject(cause: Denial, peer: IpAddr, method: &Method, path: &str) -> Response {
+    let event = Event::access_denied(Reason::from(cause), method, path, peer);
+    Audit::stderr().record(event);
     StatusCode::FORBIDDEN.into_response()
 }
 
@@ -25,7 +28,7 @@ pub(crate) async fn gate(State(auth): State<Auth>, request: Request, next: Next)
         .get::<ConnectInfo<SocketAddr>>()
         .copied()
     else {
-        eprintln!("missing peer address");
+        forge_log::log!("missing peer address");
         return ServerError.into_response();
     };
     let username = forward_auth_username(request.headers(), peer.ip(), auth.trusted_proxies());

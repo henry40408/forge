@@ -1,3 +1,4 @@
+use crate::audit::{Event, Reason};
 use crate::forward_auth::{self, Denial};
 use crate::identity::forward_auth_username;
 use crate::routes::{Auth, ServerError, current_identity, signed_out_destination};
@@ -44,7 +45,7 @@ fn signed_out_response(auth: &Auth, parts: &Parts, peer: SocketAddr) -> Response
     if auth.forward_auth_enabled() {
         return forward_auth_rejection(auth, parts, peer);
     }
-    signed_out_redirect(auth)
+    signed_out_redirect(auth, parts, peer)
 }
 
 fn forward_auth_rejection(auth: &Auth, parts: &Parts, peer: SocketAddr) -> Response {
@@ -54,7 +55,13 @@ fn forward_auth_rejection(auth: &Auth, parts: &Parts, peer: SocketAddr) -> Respo
     forward_auth::reject(cause, peer.ip(), &parts.method, parts.uri.path())
 }
 
-fn signed_out_redirect(auth: &Auth) -> Response {
+fn signed_out_redirect(auth: &Auth, parts: &Parts, peer: SocketAddr) -> Response {
+    auth.audit().record(Event::access_denied(
+        Reason::NoSession,
+        &parts.method,
+        parts.uri.path(),
+        peer.ip(),
+    ));
     match signed_out_destination(auth) {
         Ok(destination) => Redirect::to(destination).into_response(),
         Err(error) => database_error(error),

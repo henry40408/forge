@@ -1,3 +1,4 @@
+use crate::audit::{Audit, Event};
 use crate::forward_auth::Denial;
 use crate::{cookies, sessions, users};
 use axum::http::{HeaderMap, HeaderName};
@@ -31,6 +32,7 @@ pub struct Lookup<'a> {
     pub peer: IpAddr,
     pub trusted_proxies: &'a [IpAddr],
     pub now: i64,
+    pub audit: &'a Audit,
 }
 
 pub fn resolve(lookup: &Lookup) -> rusqlite::Result<Option<Identity>> {
@@ -77,7 +79,14 @@ fn remote_user(headers: &HeaderMap) -> Option<String> {
 }
 
 fn forward_auth_identity(lookup: &Lookup, username: &str) -> rusqlite::Result<Identity> {
-    users::find_or_create_passwordless(lookup.conn, username).map(Identity::ForwardAuth)
+    let (user, created) = users::find_or_create_passwordless(lookup.conn, username)?;
+    if created {
+        lookup.audit.record(Event::ForwardAuthUserCreated {
+            user: user.username.clone(),
+            peer: lookup.peer,
+        });
+    }
+    Ok(Identity::ForwardAuth(user))
 }
 
 pub fn session_identity(
@@ -96,6 +105,7 @@ pub fn session_identity(
 mod tests {
     use super::*;
     use crate::MIGRATIONS;
+    use crate::audit::Audit;
     use crate::cookies::SESSION_COOKIE;
     use crate::forward_auth::Denial;
     use axum::http::HeaderValue;
@@ -227,7 +237,7 @@ mod tests {
     }
 
     fn cookie_headers_for(conn: &Connection, username: &str) -> HeaderMap {
-        let user = users::find_or_create_passwordless(conn, username).unwrap();
+        let (user, _) = users::find_or_create_passwordless(conn, username).unwrap();
         let token = sessions::create(conn, user.id, NOW).unwrap();
         let mut headers = HeaderMap::new();
         let cookie = format!("{SESSION_COOKIE}={token}");
@@ -247,6 +257,7 @@ mod tests {
             peer: ip(peer),
             trusted_proxies,
             now: NOW,
+            audit: &Audit::memory(),
         })
         .unwrap()
     }

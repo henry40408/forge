@@ -98,7 +98,7 @@ mod tests {
 
     fn setup() -> (Connection, i64) {
         let conn = open_in_memory(MIGRATIONS).unwrap();
-        let user_id = find_or_create_passwordless(&conn, "alice").unwrap().id;
+        let user_id = find_or_create_passwordless(&conn, "alice").unwrap().0.id;
         (conn, user_id)
     }
 

@@ -39,6 +39,7 @@ dependencies = [
  "argon2",
  "axum",
  "db-migrate",
+ "forge-log",
  "getrandom 0.4.4",
  "rusqlite",
  "tokio",
@@ -329,6 +330,7 @@ dependencies = [
  "axum",
  "db-migrate",
  "encoding_rs",
+ "forge-log",
  "html5ever",
  "quick-xml",
  "rusqlite",
@@ -344,6 +346,10 @@ name = "find-msvc-tools"
 version = "0.1.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f35b0b9b788e7109a8eb0607f5c8a13495edee3ef8e246f60f0664a7cd25b277"
+
+[[package]]
+name = "forge-log"
+version = "0.1.0"
 
 [[package]]
 name = "form_urlencoded"
@@ -1227,6 +1233,7 @@ name = "ui"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "forge-log",
  "tokio",
  "ui",
 ]
