@@ -539,3 +539,19 @@ fn literal_scanner_flags_colors_and_lengths() {
     assert!(tokens("var(--space-2) var(--color-text)").is_empty());
     assert_eq!(tokens("calc(-1 * var(--space-3))"), ["calc", "-1"]);
 }
+
+#[test]
+fn nothing_has_a_shadow_a_gradient_or_a_rounded_corner() {
+    for rule in rules() {
+        for declaration in &rule.declarations {
+            let (property, value) = (&declaration.property, &declaration.value);
+            let context = format!("{:?} {property}: {value}", rule.selectors);
+            assert!(!property.contains("shadow"), "{context}");
+            assert!(!value.contains("shadow"), "{context}");
+            assert!(!value.contains("gradient"), "{context}");
+            if property.ends_with("radius") {
+                assert_eq!(value, "0", "{context}");
+            }
+        }
+    }
+}
