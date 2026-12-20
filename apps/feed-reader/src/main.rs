@@ -39,10 +39,11 @@ const MIGRATIONS: &[&str] = &[
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    std::panic::set_hook(Box::new(|info| forge_log::log!("{info}")));
     match run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
-            eprintln!("{message}");
+            forge_log::log!("{message}");
             ExitCode::FAILURE
         }
     }
@@ -75,7 +76,7 @@ async fn serve(addr: SocketAddr, router: Router) -> Result<(), String> {
     let listener = TcpListener::bind(addr)
         .await
         .map_err(|error| format!("cannot listen on {addr}: {error}"))?;
-    eprintln!("listening on {addr}");
+    forge_log::log!("listening on {addr}");
     let app = router.into_make_service_with_connect_info::<SocketAddr>();
     axum::serve(listener, app)
         .await

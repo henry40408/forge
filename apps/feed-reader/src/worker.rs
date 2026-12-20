@@ -38,7 +38,7 @@ pub struct WorkerHandle {
 impl WorkerHandle {
     pub fn wake(&self) {
         if self.sender.send(Wake::NewFeeds).is_err() {
-            eprintln!("worker is not running");
+            forge_log::log!("worker is not running");
         }
     }
 }
@@ -86,7 +86,7 @@ fn full_pass(context: &WorkerContext) -> i64 {
 
 fn refresh_levels(db: &Mutex<Connection>, now: i64) {
     if let Err(error) = decide_levels(&lock_db(db), now) {
-        eprintln!("worker: cannot refresh levels: {error}");
+        forge_log::log!("worker: cannot refresh levels: {error}");
     }
 }
 
@@ -103,7 +103,7 @@ fn pass(context: &WorkerContext, list: FeedLister) {
     let listed = list(&lock_db(&context.db));
     match listed {
         Ok(listed) => fetch_and_refresh(context, &group_by_url(listed)),
-        Err(error) => eprintln!("worker: cannot list feeds: {error}"),
+        Err(error) => forge_log::log!("worker: cannot list feeds: {error}"),
     }
 }
 
@@ -162,7 +162,7 @@ fn process_group(
     match guarded(|| fetch(group)) {
         Some(outcome) => save_group(db, group, &outcome, clock()),
         None => {
-            eprintln!("worker: panic while fetching {}", group.url);
+            forge_log::log!("worker: panic while fetching {}", group.url);
             record_group_internal_error(db, group);
         }
     }
@@ -181,7 +181,7 @@ fn save_group(db: &Mutex<Connection>, group: &FetchGroup, outcome: &FetchOutcome
             now,
         };
         if let Err(error) = save_copy(db, &save) {
-            eprintln!("worker: cannot save feed {feed_id}: {error}");
+            forge_log::log!("worker: cannot save feed {feed_id}: {error}");
         }
     }
 }
@@ -196,7 +196,7 @@ fn save_copy(db: &Mutex<Connection>, save: &SaveOutcome<'_>) -> rusqlite::Result
 fn record_group_internal_error(db: &Mutex<Connection>, group: &FetchGroup) {
     for &feed_id in &group.copies {
         if let Err(error) = record_internal_error(db, feed_id, &group.url) {
-            eprintln!("worker: cannot save feed {feed_id}: {error}");
+            forge_log::log!("worker: cannot save feed {feed_id}: {error}");
         }
     }
 }
@@ -216,7 +216,7 @@ fn refresh_favicons(context: &WorkerContext) {
         Ok(due) => due
             .chunk_by(same_icon_source)
             .for_each(|group| refresh_favicon_group(context, group)),
-        Err(error) => eprintln!("worker: cannot list favicons: {error}"),
+        Err(error) => forge_log::log!("worker: cannot list favicons: {error}"),
     }
 }
 
@@ -226,7 +226,7 @@ fn same_icon_source(left: &DueFavicon, right: &DueFavicon) -> bool {
 
 fn refresh_favicon_group(context: &WorkerContext, group: &[DueFavicon]) {
     let found = guarded(|| look_up(&context.fetcher, &group[0])).unwrap_or_else(|| {
-        eprintln!(
+        forge_log::log!(
             "worker: panic while looking up favicon of {}",
             group[0].site_url
         );
@@ -236,7 +236,7 @@ fn refresh_favicon_group(context: &WorkerContext, group: &[DueFavicon]) {
     for feed in group {
         let saved = save_favicon(&context.db, feed.feed_id, found.as_ref(), now);
         if let Err(error) = saved {
-            eprintln!(
+            forge_log::log!(
                 "worker: cannot save favicon of feed {}: {error}",
                 feed.feed_id
             );

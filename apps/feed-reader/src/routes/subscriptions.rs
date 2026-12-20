@@ -62,21 +62,21 @@ struct ServerError;
 
 impl From<rusqlite::Error> for ServerError {
     fn from(error: rusqlite::Error) -> Self {
-        eprintln!("database error: {error}");
+        forge_log::log!("database error: {error}");
         Self
     }
 }
 
 impl From<JoinError> for ServerError {
     fn from(error: JoinError) -> Self {
-        eprintln!("background task error: {error}");
+        forge_log::log!("background task error: {error}");
         Self
     }
 }
 
 impl From<std::io::Error> for ServerError {
     fn from(error: std::io::Error) -> Self {
-        eprintln!("export error: {error}");
+        forge_log::log!("export error: {error}");
         Self
     }
 }

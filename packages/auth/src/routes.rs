@@ -1,13 +1,15 @@
+use crate::audit::{Audit, Event, Reason};
 use crate::forward_auth;
 use crate::identity::{self, Identity};
 use crate::password_policy::{PasswordProblem, check_new_password};
+use crate::throttle::{CAPACITY, Room, Throttle, throttle_key};
 use crate::users::{self, User};
 use crate::{cookies, pages, password, sessions, setup_code};
 use axum::extract::{ConnectInfo, Request, State};
 use axum::handler::Handler;
-use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
-use axum::response::{IntoResponse, Redirect, Response};
+use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{MethodRouter, get, post};
 use axum::{Form, Router};
 use rusqlite::Connection;
@@ -15,7 +17,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{AcquireError, Semaphore};
 use tokio::task::{JoinError, spawn_blocking};
 
@@ -24,8 +26,11 @@ const CLEAR_SITE_DATA: HeaderName = HeaderName::from_static("clear-site-data");
 const DUMMY_PASSWORD: &str = "auth dummy password";
 const LOGIN_FAILED: &str = "使用者名稱或密碼錯誤";
 const SETUP_FAILED: &str = "無法建立使用者，請確認所有欄位與 setup code 都正確";
+const SETUP_PATH: &str = "/setup";
+const SETUP_KEY: u64 = 0;
 
 type FormFields = HashMap<String, String>;
+type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
 
 #[derive(Clone)]
 pub struct Auth {
@@ -34,11 +39,15 @@ pub struct Auth {
     trusted_proxies: Arc<Vec<IpAddr>>,
     dummy_hash: Arc<String>,
     hashing: Arc<Semaphore>,
+    login_throttle: Arc<Throttle>,
+    setup_throttle: Arc<Throttle>,
+    clock: Clock,
+    audit: Audit,
 }
 
 impl Auth {
     pub fn new(db: Arc<Mutex<Connection>>, trusted_proxies: Vec<IpAddr>) -> rusqlite::Result<Self> {
-        eprintln!("{}", mode_line(&trusted_proxies));
+        forge_log::log!("{}", mode_line(&trusted_proxies));
         let setup_code = initial_setup_code(&lock_ignoring_poison(&db), &trusted_proxies)?;
         Ok(Self::with_setup_code(db, trusted_proxies, setup_code))
     }
@@ -54,6 +63,10 @@ impl Auth {
             trusted_proxies: Arc::new(trusted_proxies),
             dummy_hash: Arc::new(password::hash(DUMMY_PASSWORD)),
             hashing: Arc::new(Semaphore::new(hashing_permits())),
+            login_throttle: Arc::new(Throttle::new(CAPACITY)),
+            setup_throttle: Arc::new(Throttle::new(1)),
+            clock: Arc::new(Instant::now),
+            audit: Audit::stderr(),
         }
     }
 
@@ -88,6 +101,14 @@ impl Auth {
 
     pub(crate) fn trusted_proxies(&self) -> &[IpAddr] {
         &self.trusted_proxies
+    }
+
+    pub(crate) fn audit(&self) -> &Audit {
+        &self.audit
+    }
+
+    fn now(&self) -> Instant {
+        (self.clock)()
     }
 
     fn lock_db(&self) -> MutexGuard<'_, Connection> {
@@ -128,7 +149,7 @@ fn initial_setup_code(
         return Ok(None);
     }
     let code = setup_code::generate();
-    eprintln!("setup code: {code}");
+    forge_log::log!("setup code: {code}");
     Ok(Some(code))
 }
 
@@ -144,21 +165,21 @@ pub(crate) struct ServerError;
 
 impl From<rusqlite::Error> for ServerError {
     fn from(error: rusqlite::Error) -> Self {
-        eprintln!("database error: {error}");
+        forge_log::log!("database error: {error}");
         Self
     }
 }
 
 impl From<JoinError> for ServerError {
     fn from(error: JoinError) -> Self {
-        eprintln!("background task error: {error}");
+        forge_log::log!("background task error: {error}");
         Self
     }
 }
 
 impl From<AcquireError> for ServerError {
     fn from(error: AcquireError) -> Self {
-        eprintln!("hashing semaphore error: {error}");
+        forge_log::log!("hashing semaphore error: {error}");
         Self
     }
 }
@@ -167,7 +188,7 @@ fn hashing_permits() -> usize {
     thread::available_parallelism().map_or(1, |count| count.get())
 }
 
-fn lock_ignoring_poison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock_ignoring_poison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -179,10 +200,22 @@ impl IntoResponse for ServerError {
 
 pub async fn require_same_origin(request: Request, next: Next) -> Response {
     if is_same_origin(request.headers()) {
-        next.run(request).await
-    } else {
-        StatusCode::FORBIDDEN.into_response()
+        return next.run(request).await;
     }
+    record_cross_origin(&request);
+    StatusCode::FORBIDDEN.into_response()
+}
+
+fn record_cross_origin(request: &Request) {
+    let Some(ConnectInfo(peer)) = request.extensions().get::<ConnectInfo<SocketAddr>>() else {
+        return;
+    };
+    Audit::stderr().record(Event::access_denied(
+        Reason::CrossOrigin,
+        request.method(),
+        request.uri().path(),
+        peer.ip(),
+    ));
 }
 
 fn is_same_origin(headers: &HeaderMap) -> bool {
@@ -224,6 +257,11 @@ fn origin_matches_host(origin: &HeaderValue, headers: &HeaderMap) -> bool {
 struct Credentials {
     username: String,
     password: String,
+}
+
+enum Outcome {
+    Succeeded(User),
+    Failed { known: bool },
 }
 
 enum SetupRejection {
@@ -275,6 +313,7 @@ pub(crate) fn current_identity(
         peer: peer.ip(),
         trusted_proxies: &state.trusted_proxies,
         now: now(),
+        audit: &state.audit,
     })
 }
 
@@ -323,13 +362,15 @@ fn start_session(state: &Auth, user_id: i64) -> rusqlite::Result<String> {
     sessions::create(&state.lock_db(), user_id, now())
 }
 
-fn end_session(state: &Auth, headers: &HeaderMap) -> rusqlite::Result<()> {
+fn end_session(state: &Auth, headers: &HeaderMap) -> rusqlite::Result<Option<String>> {
     let conn = state.lock_db();
-    let Some(Identity::Session { token, .. }) = identity::session_identity(&conn, headers, now())?
+    let Some(Identity::Session { token, user }) =
+        identity::session_identity(&conn, headers, now())?
     else {
-        return Ok(());
+        return Ok(None);
     };
-    sessions::delete(&conn, &token)
+    sessions::delete(&conn, &token)?;
+    Ok(Some(user.username))
 }
 
 fn find_user(state: &Auth, username: &str) -> rusqlite::Result<Option<User>> {
@@ -361,15 +402,71 @@ async fn verify_password(
     run_hashing(state, move || password::verify(&password, &hash)).await
 }
 
-async fn authenticate(state: &Auth, credentials: Credentials) -> Result<Option<User>, ServerError> {
-    let user = find_user(state, &credentials.username)?;
+async fn authenticate(
+    state: &Auth,
+    user: Option<User>,
+    password: String,
+) -> Result<Outcome, ServerError> {
+    let known = user.is_some();
     let candidate = user.and_then(|user| Some((user.password_hash.clone()?, user)));
     let Some((hash, user)) = candidate else {
-        verify_password(state, credentials.password, state.dummy_hash.to_string()).await?;
-        return Ok(None);
+        verify_password(state, password, state.dummy_hash.to_string()).await?;
+        return Ok(Outcome::Failed { known });
     };
-    let verified = verify_password(state, credentials.password, hash).await?;
-    Ok(verified.then_some(user))
+    if verify_password(state, password, hash).await? {
+        return Ok(Outcome::Succeeded(user));
+    }
+    Ok(Outcome::Failed { known })
+}
+
+fn retry_seconds(wait: Duration) -> u64 {
+    wait.as_secs() + u64::from(wait.subsec_nanos() > 0)
+}
+
+fn wait_message(seconds: u64) -> String {
+    if seconds < 60 {
+        return format!("嘗試次數過多，請在 {seconds} 秒後再試");
+    }
+    format!("嘗試次數過多，請在 {} 分鐘後再試", seconds.div_ceil(60))
+}
+
+fn too_many_attempts(seconds: u64, page: Html<String>) -> Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [(header::RETRY_AFTER, seconds.to_string())],
+        pages::secured(page),
+    )
+        .into_response()
+}
+
+fn setup_denied(state: &Auth, reason: Reason, method: &Method, peer: SocketAddr) {
+    state
+        .audit
+        .record(Event::access_denied(reason, method, SETUP_PATH, peer.ip()));
+}
+
+fn setup_closed(state: &Auth, method: &Method, peer: SocketAddr) -> Response {
+    setup_denied(state, Reason::SetupClosed, method, peer);
+    not_found()
+}
+
+fn setup_throttled(state: &Auth, peer: SocketAddr, username: &str, wait: Duration) -> Response {
+    setup_denied(state, Reason::SetupThrottled, &Method::POST, peer);
+    let seconds = retry_seconds(wait);
+    too_many_attempts(
+        seconds,
+        pages::setup_page(Some(&wait_message(seconds)), username),
+    )
+}
+
+fn setup_bad_request(message: &str, username: &str) -> Response {
+    let page = pages::secured(pages::setup_page(Some(message), username));
+    (StatusCode::BAD_REQUEST, page).into_response()
+}
+
+fn setup_rejected(state: &Auth, peer: SocketAddr, username: &str) -> Response {
+    setup_denied(state, Reason::SetupRejected, &Method::POST, peer);
+    setup_bad_request(SETUP_FAILED, username)
 }
 
 async fn setup_form(
@@ -381,7 +478,7 @@ async fn setup_form(
         return Ok(Redirect::to("/").into_response());
     }
     if !setup_is_open(&state)? {
-        return Ok(not_found());
+        return Ok(setup_closed(&state, &Method::GET, peer));
     }
     Ok(pages::secured(pages::setup_page(None, "")))
 }
@@ -396,21 +493,32 @@ async fn setup_submit(
         return Ok(Redirect::to("/").into_response());
     }
     if !setup_is_open(&state)? {
-        return Ok(not_found());
+        return Ok(setup_closed(&state, &Method::POST, peer));
     }
+    let username = field(&fields, "username").trim();
+    let attempt = state
+        .setup_throttle
+        .claim(SETUP_KEY, Room::Reserved, state.now());
+    if let Err(wait) = attempt {
+        return Ok(setup_throttled(&state, peer, username, wait));
+    }
+    if !state.setup_code_matches(field(&fields, "setup_code")) {
+        return Ok(setup_rejected(&state, peer, username));
+    }
+    state.setup_throttle.forgive(SETUP_KEY);
     let credentials = match setup_credentials(&state, &fields) {
         Ok(credentials) => credentials,
-        Err(rejection) => {
-            let username = field(&fields, "username").trim();
-            let page = pages::secured(pages::setup_page(Some(rejection.message()), username));
-            return Ok((StatusCode::BAD_REQUEST, page).into_response());
-        }
+        Err(rejection) => return Ok(setup_bad_request(rejection.message(), username)),
     };
     let password_hash = hash_password(&state, credentials.password).await?;
     let Some(token) = create_first_session(&state, &credentials.username, &password_hash)? else {
-        return Ok(not_found());
+        return Ok(setup_closed(&state, &Method::POST, peer));
     };
     identity::clear_setup_code(&state.setup_code);
+    state.audit.record(Event::SetupCompleted {
+        user: credentials.username,
+        peer: peer.ip(),
+    });
     Ok(signed_in(&token))
 }
 
@@ -422,27 +530,92 @@ async fn login_form(
     if current_identity(&state, &headers, peer)?.is_some() {
         return Ok(Redirect::to("/").into_response());
     }
-    Ok(pages::secured(pages::login_page(None)))
+    Ok(pages::secured(pages::login_page(None, "")))
+}
+
+struct LoginAttempt<'a> {
+    username: &'a str,
+    peer: IpAddr,
+}
+
+impl LoginAttempt<'_> {
+    fn logged_user(&self, known: bool) -> Option<String> {
+        known.then(|| self.username.to_owned())
+    }
+}
+
+fn login_throttled(state: &Auth, attempt: &LoginAttempt, known: bool, wait: Duration) -> Response {
+    let seconds = retry_seconds(wait);
+    state.audit.record(Event::LoginThrottled {
+        user: attempt.logged_user(known),
+        known,
+        retry_after: seconds,
+        peer: attempt.peer,
+    });
+    let message = wait_message(seconds);
+    too_many_attempts(seconds, pages::login_page(Some(&message), attempt.username))
+}
+
+fn login_failed(state: &Auth, attempt: &LoginAttempt, known: bool) -> Response {
+    state.audit.record(Event::LoginFailed {
+        user: attempt.logged_user(known),
+        known,
+        peer: attempt.peer,
+    });
+    let page = pages::secured(pages::login_page(Some(LOGIN_FAILED), attempt.username));
+    (StatusCode::UNAUTHORIZED, page).into_response()
+}
+
+fn login_succeeded(
+    state: &Auth,
+    key: u64,
+    user: &User,
+    peer: IpAddr,
+) -> Result<Response, ServerError> {
+    state.login_throttle.forgive(key);
+    state.audit.record(Event::LoginSucceeded {
+        user: user.username.clone(),
+        peer,
+    });
+    let token = start_session(state, user.id)?;
+    Ok(signed_in(&token))
 }
 
 async fn login_submit(
     State(state): State<Auth>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Form(fields): Form<FormFields>,
 ) -> Result<Response, ServerError> {
-    let credentials = Credentials {
-        username: field(&fields, "username").trim().to_owned(),
-        password: field(&fields, "password").to_owned(),
+    let username = field(&fields, "username").trim();
+    let user = find_user(&state, username)?;
+    let known = user.is_some();
+    let room = if known { Room::Reserved } else { Room::IfFree };
+    let key = throttle_key(username);
+    let attempt = LoginAttempt {
+        username,
+        peer: peer.ip(),
     };
-    let Some(user) = authenticate(&state, credentials).await? else {
-        let page = pages::secured(pages::login_page(Some(LOGIN_FAILED)));
-        return Ok((StatusCode::UNAUTHORIZED, page).into_response());
-    };
-    let token = start_session(&state, user.id)?;
-    Ok(signed_in(&token))
+    if let Err(wait) = state.login_throttle.claim(key, room, state.now()) {
+        return Ok(login_throttled(&state, &attempt, known, wait));
+    }
+    let password = field(&fields, "password").to_owned();
+    match authenticate(&state, user, password).await? {
+        Outcome::Succeeded(user) => login_succeeded(&state, key, &user, attempt.peer),
+        Outcome::Failed { known } => Ok(login_failed(&state, &attempt, known)),
+    }
 }
 
-async fn logout(State(state): State<Auth>, headers: HeaderMap) -> Result<Response, ServerError> {
-    end_session(&state, &headers)?;
+async fn logout(
+    State(state): State<Auth>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<Response, ServerError> {
+    if let Some(user) = end_session(&state, &headers)? {
+        state.audit.record(Event::Logout {
+            user,
+            peer: peer.ip(),
+        });
+    }
     Ok((
         [(header::SET_COOKIE, cookies::clear_session())],
         [(CLEAR_SITE_DATA, "\"storage\", \"cache\"")],
@@ -454,22 +627,27 @@ async fn logout(State(state): State<Auth>, headers: HeaderMap) -> Result<Respons
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audit::Audit;
     use crate::password_policy::PasswordProblem;
+    use crate::throttle::{Room, Throttle, throttle_key};
     use crate::{CurrentUser, MIGRATIONS, PAGE_CSP};
     use axum::body::{Body, to_bytes};
     use axum::extract::connect_info::MockConnectInfo;
     use axum::http::Request;
     use axum::http::header::{
         CONTENT_LENGTH, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, HOST, LOCATION, ORIGIN,
-        SET_COOKIE,
+        RETRY_AFTER, SET_COOKIE,
     };
     use axum::http::request::Builder;
     use axum::response::Html;
+    use std::time::{Duration, Instant};
+    use tokio::task::JoinSet;
     use tower::ServiceExt;
 
     const TRUSTED_PEER: &str = "10.0.0.1:4000";
     const OTHER_PEER: &str = "192.0.2.7:4000";
     const SETUP_CODE: &str = "ABCD2345";
+    const WRONG_CODE: &str = "ZZZZ2222";
     const VALID_PASSWORD: &str = "correct-horse-battery";
     const FORM: &str = "application/x-www-form-urlencoded";
     const SESSION_PREFIX: &str = "__Host-session=";
@@ -498,6 +676,16 @@ mod tests {
             let pair = set_cookie.split(';').next().unwrap();
             assert!(pair.starts_with(SESSION_PREFIX), "unexpected cookie {pair}");
             pair.to_owned()
+        }
+    }
+
+    async fn into_reply(response: Response) -> Reply {
+        let (parts, body) = response.into_parts();
+        let bytes = to_bytes(body, usize::MAX).await.unwrap();
+        Reply {
+            status: parts.status,
+            headers: parts.headers,
+            body: String::from_utf8(bytes.to_vec()).unwrap(),
         }
     }
 
@@ -534,6 +722,7 @@ mod tests {
     struct TestApp {
         state: Auth,
         router: Router,
+        now: Arc<Mutex<Instant>>,
     }
 
     impl TestApp {
@@ -546,11 +735,31 @@ mod tests {
         }
 
         fn with_proxies(trusted: Vec<IpAddr>, setup_code: Option<&str>) -> Self {
-            let state = Auth::with_setup_code(test_db(), trusted, setup_code.map(str::to_owned));
+            Self::from_state(Auth::with_setup_code(
+                test_db(),
+                trusted,
+                setup_code.map(str::to_owned),
+            ))
+        }
+
+        fn from_state(mut state: Auth) -> Self {
+            let now = Arc::new(Mutex::new(Instant::now()));
+            let frozen = Arc::clone(&now);
+            state.clock = Arc::new(move || *lock_ignoring_poison(&frozen));
+            state.audit = Audit::memory();
             Self {
                 router: test_router(&state),
                 state,
+                now,
             }
+        }
+
+        fn now(&self) -> Instant {
+            *lock_ignoring_poison(&self.now)
+        }
+
+        fn advance(&self, by: Duration) {
+            *lock_ignoring_poison(&self.now) += by;
         }
 
         fn awaiting_setup() -> Self {
@@ -560,13 +769,11 @@ mod tests {
         async fn send(&self, builder: Builder, body: &str) -> Reply {
             let request = builder.body(Body::from(body.to_owned())).unwrap();
             let response = self.router.clone().oneshot(request).await.unwrap();
-            let (parts, body) = response.into_parts();
-            let bytes = to_bytes(body, usize::MAX).await.unwrap();
-            Reply {
-                status: parts.status,
-                headers: parts.headers,
-                body: String::from_utf8(bytes.to_vec()).unwrap(),
-            }
+            into_reply(response).await
+        }
+
+        fn audit_lines(&self) -> Vec<String> {
+            self.state.audit.lines()
         }
 
         fn count(&self, table: &str) -> i64 {
@@ -589,7 +796,7 @@ mod tests {
         fn add_user_with_password(&self, username: &str, password: &str) {
             let hash = password::hash(password);
             let conn = self.state.lock_db();
-            let user = users::find_or_create_passwordless(&conn, username).unwrap();
+            let (user, _) = users::find_or_create_passwordless(&conn, username).unwrap();
             conn.execute(
                 "UPDATE users SET password_hash = ?1 WHERE id = ?2",
                 rusqlite::params![hash, user.id],
@@ -603,7 +810,7 @@ mod tests {
 
         fn session_cookie_for(&self, username: &str) -> String {
             let conn = self.state.lock_db();
-            let user = users::find_or_create_passwordless(&conn, username).unwrap();
+            let (user, _) = users::find_or_create_passwordless(&conn, username).unwrap();
             let token = sessions::create(&conn, user.id, now()).unwrap();
             format!("{SESSION_PREFIX}{token}")
         }
@@ -663,6 +870,56 @@ mod tests {
 
     fn login_body(username: &str, password: &str) -> String {
         format!("username={username}&password={password}")
+    }
+
+    async fn login_as(app: &TestApp, username: &str, password: &str) -> Reply {
+        app.send(post_request("/login"), &login_body(username, password))
+            .await
+    }
+
+    async fn submit_setup(app: &TestApp, body: &str) -> Reply {
+        app.send(post_request("/setup"), body).await
+    }
+
+    async fn burst(app: &TestApp, count: usize, uri: &str, body: &str) -> Vec<Reply> {
+        let mut tasks = JoinSet::new();
+        for _ in 0..count {
+            let router = app.router.clone();
+            let request = post_request(uri).body(Body::from(body.to_owned())).unwrap();
+            tasks.spawn(async move { into_reply(router.oneshot(request).await.unwrap()).await });
+        }
+        let mut replies = Vec::new();
+        while let Some(reply) = tasks.join_next().await {
+            replies.push(reply.unwrap());
+        }
+        replies
+    }
+
+    fn count_status(replies: &[Reply], status: StatusCode) -> usize {
+        replies
+            .iter()
+            .filter(|reply| reply.status == status)
+            .count()
+    }
+
+    fn lock_alice_out(app: &TestApp, failures: u32) {
+        let key = throttle_key("alice");
+        let mut at = app.now();
+        for failure in 1..=failures {
+            let claimed = app.state.login_throttle.claim(key, Room::Reserved, at);
+            assert_eq!(claimed, Ok(()), "failure {failure}");
+            at += Duration::from_secs(1 << (failure - 1));
+        }
+    }
+
+    fn assert_throttled(reply: &Reply, retry_after: &str) {
+        assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(reply.header(RETRY_AFTER), Some(retry_after));
+        assert!(reply.set_cookie().is_none());
+    }
+
+    fn assert_audit(app: &TestApp, expected: &[&str]) {
+        assert_eq!(app.audit_lines(), expected);
     }
 
     async fn forward_auth_get(app: &TestApp, uri: &str, username: &str) -> Reply {
@@ -823,8 +1080,6 @@ mod tests {
         assert!(reply.set_cookie().is_none());
         assert_eq!(app.user_count(), 0);
         assert_eq!(app.session_count(), 0);
-        let retry = setup_as(&app, "alice").await;
-        assert_redirect(&retry, "/");
     }
 
     #[tokio::test]
@@ -839,7 +1094,6 @@ mod tests {
 
     #[tokio::test]
     async fn setup_with_empty_fields_creates_no_user() {
-        let app = TestApp::awaiting_setup();
         let bodies = [
             setup_body("", VALID_PASSWORD, VALID_PASSWORD, SETUP_CODE),
             setup_body("%20%20", VALID_PASSWORD, VALID_PASSWORD, SETUP_CODE),
@@ -849,11 +1103,12 @@ mod tests {
             String::new(),
         ];
         for body in bodies {
+            let app = TestApp::awaiting_setup();
             let reply = app.send(post_request("/setup"), &body).await;
             assert_eq!(reply.status, StatusCode::BAD_REQUEST, "body: {body}");
             assert!(reply.body.contains(SETUP_FAILED));
+            assert_eq!(app.user_count(), 0, "body: {body}");
         }
-        assert_eq!(app.user_count(), 0);
     }
 
     #[tokio::test]
@@ -895,9 +1150,9 @@ mod tests {
             PasswordProblem::Common,
         ];
         let bodies = [
-            setup_body("alice", "password", "password", "ZZZZ2222"),
             setup_body("alice", "password", "different", SETUP_CODE),
             setup_body("", "password", "password", SETUP_CODE),
+            setup_body("alice", "password", "password", WRONG_CODE),
         ];
         for body in bodies {
             let reply = app.send(post_request("/setup"), &body).await;
@@ -934,13 +1189,13 @@ mod tests {
         let body = setup_body("alice", password, password, SETUP_CODE);
         let reply = app.send(post_request("/setup"), &body).await;
         assert_redirect(&reply, "/");
-        let lowercase = login_body("alice", &password.to_lowercase());
-        let wrong_case = app.send(post_request("/login"), &lowercase).await;
-        assert_eq!(wrong_case.status, StatusCode::UNAUTHORIZED);
         let exact = app
             .send(post_request("/login"), &login_body("alice", password))
             .await;
         assert_redirect(&exact, "/");
+        let lowercase = login_body("alice", &password.to_lowercase());
+        let wrong_case = app.send(post_request("/login"), &lowercase).await;
+        assert_eq!(wrong_case.status, StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
@@ -988,29 +1243,42 @@ mod tests {
         assert!(home.body.contains("alice"));
     }
 
+    fn without_echo(reply: &Reply, typed: &str) -> String {
+        reply.body.replace(&pages::value_attribute(typed), "")
+    }
+
     #[tokio::test]
     async fn login_failures_look_identical() {
         let app = TestApp::new(None);
         app.add_user_with_password("alice", "secret");
         app.add_passwordless_user("bob");
-        let attempts = [
-            login_body("alice", "wrong"),
-            login_body("nobody", "secret"),
-            login_body("bob", "secret"),
-            login_body("", ""),
-            String::new(),
-        ];
-        let mut replies = Vec::new();
-        for attempt in &attempts {
-            replies.push(app.send(post_request("/login"), attempt).await);
-        }
-        for reply in &replies {
+        let alice = login_body("alice", "wrong");
+        let nobody = login_body("nobody", "secret");
+        let mut failures = vec![("alice", app.send(post_request("/login"), &alice).await)];
+        let throttled_alice = app.send(post_request("/login"), &alice).await;
+        failures.push(("nobody", app.send(post_request("/login"), &nobody).await));
+        let throttled_nobody = app.send(post_request("/login"), &nobody).await;
+        let bob = login_body("bob", "secret");
+        failures.push(("bob", app.send(post_request("/login"), &bob).await));
+        let empty = login_body("", "");
+        failures.push(("", app.send(post_request("/login"), &empty).await));
+        let fresh = TestApp::new(None);
+        failures.push(("", fresh.send(post_request("/login"), "").await));
+        let expected = without_echo(&failures[0].1, "alice");
+        for (typed, reply) in &failures {
             assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
-            assert_eq!(reply.body, replies[0].body);
+            assert_eq!(without_echo(reply, typed), expected);
             assert!(reply.body.contains(LOGIN_FAILED));
             assert!(reply.set_cookie().is_none());
+            assert!(reply.header(RETRY_AFTER).is_none());
         }
         assert_eq!(app.session_count(), 0);
+        assert_throttled(&throttled_alice, "1");
+        assert_throttled(&throttled_nobody, "1");
+        assert_eq!(
+            without_echo(&throttled_alice, "alice"),
+            without_echo(&throttled_nobody, "nobody")
+        );
     }
 
     #[tokio::test]
@@ -1446,5 +1714,368 @@ mod tests {
             mode_line(&reversed),
             "auth mode: forward-auth (trusted proxies: ::1, 10.0.0.1)"
         );
+    }
+
+    #[tokio::test]
+    async fn second_immediate_login_attempt_is_throttled_even_with_the_right_password() {
+        let app = TestApp::new(None);
+        app.add_user_with_password("alice", VALID_PASSWORD);
+        let first = login_as(&app, "alice", "wrong").await;
+        assert_eq!(first.status, StatusCode::UNAUTHORIZED);
+        let second = login_as(&app, "alice", VALID_PASSWORD).await;
+        assert_throttled(&second, "1");
+        assert!(
+            second
+                .body
+                .contains(r#"<p role="alert">嘗試次數過多，請在 1 秒後再試</p>"#)
+        );
+        assert!(second.body.contains(r#"action="/login""#));
+        assert_secured_page(&second);
+        assert_eq!(app.session_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn throttled_login_rounds_the_wait_up_and_counts_minutes_past_a_minute() {
+        let cases = [
+            (5, "31", "31 秒"),
+            (6, "63", "2 分鐘"),
+            (7, "127", "3 分鐘"),
+        ];
+        for (failures, retry_after, shown) in cases {
+            let app = TestApp::new(None);
+            app.add_user_with_password("alice", VALID_PASSWORD);
+            lock_alice_out(&app, failures);
+            let reply = login_as(&app, "alice", VALID_PASSWORD).await;
+            assert_throttled(&reply, retry_after);
+            let message = format!(r#"<p role="alert">嘗試次數過多，請在 {shown}後再試</p>"#);
+            assert!(reply.body.contains(&message), "{failures} failures");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_burst_of_parallel_login_attempts_gets_one_check_and_seven_throttles() {
+        let app = TestApp::new(None);
+        app.add_user_with_password("alice", VALID_PASSWORD);
+        let replies = burst(&app, 8, "/login", &login_body("alice", "wrong")).await;
+        assert_eq!(count_status(&replies, StatusCode::UNAUTHORIZED), 1);
+        assert_eq!(count_status(&replies, StatusCode::TOO_MANY_REQUESTS), 7);
+    }
+
+    #[tokio::test]
+    async fn a_burst_with_the_right_password_signs_in_once() {
+        let app = TestApp::new(None);
+        app.add_user_with_password("alice", VALID_PASSWORD);
+        let replies = burst(&app, 8, "/login", &login_body("alice", VALID_PASSWORD)).await;
+        assert_eq!(count_status(&replies, StatusCode::SEE_OTHER), 1);
+        assert_eq!(count_status(&replies, StatusCode::TOO_MANY_REQUESTS), 7);
+        assert_eq!(app.session_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_successful_login_resets_the_failure_count() {
+        let app = TestApp::new(None);
+        app.add_user_with_password("alice", VALID_PASSWORD);
+        let failed = login_as(&app, "alice", "wrong").await;
+        assert_eq!(failed.status, StatusCode::UNAUTHORIZED);
+        app.advance(Duration::from_secs(1));
+        let success = login_as(&app, "alice", VALID_PASSWORD).await;
+        assert_redirect(&success, "/");
+        let again = login_as(&app, "alice", "wrong").await;
+        assert_eq!(again.status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn the_throttle_key_is_the_trimmed_case_sensitive_username() {
+        let app = TestApp::new(None);
+        app.add_user_with_password("alice", VALID_PASSWORD);
+        let first = login_as(&app, "alice", "wrong").await;
+        let padded = login_as(&app, "%20alice%20", "wrong").await;
+        let other_case = login_as(&app, "Alice", "wrong").await;
+        assert_eq!(first.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(padded.status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(other_case.status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn login_failure_and_throttle_keep_the_trimmed_username_and_never_the_password() {
+        let app = TestApp::new(None);
+        app.add_user_with_password("alice", VALID_PASSWORD);
+        let typed_password = "typed-wrong-secret-31";
+        let failed = login_as(&app, "%20alice%20", typed_password).await;
+        let throttled = login_as(&app, "alice", typed_password).await;
+        assert_eq!(failed.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(throttled.status, StatusCode::TOO_MANY_REQUESTS);
+        for reply in [&failed, &throttled] {
+            assert!(reply.body.contains(r#"value="alice""#));
+            assert!(!reply.body.contains(typed_password));
+        }
+    }
+
+    #[tokio::test]
+    async fn login_failure_and_throttle_escape_the_echoed_username() {
+        let app = TestApp::new(None);
+        let failed = login_as(&app, "a%22b%3C", "wrong").await;
+        let throttled = login_as(&app, "a%22b%3C", "wrong").await;
+        assert_eq!(failed.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(throttled.status, StatusCode::TOO_MANY_REQUESTS);
+        for reply in [&failed, &throttled] {
+            assert!(reply.body.contains(r#"value="a&quot;b&lt;""#));
+            assert!(!reply.body.contains(r#"a"b<"#));
+        }
+    }
+
+    #[tokio::test]
+    async fn login_events_are_audited_without_passwords_or_tokens() {
+        let app = TestApp::new(None);
+        app.add_user_with_password("alice", VALID_PASSWORD);
+        app.add_user_with_password("bob", VALID_PASSWORD);
+        app.add_passwordless_user("carol");
+        let typed_password = "typed-wrong-secret-31";
+        login_as(&app, "alice", typed_password).await;
+        login_as(&app, "alice", typed_password).await;
+        login_as(&app, "nobody", typed_password).await;
+        login_as(&app, "nobody", typed_password).await;
+        login_as(&app, "carol", typed_password).await;
+        let signed_in = login_as(&app, "bob", VALID_PASSWORD).await;
+        assert_audit(
+            &app,
+            &[
+                r#"auth event=login_failed user="alice" known=true peer=192.0.2.7"#,
+                r#"auth event=login_throttled user="alice" known=true retry_after=1 peer=192.0.2.7"#,
+                "auth event=login_failed user=- known=false peer=192.0.2.7",
+                "auth event=login_throttled user=- known=false retry_after=1 peer=192.0.2.7",
+                r#"auth event=login_failed user="carol" known=true peer=192.0.2.7"#,
+                r#"auth event=login_succeeded user="bob" peer=192.0.2.7"#,
+            ],
+        );
+        let token = &signed_in.session_cookie()[SESSION_PREFIX.len()..];
+        for line in app.audit_lines() {
+            assert!(!line.contains(typed_password), "{line}");
+            assert!(!line.contains(VALID_PASSWORD), "{line}");
+            assert!(!line.contains(token), "{line}");
+            assert!(!line.contains("nobody"), "{line}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cross_origin_login_post_does_not_count_as_a_failure() {
+        let app = TestApp::new(None);
+        app.add_user_with_password("alice", VALID_PASSWORD);
+        let body = login_body("alice", "wrong");
+        let rejected = app.send(bare_post_request("/login"), &body).await;
+        assert_eq!(rejected.status, StatusCode::FORBIDDEN);
+        let reply = login_as(&app, "alice", VALID_PASSWORD).await;
+        assert_redirect(&reply, "/");
+    }
+
+    #[tokio::test]
+    async fn existing_users_still_log_in_while_unknown_names_share_the_overflow_wait() {
+        let state = Auth {
+            login_throttle: Arc::new(Throttle::new(1)),
+            ..Auth::with_setup_code(test_db(), Vec::new(), Some(SETUP_CODE.to_owned()))
+        };
+        let app = TestApp::from_state(state);
+        setup_as(&app, "alice").await;
+        let first = login_as(&app, "nobody-one", "wrong").await;
+        let second = login_as(&app, "nobody-two", "wrong").await;
+        let third = login_as(&app, "nobody-three", "wrong").await;
+        assert_eq!(first.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(second.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(third.status, StatusCode::TOO_MANY_REQUESTS);
+        let signed_in = login_as(&app, "alice", VALID_PASSWORD).await;
+        assert_redirect(&signed_in, "/");
+        signed_in.session_cookie();
+        let wrong = login_as(&app, "alice", "wrong").await;
+        assert_eq!(wrong.status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn logout_logs_the_user_whose_session_ended() {
+        let app = TestApp::new(None);
+        let cookie = app.session_cookie_for("alice");
+        app.send(with_cookie(post_request("/logout"), &cookie), "")
+            .await;
+        assert_audit(&app, &[r#"auth event=logout user="alice" peer=192.0.2.7"#]);
+    }
+
+    #[tokio::test]
+    async fn logout_logs_nothing_unless_a_session_ended() {
+        let app = TestApp::new(None);
+        let cookie = app.session_cookie_for("alice");
+        app.send(post_request("/logout"), "").await;
+        app.send(
+            with_cookie(post_request("/logout"), "__Host-session=nonsense"),
+            "",
+        )
+        .await;
+        assert_audit(&app, &[]);
+        app.send(with_cookie(post_request("/logout"), &cookie), "")
+            .await;
+        app.send(with_cookie(post_request("/logout"), &cookie), "")
+            .await;
+        assert_eq!(app.audit_lines().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn setup_completion_is_audited_with_the_new_user() {
+        let app = TestApp::awaiting_setup();
+        setup_as(&app, "alice").await;
+        assert_audit(
+            &app,
+            &[r#"auth event=setup_completed user="alice" peer=192.0.2.7"#],
+        );
+    }
+
+    #[tokio::test]
+    async fn setup_after_the_first_user_is_audited_as_closed() {
+        let app = TestApp::awaiting_setup();
+        setup_as(&app, "alice").await;
+        let reply = setup_as(&app, "bob").await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND);
+        assert_audit(
+            &app,
+            &[
+                r#"auth event=setup_completed user="alice" peer=192.0.2.7"#,
+                r#"auth event=access_denied reason=setup_closed method="POST" path="/setup" peer=192.0.2.7"#,
+            ],
+        );
+    }
+
+    #[tokio::test]
+    async fn a_wrong_setup_code_is_audited_without_the_code_or_the_username() {
+        let app = TestApp::awaiting_setup();
+        let body = setup_body("alice", VALID_PASSWORD, VALID_PASSWORD, WRONG_CODE);
+        let reply = submit_setup(&app, &body).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+        assert_audit(
+            &app,
+            &[
+                r#"auth event=access_denied reason=setup_rejected method="POST" path="/setup" peer=192.0.2.7"#,
+            ],
+        );
+    }
+
+    #[tokio::test]
+    async fn setup_form_errors_after_the_correct_code_are_not_audited() {
+        let bodies = [
+            setup_body("alice", "password", "password", SETUP_CODE),
+            setup_body("alice", VALID_PASSWORD, "different", SETUP_CODE),
+            setup_body("", VALID_PASSWORD, VALID_PASSWORD, SETUP_CODE),
+        ];
+        let app = TestApp::awaiting_setup();
+        for body in bodies {
+            let reply = submit_setup(&app, &body).await;
+            assert_eq!(reply.status, StatusCode::BAD_REQUEST, "body: {body}");
+        }
+        assert_audit(&app, &[]);
+    }
+
+    #[tokio::test]
+    async fn a_signed_out_visit_is_audited_with_method_and_path_but_no_query() {
+        let app = TestApp::new(None);
+        app.add_user_with_password("alice", VALID_PASSWORD);
+        let reply = app.send(get_request("/?token=secret&page=2"), "").await;
+        assert_redirect(&reply, "/login");
+        assert_audit(
+            &app,
+            &[r#"auth event=access_denied reason=no_session method="GET" path="/" peer=192.0.2.7"#],
+        );
+    }
+
+    #[tokio::test]
+    async fn forward_auth_audits_user_creation_once() {
+        let app = TestApp::forward_auth();
+        forward_auth_get(&app, "/", "  alice ").await;
+        forward_auth_get(&app, "/", "alice").await;
+        assert_audit(
+            &app,
+            &[r#"auth event=forward_auth_user_created user="alice" peer=10.0.0.1"#],
+        );
+    }
+
+    #[tokio::test]
+    async fn a_second_wrong_setup_code_is_throttled_and_audited() {
+        let app = TestApp::awaiting_setup();
+        let body = setup_body("alice", VALID_PASSWORD, VALID_PASSWORD, WRONG_CODE);
+        let first = submit_setup(&app, &body).await;
+        assert_eq!(first.status, StatusCode::BAD_REQUEST);
+        let second = submit_setup(&app, &body).await;
+        assert_throttled(&second, "1");
+        assert!(
+            second
+                .body
+                .contains(r#"<p role="alert">嘗試次數過多，請在 1 秒後再試</p>"#)
+        );
+        assert!(second.body.contains(r#"name="setup_code""#));
+        assert!(second.body.contains(r#"value="alice""#));
+        assert_secured_page(&second);
+        assert_audit(
+            &app,
+            &[
+                r#"auth event=access_denied reason=setup_rejected method="POST" path="/setup" peer=192.0.2.7"#,
+                r#"auth event=access_denied reason=setup_throttled method="POST" path="/setup" peer=192.0.2.7"#,
+            ],
+        );
+    }
+
+    #[tokio::test]
+    async fn the_correct_code_is_not_accepted_while_a_setup_wait_runs() {
+        let app = TestApp::awaiting_setup();
+        let wrong = setup_body("alice", VALID_PASSWORD, VALID_PASSWORD, WRONG_CODE);
+        submit_setup(&app, &wrong).await;
+        let reply = setup_as(&app, "alice").await;
+        assert_throttled(&reply, "1");
+        assert_eq!(app.user_count(), 0);
+        assert_eq!(app.session_count(), 0);
+        assert!(app.state.setup_code_is_set());
+    }
+
+    #[tokio::test]
+    async fn a_weak_password_with_the_correct_code_never_throttles_setup() {
+        let app = TestApp::awaiting_setup();
+        let body = setup_body("alice", "password", "password", SETUP_CODE);
+        for _ in 0..2 {
+            let reply = submit_setup(&app, &body).await;
+            assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+            assert!(reply.body.contains(PasswordProblem::Common.message()));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_weak_password_with_the_correct_code_leaves_the_next_valid_submit_unthrottled() {
+        let app = TestApp::awaiting_setup();
+        let weak = setup_body("alice", "password", "password", SETUP_CODE);
+        let rejected = submit_setup(&app, &weak).await;
+        assert_eq!(rejected.status, StatusCode::BAD_REQUEST);
+        let accepted = setup_as(&app, "alice").await;
+        assert_redirect(&accepted, "/");
+        assert_eq!(app.user_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn mismatched_confirmation_with_the_correct_code_leaves_the_next_valid_submit_unthrottled()
+     {
+        let app = TestApp::awaiting_setup();
+        let mismatched = setup_body("alice", VALID_PASSWORD, "different", SETUP_CODE);
+        let rejected = submit_setup(&app, &mismatched).await;
+        assert_eq!(rejected.status, StatusCode::BAD_REQUEST);
+        let accepted = setup_as(&app, "alice").await;
+        assert_redirect(&accepted, "/");
+        assert_eq!(app.user_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_correct_code_ends_the_streak_of_wrong_codes() {
+        let app = TestApp::awaiting_setup();
+        let wrong = setup_body("alice", VALID_PASSWORD, VALID_PASSWORD, WRONG_CODE);
+        let first = submit_setup(&app, &wrong).await;
+        assert_eq!(first.status, StatusCode::BAD_REQUEST);
+        app.advance(Duration::from_secs(1));
+        let weak = setup_body("alice", "password", "password", SETUP_CODE);
+        let rejected = submit_setup(&app, &weak).await;
+        assert_eq!(rejected.status, StatusCode::BAD_REQUEST);
+        assert!(rejected.body.contains(PasswordProblem::Common.message()));
+        let accepted = setup_as(&app, "alice").await;
+        assert_redirect(&accepted, "/");
     }
 }

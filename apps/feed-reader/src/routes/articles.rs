@@ -122,7 +122,7 @@ fn into_detail((article, icon_version): (Article, Option<i64>)) -> Detail {
 }
 
 fn internal(error: rusqlite::Error) -> StatusCode {
-    eprintln!("database error: {error}");
+    forge_log::log!("database error: {error}");
     StatusCode::INTERNAL_SERVER_ERROR
 }
 

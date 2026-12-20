@@ -79,7 +79,7 @@ fn split_page(mut fetched: Vec<FeedArticle>) -> (Vec<FeedArticle>, Option<Cursor
 }
 
 fn internal(error: rusqlite::Error) -> StatusCode {
-    eprintln!("database error: {error}");
+    forge_log::log!("database error: {error}");
     StatusCode::INTERNAL_SERVER_ERROR
 }
 

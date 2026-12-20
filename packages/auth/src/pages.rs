@@ -18,7 +18,7 @@ fn labeled_input(label: &str, attributes: &str) -> String {
     format!("<label>{label}<input {attributes}></label>")
 }
 
-fn value_attribute(value: &str) -> String {
+pub(crate) fn value_attribute(value: &str) -> String {
     if value.is_empty() {
         return String::new();
     }
@@ -56,12 +56,15 @@ pub fn setup_page(error: Option<&str>, username: &str) -> Html<String> {
     bare_page(title, &body)
 }
 
-pub fn login_page(error: Option<&str>) -> Html<String> {
+pub fn login_page(error: Option<&str>, username: &str) -> Html<String> {
     let title = "登入";
     let fields = [
         labeled_input(
             "使用者名稱",
-            r#"type="text" name="username" autocomplete="username" required"#,
+            &format!(
+                r#"type="text" name="username" autocomplete="username" required{}"#,
+                value_attribute(username)
+            ),
         ),
         labeled_input(
             "密碼",
@@ -141,7 +144,7 @@ mod tests {
 
     #[test]
     fn login_page_has_the_credentials_form_and_no_alert_without_an_error() {
-        let html = rendered(login_page(None));
+        let html = rendered(login_page(None, ""));
         assert!(html.contains(r#"<form method="post" action="/login">"#));
         assert!(html.contains(r#"name="username""#));
         assert!(html.contains(r#"name="password""#));
@@ -150,8 +153,43 @@ mod tests {
 
     #[test]
     fn login_page_with_an_error_shows_it_as_an_alert() {
-        let html = rendered(login_page(Some("<b>bad</b>")));
+        let html = rendered(login_page(Some("<b>bad</b>"), ""));
         assert!(html.contains(r#"<p role="alert">&lt;b&gt;bad&lt;/b&gt;</p>"#));
+    }
+
+    #[test]
+    fn login_page_without_a_username_has_no_value_on_the_username_field() {
+        let html = rendered(login_page(None, ""));
+        assert!(!input_tag(&html, "username").contains("value="));
+    }
+
+    #[test]
+    fn login_page_keeps_the_given_username() {
+        let html = rendered(login_page(Some("bad"), "alice"));
+        assert!(input_tag(&html, "username").contains(r#"value="alice""#));
+    }
+
+    #[test]
+    fn login_page_escapes_the_given_username() {
+        let html = rendered(login_page(None, "a\"b<"));
+        assert!(input_tag(&html, "username").contains(r#"value="a&quot;b&lt;""#));
+    }
+
+    #[test]
+    fn login_page_never_fills_the_password_field() {
+        let html = rendered(login_page(Some("bad"), "alice"));
+        assert!(!input_tag(&html, "password").contains("value="));
+    }
+
+    #[test]
+    fn value_attribute_is_empty_for_an_empty_value() {
+        assert_eq!(value_attribute(""), "");
+    }
+
+    #[test]
+    fn value_attribute_escapes_the_value() {
+        assert_eq!(value_attribute("alice"), r#" value="alice""#);
+        assert_eq!(value_attribute("a\"b<"), r#" value="a&quot;b&lt;""#);
     }
 
     #[test]

@@ -1,3 +1,4 @@
+mod audit;
 mod cookies;
 mod current_user;
 mod forward_auth;
@@ -8,6 +9,7 @@ mod password_policy;
 mod routes;
 mod sessions;
 mod setup_code;
+mod throttle;
 mod users;
 
 pub use current_user::CurrentUser;

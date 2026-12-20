@@ -44,7 +44,7 @@ async fn favicon(
 }
 
 fn internal_error(error: impl Display) -> StatusCode {
-    eprintln!("favicon error: {error}");
+    forge_log::log!("favicon error: {error}");
     StatusCode::INTERNAL_SERVER_ERROR
 }
 

@@ -42,12 +42,16 @@ pub fn create_first_with_password(
     Ok(inserted == 1)
 }
 
-pub fn find_or_create_passwordless(conn: &Connection, username: &str) -> rusqlite::Result<User> {
-    conn.execute(
+pub fn find_or_create_passwordless(
+    conn: &Connection,
+    username: &str,
+) -> rusqlite::Result<(User, bool)> {
+    let inserted = conn.execute(
         "INSERT INTO users (username) VALUES (?1) ON CONFLICT (username) DO NOTHING",
         [username],
     )?;
-    find_by_username(conn, username)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
+    let user = find_by_username(conn, username)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    Ok((user, inserted == 1))
 }
 
 #[cfg(test)]
@@ -85,7 +89,8 @@ mod tests {
     #[test]
     fn find_or_create_passwordless_creates_user_without_hash() {
         let conn = open_in_memory(MIGRATIONS).unwrap();
-        let user = find_or_create_passwordless(&conn, "alice").unwrap();
+        let (user, created) = find_or_create_passwordless(&conn, "alice").unwrap();
+        assert!(created);
         assert_eq!(user.username, "alice");
         assert_eq!(user.password_hash, None);
         assert_eq!(count(&conn).unwrap(), 1);
@@ -95,8 +100,19 @@ mod tests {
     fn find_or_create_passwordless_returns_existing_user_with_hash() {
         let conn = open_in_memory(MIGRATIONS).unwrap();
         create_first_with_password(&conn, "alice", "hash").unwrap();
-        let user = find_or_create_passwordless(&conn, "alice").unwrap();
+        let (user, created) = find_or_create_passwordless(&conn, "alice").unwrap();
+        assert!(!created);
         assert_eq!(user.password_hash.as_deref(), Some("hash"));
         assert_eq!(count(&conn).unwrap(), 1);
+    }
+
+    #[test]
+    fn find_or_create_passwordless_reports_creation_only_once() {
+        let conn = open_in_memory(MIGRATIONS).unwrap();
+        let (first, first_created) = find_or_create_passwordless(&conn, "alice").unwrap();
+        let (second, second_created) = find_or_create_passwordless(&conn, "alice").unwrap();
+        assert!(first_created);
+        assert!(!second_created);
+        assert_eq!(first, second);
     }
 }
