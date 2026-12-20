@@ -1,12 +1,15 @@
+use crate::Viewer;
 use crate::account_page::{ACCOUNT_PATH, AccountView, Done, account_page};
 use crate::audit::Event;
+use crate::authz;
 use crate::cookies;
-use crate::current_user::signed_out_response;
+use crate::current_user::{password_change_redirect, signed_out_response};
 use crate::identity::Identity;
+use crate::pages::set_password_page;
 use crate::password_policy::check_new_password;
 use crate::routes::{
     Auth, FormFields, Outcome, ServerError, authenticate, current_identity, field, hash_password,
-    now, retry_seconds, wait_message,
+    now, retry_seconds, verify_password, wait_message,
 };
 use crate::sessions::{self, Keep};
 use crate::throttle::{Room, throttle_key};
@@ -22,6 +25,7 @@ use std::time::Duration;
 
 const WRONG_CURRENT_PASSWORD: &str = "目前的密碼錯誤";
 const PASSWORDS_DIFFER: &str = "兩次輸入的新密碼不一致";
+const SAME_AS_TEMP_PASSWORD: &str = "新密碼不能和臨時密碼相同";
 
 pub(crate) struct SessionUser {
     user: User,
@@ -29,6 +33,10 @@ pub(crate) struct SessionUser {
 }
 
 impl SessionUser {
+    fn viewer(&self) -> Viewer {
+        authz::viewer_of(&self.user, true)
+    }
+
     fn keep(&self) -> Keep<'_> {
         Keep {
             user_id: self.user.id,
@@ -46,9 +54,57 @@ impl FromRequestParts<Auth> for SessionUser {
             .map_err(IntoResponse::into_response)?;
         let identity = current_identity(state, &parts.headers, peer)
             .map_err(|error| ServerError::from(error).into_response())?;
+        if identity
+            .as_ref()
+            .is_some_and(Identity::needs_password_change)
+        {
+            return Err(password_change_redirect(state, parts, peer));
+        }
         match identity {
             Some(Identity::Session { user, token }) => Ok(Self { user, token }),
             _ => Err(signed_out_response(state, parts, peer)),
+        }
+    }
+}
+
+pub(crate) struct PendingUser {
+    user: User,
+    token: String,
+}
+
+impl PendingUser {
+    fn password_set(&self, state: &Auth, peer: SocketAddr, token: &str, ended: usize) -> Response {
+        state
+            .login_throttle
+            .forgive(throttle_key(&self.user.username));
+        state.audit().record(Event::PasswordChanged {
+            user: self.user.username.clone(),
+            sessions_ended: ended,
+            peer: peer.ip(),
+        });
+        (
+            [(header::SET_COOKIE, cookies::set_session(token))],
+            Redirect::to("/"),
+        )
+            .into_response()
+    }
+}
+
+impl FromRequestParts<Auth> for PendingUser {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &Auth) -> Result<Self, Self::Rejection> {
+        let ConnectInfo(peer) = ConnectInfo::<SocketAddr>::from_request_parts(parts, state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        let identity = current_identity(state, &parts.headers, peer)
+            .map_err(|error| ServerError::from(error).into_response())?;
+        match identity {
+            Some(Identity::Session { user, token }) if user.must_change_password => {
+                Ok(Self { user, token })
+            }
+            Some(_) => Err(Redirect::to(ACCOUNT_PATH).into_response()),
+            None => Err(signed_out_response(state, parts, peer)),
         }
     }
 }
@@ -118,6 +174,7 @@ impl Context<'_> {
         )?;
         Ok(account_page(&AccountView {
             shell: self.state.page,
+            viewer: self.session.viewer(),
             alert,
             status,
             devices: &devices,
@@ -182,7 +239,7 @@ impl Context<'_> {
     }
 }
 
-fn account_response(status: StatusCode, page: Html<String>) -> Response {
+pub(crate) fn account_response(status: StatusCode, page: Html<String>) -> Response {
     (
         status,
         [
@@ -210,16 +267,67 @@ struct Submission {
     new_password: String,
 }
 
-fn read_submission(fields: &FormFields, username: &str) -> Result<Submission, &'static str> {
+fn read_new_password<'a>(fields: &'a FormFields, username: &str) -> Result<&'a str, &'static str> {
     let new_password = field(fields, "new_password");
     if new_password != field(fields, "new_password_confirmation") {
         return Err(PASSWORDS_DIFFER);
     }
     check_new_password(new_password, username).map_err(|problem| problem.message())?;
+    Ok(new_password)
+}
+
+fn read_submission(fields: &FormFields, username: &str) -> Result<Submission, &'static str> {
+    let new_password = read_new_password(fields, username)?;
     Ok(Submission {
         current_password: field(fields, "current_password").to_owned(),
         new_password: new_password.to_owned(),
     })
+}
+
+fn set_password_response(status: StatusCode, error: Option<&str>) -> Response {
+    account_response(status, set_password_page(error))
+}
+
+pub(crate) async fn set_password_form(_pending: PendingUser) -> Response {
+    set_password_response(StatusCode::OK, None)
+}
+
+pub(crate) async fn set_password(
+    pending: PendingUser,
+    State(state): State<Auth>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    parts: Parts,
+    Form(fields): Form<FormFields>,
+) -> Result<Response, ServerError> {
+    let new_password = match read_new_password(&fields, &pending.user.username) {
+        Ok(new_password) => new_password.to_owned(),
+        Err(message) => {
+            return Ok(set_password_response(
+                StatusCode::BAD_REQUEST,
+                Some(message),
+            ));
+        }
+    };
+    let Some(temp_hash) = pending.user.password_hash.clone() else {
+        return Ok(signed_out_response(&state, &parts, peer));
+    };
+    if verify_password(&state, new_password.clone(), temp_hash.clone()).await? {
+        let rejected = set_password_response(StatusCode::BAD_REQUEST, Some(SAME_AS_TEMP_PASSWORD));
+        return Ok(rejected);
+    }
+    let new_hash = hash_password(&state, new_password).await?;
+    let change = PasswordChange {
+        user_id: pending.user.id,
+        verified_hash: &temp_hash,
+        new_hash: &new_hash,
+        token: &pending.token,
+        now: now(),
+    };
+    let commit = commit_password_change(&state.lock_db(), &change)?;
+    match commit {
+        Commit::Changed { token, ended } => Ok(pending.password_set(&state, peer, &token, ended)),
+        _ => Ok(signed_out_response(&state, &parts, peer)),
+    }
 }
 
 pub(crate) async fn show(
@@ -568,5 +676,65 @@ mod tests {
         let retried = commit(&mut conn, &change(user_id, &current, START + 2));
         assert!(matches!(retried, Commit::Changed { .. }));
         assert_eq!(stored_hash(&conn, user_id).as_deref(), Some(NEW_HASH));
+    }
+
+    fn force_change_with_temp(conn: &Connection, user_id: i64, expires_at: Option<i64>) {
+        conn.execute(
+            "UPDATE users SET must_change_password = 1, temp_password_expires_at = ?2 WHERE id = ?1",
+            params![user_id, expires_at],
+        )
+        .unwrap();
+    }
+
+    fn forced_change_of(conn: &Connection, user_id: i64) -> (bool, Option<i64>) {
+        let user = users::find_by_id(conn, user_id).unwrap().unwrap();
+        (user.must_change_password, user.temp_password_expires_at)
+    }
+
+    #[test]
+    fn setting_a_new_password_over_a_used_temp_clears_the_forced_change_and_rotates_the_session() {
+        let Fixture { mut conn, user_id } = fixture();
+        force_change_with_temp(&conn, user_id, None);
+        let current = start(&conn, user_id, "Chrome · macOS", START);
+        let other = start(&conn, user_id, "Safari · iOS", START + 1);
+        let Commit::Changed { token, ended } =
+            commit(&mut conn, &change(user_id, &current, START + 2))
+        else {
+            panic!("the change was not committed");
+        };
+        assert_eq!(ended, 1);
+        assert_eq!(forced_change_of(&conn, user_id), (false, None));
+        assert_eq!(stored_hash(&conn, user_id).as_deref(), Some(NEW_HASH));
+        assert!(is_live(&conn, &token, START + 2));
+        assert!(!is_live(&conn, &other, START + 2));
+    }
+
+    #[test]
+    fn setting_a_new_password_over_an_unused_temp_clears_the_expiry_too() {
+        let Fixture { mut conn, user_id } = fixture();
+        force_change_with_temp(&conn, user_id, Some(START + DAY));
+        let current = start(&conn, user_id, "", START);
+        let outcome = commit(&mut conn, &change(user_id, &current, START + 1));
+        assert!(matches!(outcome, Commit::Changed { .. }));
+        assert_eq!(forced_change_of(&conn, user_id), (false, None));
+    }
+
+    #[test]
+    fn a_temp_password_reissued_meanwhile_keeps_the_forced_change_and_the_new_temp() {
+        let Fixture { mut conn, user_id } = fixture();
+        force_change_with_temp(&conn, user_id, None);
+        let current = start(&conn, user_id, "", START);
+        conn.execute(
+            "UPDATE users SET password_hash = 'reissued-hash', temp_password_expires_at = ?2 WHERE id = ?1",
+            params![user_id, START + DAY],
+        )
+        .unwrap();
+        let outcome = commit(&mut conn, &change(user_id, &current, START + 1));
+        assert!(matches!(outcome, Commit::HashChanged));
+        assert_eq!(forced_change_of(&conn, user_id), (true, Some(START + DAY)));
+        assert_eq!(
+            stored_hash(&conn, user_id).as_deref(),
+            Some("reissued-hash")
+        );
     }
 }

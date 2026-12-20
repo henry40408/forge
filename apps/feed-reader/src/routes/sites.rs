@@ -29,7 +29,7 @@ async fn show(
     };
     let before = params.get(BEFORE).and_then(|raw| parse_cursor(raw));
     let page = load_page(&state, current.id, feed_id, before)?.ok_or(StatusCode::NOT_FOUND)?;
-    Ok(site_page(current.can_log_out, &page))
+    Ok(site_page(current.viewer, &page))
 }
 
 fn parse_cursor(raw: &str) -> Option<Cursor> {

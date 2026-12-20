@@ -1,20 +1,21 @@
+use auth::Viewer;
 use axum::response::Html;
 use ui::Header;
 
 const APP_NAME: &str = "feed-reader";
 const NAV_LINKS: &[(&str, &str)] = &[("/", "首頁"), ("/subscriptions", "管理訂閱")];
 
-pub fn page(title: &str, current: &str, can_log_out: bool, body: &str) -> Html<String> {
+pub fn page(title: &str, current: &str, viewer: Viewer, body: &str) -> Html<String> {
     let links: Vec<(&str, &str)> = NAV_LINKS
         .iter()
         .copied()
-        .chain(auth::account_link(can_log_out))
+        .chain(auth::nav_links(viewer))
         .collect();
     let header = ui::header(&Header {
         app: APP_NAME,
         links: &links,
         current,
-        logout: auth::logout_form(can_log_out),
+        logout: auth::logout_form(viewer.can_log_out),
     });
     ui::page(title, &header, body)
 }
@@ -38,8 +39,15 @@ pub fn site_icon(feed_id: i64, icon_version: Option<i64>, site_name: &str) -> St
 mod tests {
     use super::*;
 
+    fn viewer(can_log_out: bool) -> Viewer {
+        Viewer {
+            can_log_out,
+            is_admin: false,
+        }
+    }
+
     fn checked_page(current: &str, can_log_out: bool) -> String {
-        let html = page("feed-reader", current, can_log_out, "").0;
+        let html = page("feed-reader", current, viewer(can_log_out), "").0;
         ui::assert_contract(&html);
         html
     }
@@ -76,6 +84,48 @@ mod tests {
     }
 
     #[test]
+    fn admin_page_lists_the_links_in_order_ending_with_the_logout_form() {
+        let admin = Viewer {
+            can_log_out: true,
+            is_admin: true,
+        };
+        let html = page("feed-reader", "/", admin, "").0;
+        ui::assert_contract(&html);
+        let positions: Vec<usize> = [
+            r#"<a href="/" aria-current="page">首頁</a>"#,
+            r#"<a href="/subscriptions">管理訂閱</a>"#,
+            r#"<a href="/account">帳號</a>"#,
+            r#"<a href="/account/users">使用者</a>"#,
+            r#"<form method="post" action="/logout">"#,
+        ]
+        .iter()
+        .map(|fragment| html.find(fragment).expect(fragment))
+        .collect();
+        assert!(positions.is_sorted());
+    }
+
+    #[test]
+    fn forward_auth_admin_page_has_the_users_link_without_the_account_or_logout() {
+        let admin = Viewer {
+            can_log_out: false,
+            is_admin: true,
+        };
+        let html = page("feed-reader", "/", admin, "").0;
+        ui::assert_contract(&html);
+        assert!(html.contains(r#"<a href="/account/users">使用者</a>"#));
+        assert!(!html.contains(r#"<a href="/account">"#));
+        assert!(!html.contains("/logout"));
+    }
+
+    #[test]
+    fn page_without_an_admin_viewer_has_no_users_link() {
+        for can_log_out in [true, false] {
+            let html = checked_page("/", can_log_out);
+            assert!(!html.contains("/account/users"));
+        }
+    }
+
+    #[test]
     fn page_without_logout_has_no_account_link() {
         let html = checked_page("/", false);
         assert!(!html.contains("/account"));
@@ -83,7 +133,7 @@ mod tests {
 
     #[test]
     fn page_marks_the_account_link_as_current() {
-        let html = page("帳號", "/account", true, "").0;
+        let html = page("帳號", "/account", viewer(true), "").0;
         ui::assert_contract(&html);
         assert!(html.contains(r#"<a href="/account" aria-current="page">帳號</a>"#));
         assert_eq!(html.matches("aria-current").count(), 1);
@@ -93,7 +143,7 @@ mod tests {
     fn page_marks_the_current_link() {
         let home = checked_page("/", false);
         assert!(home.contains(r#"<a href="/" aria-current="page">首頁</a>"#));
-        let manage = page("管理訂閱", "/subscriptions", false, "").0;
+        let manage = page("管理訂閱", "/subscriptions", viewer(false), "").0;
         ui::assert_contract(&manage);
         assert!(manage.contains(r#"<a href="/subscriptions" aria-current="page">管理訂閱</a>"#));
         assert_eq!(manage.matches("aria-current").count(), 1);

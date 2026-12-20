@@ -1,6 +1,7 @@
 use crate::html::{self, feed_display_name};
 use crate::level::Choice;
 use crate::store::subscriptions::Subscription;
+use auth::Viewer;
 use axum::response::Html;
 use ui::{escape, fallback_icon, icon_label, image_icon, time_element};
 
@@ -29,11 +30,7 @@ pub fn display_name(subscription: &Subscription) -> String {
     feed_display_name(&subscription.title, &subscription.feed_url)
 }
 
-pub fn manage_page(
-    can_log_out: bool,
-    rows: &[SubscriptionRow],
-    messages: &Messages,
-) -> Html<String> {
+pub fn manage_page(viewer: Viewer, rows: &[SubscriptionRow], messages: &Messages) -> Html<String> {
     let notice = messages
         .import_summary
         .map(import_notice)
@@ -45,10 +42,10 @@ pub fn manage_page(
     let body = format!(
         r#"<h1>管理訂閱</h1>{notice}<h2>訂閱</h2>{subscribe_error}{subscribe_form}<h2>OPML</h2>{import_error}{IMPORT_FORM}<p><a href="/subscriptions/export" download="subscriptions.opml">匯出 OPML</a></p><h2>訂閱清單</h2>{list}"#
     );
-    html::page("管理訂閱", "/subscriptions", can_log_out, &body)
+    html::page("管理訂閱", "/subscriptions", viewer, &body)
 }
 
-pub fn unsubscribe_page(can_log_out: bool, row: &SubscriptionRow) -> Html<String> {
+pub fn unsubscribe_page(viewer: Viewer, row: &SubscriptionRow) -> Html<String> {
     let subscription = &row.subscription;
     let label = row_label(row);
     let feed_url = escape(&subscription.feed_url);
@@ -56,7 +53,7 @@ pub fn unsubscribe_page(can_log_out: bool, row: &SubscriptionRow) -> Html<String
     let body = format!(
         r#"<h1>取消訂閱</h1><p><strong>{label}</strong></p><p class="meta">{feed_url}</p><p>取消後，這個網站的文章會從你的列表消失。</p><form method="post" action="{action}"><button type="submit">取消訂閱</button></form><p><a href="/subscriptions">返回</a></p>"#
     );
-    html::page("取消訂閱", "", can_log_out, &body)
+    html::page("取消訂閱", "", viewer, &body)
 }
 
 const IMPORT_FORM: &str = r#"<form method="post" action="/subscriptions/import" enctype="multipart/form-data"><label>OPML 檔<input type="file" name="file" accept=".opml,.xml,text/x-opml,application/xml" required></label><button type="submit">匯入</button></form>"#;
@@ -183,6 +180,11 @@ fn updated_at(timestamp: Option<i64>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SIGNED_IN: Viewer = Viewer {
+        can_log_out: true,
+        is_admin: false,
+    };
     use crate::level::Level;
 
     fn subscription(feed_id: i64, status: &str, error: Option<&str>) -> Subscription {
@@ -207,13 +209,13 @@ mod tests {
     }
 
     fn render(rows: &[SubscriptionRow], messages: &Messages) -> String {
-        let html = manage_page(true, rows, messages).0;
+        let html = manage_page(SIGNED_IN, rows, messages).0;
         ui::assert_contract(&html);
         html
     }
 
     fn render_unsubscribe(row: &SubscriptionRow) -> String {
-        let html = unsubscribe_page(true, row).0;
+        let html = unsubscribe_page(SIGNED_IN, row).0;
         ui::assert_contract(&html);
         html
     }

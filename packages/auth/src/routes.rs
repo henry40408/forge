@@ -1,5 +1,6 @@
 use crate::account;
-use crate::audit::{Audit, Event, Reason};
+use crate::audit::{Audit, Event, Reason, TempRejection};
+use crate::authz;
 use crate::forward_auth;
 use crate::identity::{self, Identity};
 use crate::password_policy::{PasswordProblem, check_new_password};
@@ -7,6 +8,7 @@ use crate::sessions::NewSession;
 use crate::throttle::{CAPACITY, Room, Throttle, throttle_key};
 use crate::users::{self, User};
 use crate::{PageShell, cookies, device, pages, password, sessions, setup_code};
+use crate::{admin, admin_status};
 use axum::extract::{ConnectInfo, Request, State};
 use axum::handler::Handler;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
@@ -27,6 +29,7 @@ const SEC_FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
 const CLEAR_SITE_DATA: HeaderName = HeaderName::from_static("clear-site-data");
 const DUMMY_PASSWORD: &str = "auth dummy password";
 const LOGIN_FAILED: &str = "使用者名稱或密碼錯誤";
+const TEMP_PASSWORD_REJECTED: &str = "臨時密碼已失效，請 admin 重新產生。";
 const SETUP_FAILED: &str = "無法建立使用者，請確認所有欄位與 setup code 都正確";
 const SETUP_PATH: &str = "/setup";
 const SETUP_KEY: u64 = 0;
@@ -88,33 +91,13 @@ impl Auth {
     }
 
     fn router(&self) -> Router {
-        if self.forward_auth_enabled() {
-            return Router::new();
+        let forward_auth = self.forward_auth_enabled();
+        let admin =
+            admin::router(authz::reauth_for_mode(forward_auth)).merge(admin_status::router());
+        if forward_auth {
+            return admin.with_state(self.clone());
         }
-        Router::new()
-            .route(
-                "/setup",
-                get(setup_form).merge(same_origin_post(setup_submit)),
-            )
-            .route(
-                "/login",
-                get(login_form).merge(same_origin_post(login_submit)),
-            )
-            .route("/logout", same_origin_post(logout))
-            .route("/account", get(account::show))
-            .route(
-                "/account/password",
-                same_origin_post(account::change_password),
-            )
-            .route(
-                "/account/sessions/{id}/logout",
-                same_origin_post(account::end_device),
-            )
-            .route(
-                "/account/sessions/logout-others",
-                same_origin_post(account::end_other_devices),
-            )
-            .with_state(self.clone())
+        password_routes().merge(admin).with_state(self.clone())
     }
 
     pub(crate) fn forward_auth_enabled(&self) -> bool {
@@ -149,6 +132,36 @@ impl Auth {
     }
 }
 
+fn password_routes() -> Router<Auth> {
+    Router::new()
+        .route(
+            "/setup",
+            get(setup_form).merge(same_origin_post(setup_submit)),
+        )
+        .route(
+            "/login",
+            get(login_form).merge(same_origin_post(login_submit)),
+        )
+        .route("/logout", same_origin_post(logout))
+        .route("/account", get(account::show))
+        .route(
+            "/account/set-password",
+            get(account::set_password_form).merge(same_origin_post(account::set_password)),
+        )
+        .route(
+            "/account/password",
+            same_origin_post(account::change_password),
+        )
+        .route(
+            "/account/sessions/{id}/logout",
+            same_origin_post(account::end_device),
+        )
+        .route(
+            "/account/sessions/logout-others",
+            same_origin_post(account::end_other_devices),
+        )
+}
+
 pub(crate) fn mode_line(trusted_proxies: &[IpAddr]) -> String {
     if trusted_proxies.is_empty() {
         return "auth mode: password".to_owned();
@@ -175,7 +188,7 @@ fn initial_setup_code(
     Ok(Some(code))
 }
 
-fn same_origin_post<H, T>(handler: H) -> MethodRouter<Auth>
+pub(crate) fn same_origin_post<H, T>(handler: H) -> MethodRouter<Auth>
 where
     H: Handler<T, Auth>,
     T: 'static,
@@ -283,7 +296,14 @@ struct Credentials {
 
 pub(crate) enum Outcome {
     Succeeded(User),
+    Refused,
     Failed { known: bool },
+}
+
+enum Start {
+    Started(String),
+    Failed,
+    TempRejected(TempRejection),
 }
 
 enum SetupRejection {
@@ -311,7 +331,7 @@ pub(crate) fn field<'a>(fields: &'a FormFields, name: &str) -> &'a str {
     fields.get(name).map_or("", String::as_str)
 }
 
-fn not_found() -> Response {
+pub(crate) fn not_found() -> Response {
     StatusCode::NOT_FOUND.into_response()
 }
 
@@ -389,19 +409,52 @@ fn create_first_session(
     )
 }
 
-fn start_session(state: &Auth, user: &User, device: &str) -> rusqlite::Result<Option<String>> {
+fn start_session(state: &Auth, user: &User, device: &str) -> rusqlite::Result<Start> {
     let Some(verified_hash) = user.password_hash.as_deref() else {
-        return Ok(None);
+        return Ok(Start::Failed);
     };
-    sessions::create(
-        &state.lock_db(),
-        &NewSession {
-            user_id: user.id,
-            verified_hash,
-            device,
-            now: now(),
-        },
-    )
+    let new_session = NewSession {
+        user_id: user.id,
+        verified_hash,
+        device,
+        now: now(),
+    };
+    let conn = state.lock_db();
+    if user.must_change_password {
+        return start_with_temp_password(&conn, user, &new_session);
+    }
+    let token = sessions::create(&conn, &new_session)?;
+    Ok(token.map_or(Start::Failed, Start::Started))
+}
+
+fn start_with_temp_password(
+    conn: &Connection,
+    user: &User,
+    new_session: &NewSession,
+) -> rusqlite::Result<Start> {
+    let transaction = conn.unchecked_transaction()?;
+    let consumed = users::consume_temp_password(
+        &transaction,
+        user.id,
+        new_session.verified_hash,
+        new_session.now,
+    )?;
+    if !consumed {
+        let reason = temp_rejection(user, new_session.now);
+        return Ok(Start::TempRejected(reason));
+    }
+    let Some(token) = sessions::create(&transaction, new_session)? else {
+        return Ok(Start::Failed);
+    };
+    transaction.commit()?;
+    Ok(Start::Started(token))
+}
+
+fn temp_rejection(user: &User, now: i64) -> TempRejection {
+    match user.temp_password_expires_at {
+        Some(expires_at) if expires_at <= now => TempRejection::Expired,
+        _ => TempRejection::Used,
+    }
 }
 
 fn end_session(state: &Auth, headers: &HeaderMap) -> rusqlite::Result<Option<String>> {
@@ -436,7 +489,7 @@ pub(crate) async fn hash_password(state: &Auth, password: String) -> Result<Stri
     run_hashing(state, move || password::hash(&password)).await
 }
 
-async fn verify_password(
+pub(crate) async fn verify_password(
     state: &Auth,
     password: String,
     hash: String,
@@ -455,10 +508,13 @@ pub(crate) async fn authenticate(
         verify_password(state, password, state.dummy_hash.to_string()).await?;
         return Ok(Outcome::Failed { known });
     };
-    if verify_password(state, password, hash).await? {
-        return Ok(Outcome::Succeeded(user));
+    if !verify_password(state, password, hash).await? {
+        return Ok(Outcome::Failed { known });
     }
-    Ok(Outcome::Failed { known })
+    if user.is_disabled() {
+        return Ok(Outcome::Refused);
+    }
+    Ok(Outcome::Succeeded(user))
 }
 
 pub(crate) fn retry_seconds(wait: Duration) -> u64 {
@@ -608,13 +664,43 @@ fn login_throttled(state: &Auth, attempt: &LoginAttempt, known: bool, wait: Dura
     too_many_attempts(seconds, pages::login_page(Some(&message), attempt.username))
 }
 
+fn login_failed_response(attempt: &LoginAttempt) -> Response {
+    let page = pages::secured(pages::login_page(Some(LOGIN_FAILED), attempt.username));
+    (StatusCode::UNAUTHORIZED, page).into_response()
+}
+
 fn login_failed(state: &Auth, attempt: &LoginAttempt, known: bool) -> Response {
     state.audit.record(Event::LoginFailed {
         user: attempt.logged_user(known),
         known,
         peer: attempt.peer,
     });
-    let page = pages::secured(pages::login_page(Some(LOGIN_FAILED), attempt.username));
+    login_failed_response(attempt)
+}
+
+fn login_refused(state: &Auth, attempt: &LoginAttempt) -> Response {
+    state.audit.record(Event::LoginRefused {
+        user: attempt.username.to_owned(),
+        peer: attempt.peer,
+    });
+    login_failed_response(attempt)
+}
+
+fn temp_password_rejected(
+    state: &Auth,
+    user: &User,
+    reason: TempRejection,
+    attempt: &LoginAttempt,
+) -> Response {
+    state.audit.record(Event::TempPasswordRejected {
+        user: user.username.clone(),
+        reason,
+        peer: attempt.peer,
+    });
+    let page = pages::secured(pages::login_page(
+        Some(TEMP_PASSWORD_REJECTED),
+        attempt.username,
+    ));
     (StatusCode::UNAUTHORIZED, page).into_response()
 }
 
@@ -624,8 +710,12 @@ fn login_succeeded(
     user: &User,
     attempt: &LoginAttempt,
 ) -> Result<Response, ServerError> {
-    let Some(token) = start_session(state, user, attempt.device)? else {
-        return Ok(login_failed(state, attempt, true));
+    let token = match start_session(state, user, attempt.device)? {
+        Start::Started(token) => token,
+        Start::Failed => return Ok(login_failed(state, attempt, true)),
+        Start::TempRejected(reason) => {
+            return Ok(temp_password_rejected(state, user, reason, attempt));
+        }
     };
     state.login_throttle.forgive(key);
     state.audit.record(Event::LoginSucceeded {
@@ -658,6 +748,7 @@ async fn login_submit(
     let password = field(&fields, "password").to_owned();
     match authenticate(&state, user, password).await? {
         Outcome::Succeeded(user) => login_succeeded(&state, key, &user, &attempt),
+        Outcome::Refused => Ok(login_refused(&state, &attempt)),
         Outcome::Failed { known } => Ok(login_failed(&state, &attempt, known)),
     }
 }
@@ -682,10 +773,12 @@ async fn logout(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use crate::audit::Audit;
+    use crate::audit::{Audit, AuditAction};
+    use crate::authz::RequireAdmin;
     use crate::password_policy::PasswordProblem;
+    use crate::reauth::{Confirmation, ReauthRequest, confirm};
     use crate::throttle::{Room, Throttle, throttle_key};
     use crate::{CurrentUser, MIGRATIONS, PAGE_CSP};
     use axum::body::{Body, to_bytes};
@@ -702,36 +795,36 @@ mod tests {
     use tokio::task::{JoinHandle, JoinSet};
     use tower::ServiceExt;
 
-    const TRUSTED_PEER: &str = "10.0.0.1:4000";
-    const OTHER_PEER: &str = "192.0.2.7:4000";
-    const SETUP_CODE: &str = "ABCD2345";
-    const WRONG_CODE: &str = "ZZZZ2222";
-    const VALID_PASSWORD: &str = "correct-horse-battery";
-    const FORM: &str = "application/x-www-form-urlencoded";
-    const SESSION_PREFIX: &str = "__Host-session=";
-    const FIXTURE_HASH: &str = "fixture-hash";
-    const PASSWORDLESS_TOKEN: &str = "passwordless-token";
+    pub(crate) const TRUSTED_PEER: &str = "10.0.0.1:4000";
+    pub(crate) const OTHER_PEER: &str = "192.0.2.7:4000";
+    pub(crate) const SETUP_CODE: &str = "ABCD2345";
+    pub(crate) const WRONG_CODE: &str = "ZZZZ2222";
+    pub(crate) const VALID_PASSWORD: &str = "correct-horse-battery";
+    pub(crate) const FORM: &str = "application/x-www-form-urlencoded";
+    pub(crate) const SESSION_PREFIX: &str = "__Host-session=";
+    pub(crate) const FIXTURE_HASH: &str = "fixture-hash";
+    pub(crate) const PASSWORDLESS_TOKEN: &str = "passwordless-token";
 
-    struct Reply {
-        status: StatusCode,
-        headers: HeaderMap,
-        body: String,
+    pub(crate) struct Reply {
+        pub(crate) status: StatusCode,
+        pub(crate) headers: HeaderMap,
+        pub(crate) body: String,
     }
 
     impl Reply {
-        fn header(&self, name: HeaderName) -> Option<&str> {
+        pub(crate) fn header(&self, name: HeaderName) -> Option<&str> {
             self.headers.get(name)?.to_str().ok()
         }
 
-        fn location(&self) -> Option<&str> {
+        pub(crate) fn location(&self) -> Option<&str> {
             self.header(LOCATION)
         }
 
-        fn set_cookie(&self) -> Option<&str> {
+        pub(crate) fn set_cookie(&self) -> Option<&str> {
             self.header(SET_COOKIE)
         }
 
-        fn session_cookie(&self) -> String {
+        pub(crate) fn session_cookie(&self) -> String {
             let set_cookie = self.set_cookie().expect("reply has no Set-Cookie");
             let pair = set_cookie.split(';').next().unwrap();
             assert!(pair.starts_with(SESSION_PREFIX), "unexpected cookie {pair}");
@@ -739,7 +832,7 @@ mod tests {
         }
     }
 
-    async fn into_reply(response: Response) -> Reply {
+    pub(crate) async fn into_reply(response: Response) -> Reply {
         let (parts, body) = response.into_parts();
         let bytes = to_bytes(body, usize::MAX).await.unwrap();
         Reply {
@@ -749,18 +842,21 @@ mod tests {
         }
     }
 
-    fn test_db() -> Arc<Mutex<Connection>> {
+    pub(crate) fn test_db() -> Arc<Mutex<Connection>> {
         let conn = db_migrate::open_in_memory(MIGRATIONS).unwrap();
         Arc::new(Mutex::new(conn))
     }
 
-    async fn test_home(current: CurrentUser) -> Html<String> {
-        let logout_form = if current.can_log_out {
+    pub(crate) async fn test_home(current: CurrentUser) -> Html<String> {
+        let logout_form = if current.viewer.can_log_out {
             r#"<form method="post" action="/logout"></form>"#
         } else {
             ""
         };
-        let account_link = crate::account_link(current.can_log_out)
+        let account_link = current
+            .viewer
+            .can_log_out
+            .then_some(crate::ACCOUNT_LINK)
             .map(|(href, label)| format!(r#"<a href="{href}">{label}</a>"#))
             .unwrap_or_default();
         Html(format!(
@@ -769,52 +865,88 @@ mod tests {
         ))
     }
 
-    fn test_router(auth: &Auth) -> Router {
+    pub(crate) async fn test_admin(admin: RequireAdmin) -> Html<String> {
+        Html(format!("<p>{}</p>", admin.user.username))
+    }
+
+    pub(crate) async fn test_reauth(
+        admin: RequireAdmin,
+        State(auth): State<Auth>,
+        ConnectInfo(peer): ConnectInfo<SocketAddr>,
+        Form(fields): Form<FormFields>,
+    ) -> Response {
+        let request = ReauthRequest {
+            admin: &admin,
+            action: AuditAction::Promote,
+            target: Some("bob"),
+            fields: &fields,
+            peer,
+        };
+        let Ok(confirmation) = confirm(&auth, &request).await else {
+            return ServerError.into_response();
+        };
+        match confirmation {
+            Confirmation::Confirmed => "confirmed".into_response(),
+            Confirmation::Rejected(rejection) => {
+                let alert = rejection.alert.clone();
+                rejection.respond(Html(alert))
+            }
+        }
+    }
+
+    pub(crate) fn test_router(auth: &Auth) -> Router {
         auth.protect(
             Router::new()
                 .route("/", get(test_home))
+                .route("/admin-probe", get(test_admin))
+                .route("/admin-probe/reauth", same_origin_post(test_reauth))
                 .with_state(auth.clone()),
         )
     }
 
-    fn open_router(auth: &Auth) -> Router {
+    pub(crate) fn open_router(auth: &Auth) -> Router {
         auth.protect(Router::new().route("/open", get(|| async { "open" })))
     }
 
-    fn trusted_proxy_ip() -> IpAddr {
+    pub(crate) fn trusted_proxy_ip() -> IpAddr {
         TRUSTED_PEER.parse::<SocketAddr>().unwrap().ip()
     }
 
-    fn test_shell(title: &str, current: &str, can_log_out: bool, body: &str) -> Html<String> {
+    pub(crate) fn test_shell(
+        title: &str,
+        current: &str,
+        viewer: crate::Viewer,
+        body: &str,
+    ) -> Html<String> {
         let links: Vec<(&str, &str)> = [("/", "首頁")]
             .into_iter()
-            .chain(crate::account_link(can_log_out))
+            .chain(crate::nav_links(viewer))
             .collect();
         let header = ui::header(&ui::Header {
             app: "test-app",
             links: &links,
             current,
-            logout: crate::logout_form(can_log_out),
+            logout: crate::logout_form(viewer.can_log_out),
         });
         ui::page(title, &header, body)
     }
 
-    struct TestApp {
-        state: Auth,
-        router: Router,
-        now: Arc<Mutex<Instant>>,
+    pub(crate) struct TestApp {
+        pub(crate) state: Auth,
+        pub(crate) router: Router,
+        pub(crate) now: Arc<Mutex<Instant>>,
     }
 
     impl TestApp {
-        fn new(setup_code: Option<&str>) -> Self {
+        pub(crate) fn new(setup_code: Option<&str>) -> Self {
             Self::with_proxies(Vec::new(), setup_code)
         }
 
-        fn forward_auth() -> Self {
+        pub(crate) fn forward_auth() -> Self {
             Self::with_proxies(vec![trusted_proxy_ip()], None)
         }
 
-        fn with_proxies(trusted: Vec<IpAddr>, setup_code: Option<&str>) -> Self {
+        pub(crate) fn with_proxies(trusted: Vec<IpAddr>, setup_code: Option<&str>) -> Self {
             Self::from_state(Auth::with_setup_code(
                 test_db(),
                 trusted,
@@ -823,7 +955,7 @@ mod tests {
             ))
         }
 
-        fn from_state(mut state: Auth) -> Self {
+        pub(crate) fn from_state(mut state: Auth) -> Self {
             let now = Arc::new(Mutex::new(Instant::now()));
             let frozen = Arc::clone(&now);
             state.clock = Arc::new(move || *lock_ignoring_poison(&frozen));
@@ -835,29 +967,29 @@ mod tests {
             }
         }
 
-        fn now(&self) -> Instant {
+        pub(crate) fn now(&self) -> Instant {
             *lock_ignoring_poison(&self.now)
         }
 
-        fn advance(&self, by: Duration) {
+        pub(crate) fn advance(&self, by: Duration) {
             *lock_ignoring_poison(&self.now) += by;
         }
 
-        fn awaiting_setup() -> Self {
+        pub(crate) fn awaiting_setup() -> Self {
             Self::new(Some(SETUP_CODE))
         }
 
-        async fn send(&self, builder: Builder, body: &str) -> Reply {
+        pub(crate) async fn send(&self, builder: Builder, body: &str) -> Reply {
             let request = builder.body(Body::from(body.to_owned())).unwrap();
             let response = self.router.clone().oneshot(request).await.unwrap();
             into_reply(response).await
         }
 
-        fn audit_lines(&self) -> Vec<String> {
+        pub(crate) fn audit_lines(&self) -> Vec<String> {
             self.state.audit.lines()
         }
 
-        fn count(&self, table: &str) -> i64 {
+        pub(crate) fn count(&self, table: &str) -> i64 {
             self.state
                 .lock_db()
                 .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
@@ -866,18 +998,20 @@ mod tests {
                 .unwrap()
         }
 
-        fn user_count(&self) -> i64 {
+        pub(crate) fn user_count(&self) -> i64 {
             self.count("users")
         }
 
-        fn session_count(&self) -> i64 {
+        pub(crate) fn session_count(&self) -> i64 {
             self.count("sessions")
         }
 
-        fn add_user_with_password(&self, username: &str, password: &str) {
+        pub(crate) fn add_user_with_password(&self, username: &str, password: &str) {
             let hash = password::hash(password);
             let conn = self.state.lock_db();
-            let (user, _) = users::find_or_create_passwordless(&conn, username).unwrap();
+            let (user, _) = users::find_or_create_passwordless(&conn, username)
+                .unwrap()
+                .unwrap();
             conn.execute(
                 "UPDATE users SET password_hash = ?1 WHERE id = ?2",
                 rusqlite::params![hash, user.id],
@@ -885,17 +1019,19 @@ mod tests {
             .unwrap();
         }
 
-        fn add_passwordless_user(&self, username: &str) {
+        pub(crate) fn add_passwordless_user(&self, username: &str) {
             users::find_or_create_passwordless(&self.state.lock_db(), username).unwrap();
         }
 
-        fn session_cookie_for(&self, username: &str) -> String {
+        pub(crate) fn session_cookie_for(&self, username: &str) -> String {
             self.session_cookie_with_device(username, "")
         }
 
-        fn session_cookie_with_device(&self, username: &str, device: &str) -> String {
+        pub(crate) fn session_cookie_with_device(&self, username: &str, device: &str) -> String {
             let conn = self.state.lock_db();
-            let (user, _) = users::find_or_create_passwordless(&conn, username).unwrap();
+            let (user, _) = users::find_or_create_passwordless(&conn, username)
+                .unwrap()
+                .unwrap();
             let hash = user.password_hash.unwrap_or_else(|| {
                 conn.execute(
                     "UPDATE users SET password_hash = ?1 WHERE id = ?2",
@@ -916,9 +1052,11 @@ mod tests {
             format!("{SESSION_PREFIX}{token}")
         }
 
-        fn passwordless_session(&self, username: &str) -> String {
+        pub(crate) fn passwordless_session(&self, username: &str) -> String {
             let conn = self.state.lock_db();
-            let (user, _) = users::find_or_create_passwordless(&conn, username).unwrap();
+            let (user, _) = users::find_or_create_passwordless(&conn, username)
+                .unwrap()
+                .unwrap();
             conn.execute(
                 "INSERT INTO sessions (token, public_id, user_id, created_at, last_seen_at) VALUES (?1, ?2, ?3, ?4, ?4)",
                 rusqlite::params![PASSWORDLESS_TOKEN, "passwordless-id", user.id, now()],
@@ -927,7 +1065,7 @@ mod tests {
             format!("{SESSION_PREFIX}{PASSWORDLESS_TOKEN}")
         }
 
-        fn session_details(&self, cookie: &str) -> (String, i64, String) {
+        pub(crate) fn session_details(&self, cookie: &str) -> (String, i64, String) {
             self.state
                 .lock_db()
                 .query_row(
@@ -938,15 +1076,15 @@ mod tests {
                 .unwrap()
         }
 
-        fn public_id_of(&self, cookie: &str) -> String {
+        pub(crate) fn public_id_of(&self, cookie: &str) -> String {
             self.session_details(cookie).0
         }
 
-        fn device_of(&self, cookie: &str) -> String {
+        pub(crate) fn device_of(&self, cookie: &str) -> String {
             self.session_details(cookie).2
         }
 
-        fn holds_session(&self, cookie: &str) -> bool {
+        pub(crate) fn holds_session(&self, cookie: &str) -> bool {
             let held: i64 = self
                 .state
                 .lock_db()
@@ -959,7 +1097,7 @@ mod tests {
             held == 1
         }
 
-        fn expire(&self, cookie: &str) {
+        pub(crate) fn expire(&self, cookie: &str) {
             self.state
                 .lock_db()
                 .execute(
@@ -969,15 +1107,32 @@ mod tests {
                 .unwrap();
         }
 
-        fn end_session_row(&self, cookie: &str) {
+        pub(crate) fn end_session_row(&self, cookie: &str) {
             sessions::delete(&self.state.lock_db(), token_of(cookie)).unwrap();
         }
 
-        fn user_id_of(&self, username: &str) -> i64 {
+        pub(crate) fn set_user_flag(&self, username: &str, assignment: &str) {
+            let sql = format!("UPDATE users SET {assignment} WHERE username = ?1");
+            self.state.lock_db().execute(&sql, [username]).unwrap();
+        }
+
+        pub(crate) fn make_admin(&self, username: &str) {
+            self.set_user_flag(username, "is_admin = 1");
+        }
+
+        pub(crate) fn make_ordinary(&self, username: &str) {
+            self.set_user_flag(username, "is_admin = 0");
+        }
+
+        pub(crate) fn require_password_change(&self, username: &str) {
+            self.set_user_flag(username, "must_change_password = 1");
+        }
+
+        pub(crate) fn user_id_of(&self, username: &str) -> i64 {
             find_user(&self.state, username).unwrap().unwrap().id
         }
 
-        async fn hold_hashing(&self) -> OwnedSemaphorePermit {
+        pub(crate) async fn hold_hashing(&self) -> OwnedSemaphorePermit {
             let permits = self.state.hashing.available_permits() as u32;
             self.state
                 .hashing
@@ -987,34 +1142,34 @@ mod tests {
                 .unwrap()
         }
 
-        fn spawn_send(&self, builder: Builder, body: &str) -> JoinHandle<Reply> {
+        pub(crate) fn spawn_send(&self, builder: Builder, body: &str) -> JoinHandle<Reply> {
             let router = self.router.clone();
             let request = builder.body(Body::from(body.to_owned())).unwrap();
             tokio::spawn(async move { into_reply(router.oneshot(request).await.unwrap()).await })
         }
 
-        fn password_hash_of(&self, username: &str) -> Option<String> {
+        pub(crate) fn password_hash_of(&self, username: &str) -> Option<String> {
             let user = find_user(&self.state, username).unwrap().unwrap();
             user.password_hash
         }
     }
 
-    fn connect_info(peer: &str) -> ConnectInfo<SocketAddr> {
+    pub(crate) fn connect_info(peer: &str) -> ConnectInfo<SocketAddr> {
         ConnectInfo(peer.parse().unwrap())
     }
 
-    fn get_request(uri: &str) -> Builder {
+    pub(crate) fn get_request(uri: &str) -> Builder {
         Request::builder()
             .method("GET")
             .uri(uri)
             .extension(connect_info(OTHER_PEER))
     }
 
-    fn post_request(uri: &str) -> Builder {
+    pub(crate) fn post_request(uri: &str) -> Builder {
         bare_post_request(uri).header("sec-fetch-site", "same-origin")
     }
 
-    fn bare_post_request(uri: &str) -> Builder {
+    pub(crate) fn bare_post_request(uri: &str) -> Builder {
         Request::builder()
             .method("POST")
             .uri(uri)
@@ -1022,44 +1177,49 @@ mod tests {
             .extension(connect_info(OTHER_PEER))
     }
 
-    fn from_trusted_proxy(builder: Builder) -> Builder {
+    pub(crate) fn from_trusted_proxy(builder: Builder) -> Builder {
         builder.extension(connect_info(TRUSTED_PEER))
     }
 
-    fn with_cookie(builder: Builder, cookie: &str) -> Builder {
+    pub(crate) fn with_cookie(builder: Builder, cookie: &str) -> Builder {
         builder.header(COOKIE, cookie)
     }
 
-    fn with_remote_user(builder: Builder, username: &str) -> Builder {
+    pub(crate) fn with_remote_user(builder: Builder, username: &str) -> Builder {
         builder.header("remote-user", username)
     }
 
-    fn with_remote_user_values(builder: Builder, values: &[&[u8]]) -> Builder {
+    pub(crate) fn with_remote_user_values(builder: Builder, values: &[&[u8]]) -> Builder {
         values.iter().fold(builder, |builder, value| {
             builder.header("remote-user", HeaderValue::from_bytes(value).unwrap())
         })
     }
 
-    fn setup_body(username: &str, password: &str, confirmation: &str, code: &str) -> String {
+    pub(crate) fn setup_body(
+        username: &str,
+        password: &str,
+        confirmation: &str,
+        code: &str,
+    ) -> String {
         format!(
             "username={username}&password={password}&password_confirmation={confirmation}&setup_code={code}"
         )
     }
 
-    fn login_body(username: &str, password: &str) -> String {
+    pub(crate) fn login_body(username: &str, password: &str) -> String {
         format!("username={username}&password={password}")
     }
 
-    async fn login_as(app: &TestApp, username: &str, password: &str) -> Reply {
+    pub(crate) async fn login_as(app: &TestApp, username: &str, password: &str) -> Reply {
         app.send(post_request("/login"), &login_body(username, password))
             .await
     }
 
-    async fn submit_setup(app: &TestApp, body: &str) -> Reply {
+    pub(crate) async fn submit_setup(app: &TestApp, body: &str) -> Reply {
         app.send(post_request("/setup"), body).await
     }
 
-    async fn burst(app: &TestApp, count: usize, uri: &str, body: &str) -> Vec<Reply> {
+    pub(crate) async fn burst(app: &TestApp, count: usize, uri: &str, body: &str) -> Vec<Reply> {
         let mut tasks = JoinSet::new();
         for _ in 0..count {
             let router = app.router.clone();
@@ -1073,14 +1233,14 @@ mod tests {
         replies
     }
 
-    fn count_status(replies: &[Reply], status: StatusCode) -> usize {
+    pub(crate) fn count_status(replies: &[Reply], status: StatusCode) -> usize {
         replies
             .iter()
             .filter(|reply| reply.status == status)
             .count()
     }
 
-    fn lock_alice_out(app: &TestApp, failures: u32) {
+    pub(crate) fn lock_alice_out(app: &TestApp, failures: u32) {
         let key = throttle_key("alice");
         let mut at = app.now();
         for failure in 1..=failures {
@@ -1090,32 +1250,32 @@ mod tests {
         }
     }
 
-    fn assert_throttled(reply: &Reply, retry_after: &str) {
+    pub(crate) fn assert_throttled(reply: &Reply, retry_after: &str) {
         assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(reply.header(RETRY_AFTER), Some(retry_after));
         assert!(reply.set_cookie().is_none());
     }
 
-    fn assert_audit(app: &TestApp, expected: &[&str]) {
+    pub(crate) fn assert_audit(app: &TestApp, expected: &[&str]) {
         assert_eq!(app.audit_lines(), expected);
     }
 
-    async fn forward_auth_get(app: &TestApp, uri: &str, username: &str) -> Reply {
+    pub(crate) async fn forward_auth_get(app: &TestApp, uri: &str, username: &str) -> Reply {
         let builder = with_remote_user(from_trusted_proxy(get_request(uri)), username);
         app.send(builder, "").await
     }
 
-    async fn setup_as(app: &TestApp, username: &str) -> Reply {
+    pub(crate) async fn setup_as(app: &TestApp, username: &str) -> Reply {
         let body = setup_body(username, VALID_PASSWORD, VALID_PASSWORD, SETUP_CODE);
         app.send(post_request("/setup"), &body).await
     }
 
-    fn assert_redirect(reply: &Reply, location: &str) {
+    pub(crate) fn assert_redirect(reply: &Reply, location: &str) {
         assert_eq!(reply.status, StatusCode::SEE_OTHER);
         assert_eq!(reply.location(), Some(location));
     }
 
-    fn assert_rejected(reply: &Reply, context: &str) {
+    pub(crate) fn assert_rejected(reply: &Reply, context: &str) {
         assert_eq!(reply.status, StatusCode::FORBIDDEN, "{context}");
         assert!(reply.body.is_empty(), "{context}");
         assert!(
@@ -1158,7 +1318,7 @@ mod tests {
         assert!(reply.body.contains("/logout"));
     }
 
-    fn assert_secured_page(reply: &Reply) {
+    pub(crate) fn assert_secured_page(reply: &Reply) {
         assert_eq!(reply.header(CONTENT_SECURITY_POLICY), Some(PAGE_CSP));
         let link = format!(r#"<link rel="stylesheet" href="{}">"#, ui::style_href());
         assert!(reply.body.contains(&link));
@@ -1421,7 +1581,7 @@ mod tests {
         assert!(home.body.contains("alice"));
     }
 
-    fn without_echo(reply: &Reply, typed: &str) -> String {
+    pub(crate) fn without_echo(reply: &Reply, typed: &str) -> String {
         reply.body.replace(&pages::value_attribute(typed), "")
     }
 
@@ -2262,99 +2422,99 @@ mod tests {
         assert_redirect(&accepted, "/");
     }
 
-    const NEW_PASSWORD: &str = "another-horse-battery-staple";
-    const CHROME_ON_MAC: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-    const FIREFOX_ON_WINDOWS: &str =
+    pub(crate) const NEW_PASSWORD: &str = "another-horse-battery-staple";
+    pub(crate) const CHROME_ON_MAC: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+    pub(crate) const FIREFOX_ON_WINDOWS: &str =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0";
-    const CURL: &str = "curl/8.7.1";
-    const WRONG_CURRENT: &str = "目前的密碼錯誤";
-    const PASSWORD_CHANGE_FAILED: &str =
+    pub(crate) const CURL: &str = "curl/8.7.1";
+    pub(crate) const WRONG_CURRENT: &str = "目前的密碼錯誤";
+    pub(crate) const PASSWORD_CHANGE_FAILED: &str =
         r#"auth event=password_change_failed user="alice" peer=192.0.2.7"#;
-    const PASSWORD_CHANGE_THROTTLED: &str =
+    pub(crate) const PASSWORD_CHANGE_THROTTLED: &str =
         r#"auth event=password_change_throttled user="alice" retry_after=1 peer=192.0.2.7"#;
-    const ACCOUNT_PATHS: [&str; 3] = [
+    pub(crate) const ACCOUNT_PATHS: [&str; 3] = [
         "/account/password",
         "/account/sessions/abc/logout",
         "/account/sessions/logout-others",
     ];
 
-    fn token_of(cookie: &str) -> &str {
+    pub(crate) fn token_of(cookie: &str) -> &str {
         &cookie[SESSION_PREFIX.len()..]
     }
 
-    fn password_change_body(current: &str, new: &str, confirmation: &str) -> String {
+    pub(crate) fn password_change_body(current: &str, new: &str, confirmation: &str) -> String {
         format!(
             "current_password={current}&new_password={new}&new_password_confirmation={confirmation}"
         )
     }
 
-    fn valid_change_body() -> String {
+    pub(crate) fn valid_change_body() -> String {
         password_change_body(VALID_PASSWORD, NEW_PASSWORD, NEW_PASSWORD)
     }
 
-    fn password_changed_line(sessions_ended: usize) -> String {
+    pub(crate) fn password_changed_line(sessions_ended: usize) -> String {
         format!(
             r#"auth event=password_changed user="alice" sessions_ended={sessions_ended} peer=192.0.2.7"#
         )
     }
 
-    fn sessions_ended_line(count: usize) -> String {
+    pub(crate) fn sessions_ended_line(count: usize) -> String {
         format!(r#"auth event=sessions_ended user="alice" count={count} peer=192.0.2.7"#)
     }
 
-    async fn change_password(app: &TestApp, cookie: &str, body: &str) -> Reply {
+    pub(crate) async fn change_password(app: &TestApp, cookie: &str, body: &str) -> Reply {
         let builder = with_cookie(post_request("/account/password"), cookie);
         app.send(builder, body).await
     }
 
-    async fn show_account(app: &TestApp, cookie: &str, uri: &str) -> Reply {
+    pub(crate) async fn show_account(app: &TestApp, cookie: &str, uri: &str) -> Reply {
         app.send(with_cookie(get_request(uri), cookie), "").await
     }
 
-    async fn end_device(app: &TestApp, cookie: &str, public_id: &str) -> Reply {
+    pub(crate) async fn end_device(app: &TestApp, cookie: &str, public_id: &str) -> Reply {
         let uri = format!("/account/sessions/{public_id}/logout");
         app.send(with_cookie(post_request(&uri), cookie), "").await
     }
 
-    async fn end_other_devices(app: &TestApp, cookie: &str) -> Reply {
+    pub(crate) async fn end_other_devices(app: &TestApp, cookie: &str) -> Reply {
         let builder = with_cookie(post_request("/account/sessions/logout-others"), cookie);
         app.send(builder, "").await
     }
 
-    async fn is_signed_in(app: &TestApp, cookie: &str) -> bool {
+    pub(crate) async fn is_signed_in(app: &TestApp, cookie: &str) -> bool {
         show_account(app, cookie, "/account").await.status == StatusCode::OK
     }
 
-    async fn is_signed_out(app: &TestApp, cookie: &str) -> bool {
+    pub(crate) async fn is_signed_out(app: &TestApp, cookie: &str) -> bool {
         let reply = show_account(app, cookie, "/account").await;
         reply.status == StatusCode::SEE_OTHER && reply.location() == Some("/login")
     }
 
-    async fn let_requests_run() {
+    pub(crate) async fn let_requests_run() {
         for _ in 0..32 {
             tokio::task::yield_now().await;
         }
     }
 
-    fn assert_account_response(reply: &Reply) {
+    pub(crate) fn assert_account_response(reply: &Reply) {
         assert_eq!(reply.header(CONTENT_SECURITY_POLICY), Some(ui::PAGE_CSP));
         assert_eq!(reply.header(CACHE_CONTROL), Some("no-store"));
         ui::assert_contract(&reply.body);
     }
 
-    fn assert_alert(reply: &Reply, message: &str) {
+    pub(crate) fn assert_alert(reply: &Reply, message: &str) {
         let alert = format!(r#"<p role="alert">{message}</p>"#);
         assert!(reply.body.contains(&alert), "{message}");
     }
 
-    fn assert_audited(app: &TestApp, line: &str) {
+    pub(crate) fn assert_audited(app: &TestApp, line: &str) {
         assert!(
             app.audit_lines().iter().any(|logged| logged == line),
             "{line}"
         );
     }
 
-    fn assert_audit_has_no_secrets(app: &TestApp, secrets: &[&str]) {
+    pub(crate) fn assert_audit_has_no_secrets(app: &TestApp, secrets: &[&str]) {
         for line in app.audit_lines() {
             for secret in secrets {
                 assert!(!line.contains(secret), "{line}");
@@ -2362,13 +2522,13 @@ mod tests {
         }
     }
 
-    fn app_with_alice() -> TestApp {
+    pub(crate) fn app_with_alice() -> TestApp {
         let app = TestApp::new(None);
         app.add_user_with_password("alice", VALID_PASSWORD);
         app
     }
 
-    fn finish_login(app: &TestApp, key: u64, user: &User) -> Response {
+    pub(crate) fn finish_login(app: &TestApp, key: u64, user: &User) -> Response {
         let attempt = LoginAttempt {
             username: &user.username,
             peer: OTHER_PEER.parse::<SocketAddr>().unwrap().ip(),
@@ -3100,5 +3260,657 @@ mod tests {
         let reply = setup_as(&app, "alice").await;
         assert_redirect(&reply, "/");
         assert_eq!(app.device_of(&reply.session_cookie()), "");
+    }
+
+    const TEMP_PASSWORD: &str = "k7q2xmd4ra5tw3hp";
+    const TEMP_REJECTED: &str = "臨時密碼已失效，請 admin 重新產生。";
+    const SET_PASSWORD_PATH: &str = "/account/set-password";
+    const HOUR: i64 = 3_600;
+
+    impl TestApp {
+        fn add_temp_user(&self, username: &str, expires_at: Option<i64>) {
+            let hash = password::hash(TEMP_PASSWORD);
+            self.state
+                .lock_db()
+                .execute(
+                    "INSERT INTO users (username, password_hash, must_change_password, temp_password_expires_at) VALUES (?1, ?2, 1, ?3)",
+                    rusqlite::params![username, hash, expires_at],
+                )
+                .unwrap();
+        }
+
+        fn disable_user(&self, username: &str) {
+            self.state
+                .lock_db()
+                .execute(
+                    "UPDATE users SET disabled_at = ?2 WHERE username = ?1",
+                    rusqlite::params![username, now()],
+                )
+                .unwrap();
+        }
+
+        fn enable_user(&self, username: &str) {
+            self.state
+                .lock_db()
+                .execute(
+                    "UPDATE users SET disabled_at = NULL WHERE username = ?1",
+                    [username],
+                )
+                .unwrap();
+        }
+
+        fn user_named(&self, username: &str) -> User {
+            find_user(&self.state, username).unwrap().unwrap()
+        }
+    }
+
+    fn app_with_temp_bob(expires_in: i64) -> TestApp {
+        let app = TestApp::new(None);
+        app.add_user_with_password("alice", VALID_PASSWORD);
+        app.add_temp_user("bob", Some(now() + expires_in));
+        app
+    }
+
+    fn app_with_alice_bob_and_carol() -> TestApp {
+        let app = TestApp::new(None);
+        for username in ["alice", "bob", "carol"] {
+            app.add_user_with_password(username, VALID_PASSWORD);
+        }
+        app
+    }
+
+    fn route_request(method: &str, uri: &str) -> Builder {
+        if method == "GET" {
+            return get_request(uri);
+        }
+        post_request(uri)
+    }
+
+    fn password_change_required_line(method: &str, path: &str) -> String {
+        format!(
+            r#"auth event=access_denied reason=password_change_required method="{method}" path="{path}" peer=192.0.2.7"#
+        )
+    }
+
+    fn set_password_body(new: &str, confirmation: &str) -> String {
+        format!("new_password={new}&new_password_confirmation={confirmation}")
+    }
+
+    async fn set_password(app: &TestApp, cookie: &str, body: &str) -> Reply {
+        let builder = with_cookie(post_request(SET_PASSWORD_PATH), cookie);
+        app.send(builder, body).await
+    }
+
+    async fn signed_in_with_temp(app: &TestApp) -> String {
+        let reply = login_as(app, "bob", TEMP_PASSWORD).await;
+        assert_redirect(&reply, "/");
+        reply.session_cookie()
+    }
+
+    async fn verified_user(app: &TestApp, username: &str, password: &str) -> User {
+        let user = app.user_named(username);
+        let outcome = authenticate(&app.state, Some(user), password.to_owned())
+            .await
+            .ok()
+            .expect("hashing work failed");
+        let Outcome::Succeeded(verified) = outcome else {
+            panic!("the password was refused");
+        };
+        verified
+    }
+
+    fn assert_login_failed_page(reply: &Reply) {
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+        assert!(reply.body.contains(LOGIN_FAILED));
+        assert!(reply.set_cookie().is_none());
+        assert_secured_page(reply);
+    }
+
+    fn assert_temp_rejected_page(reply: &Reply) {
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+        assert_alert(reply, TEMP_REJECTED);
+        assert!(!reply.body.contains(LOGIN_FAILED));
+        assert!(reply.set_cookie().is_none());
+        assert_secured_page(reply);
+    }
+
+    fn assert_audit_starts_with(app: &TestApp, prefix: &str) {
+        let found = app
+            .audit_lines()
+            .iter()
+            .any(|line| line.starts_with(prefix));
+        assert!(found, "{prefix}");
+    }
+
+    #[tokio::test]
+    async fn a_temp_password_signs_in_and_the_session_is_then_asked_for_a_new_password() {
+        let app = app_with_temp_bob(HOUR);
+        let cookie = signed_in_with_temp(&app).await;
+        assert_eq!(app.session_count(), 1);
+        let home = app.send(with_cookie(get_request("/"), &cookie), "").await;
+        assert_redirect(&home, SET_PASSWORD_PATH);
+        assert!(home.set_cookie().is_none());
+        assert_audited(&app, &password_change_required_line("GET", "/"));
+    }
+
+    #[tokio::test]
+    async fn a_forced_change_session_is_sent_to_set_password_from_every_signed_in_route() {
+        let app = app_with_temp_bob(HOUR);
+        let cookie = signed_in_with_temp(&app).await;
+        let before = app.password_hash_of("bob");
+        let routes = [
+            ("GET", "/"),
+            ("GET", "/account"),
+            ("POST", "/account/password"),
+            ("POST", "/account/sessions/abc/logout"),
+            ("POST", "/account/sessions/logout-others"),
+        ];
+        for (method, uri) in routes {
+            let builder = with_cookie(route_request(method, uri), &cookie);
+            let reply = app.send(builder, &valid_change_body()).await;
+            assert_redirect(&reply, SET_PASSWORD_PATH);
+            assert_audited(&app, &password_change_required_line(method, uri));
+        }
+        assert_eq!(app.password_hash_of("bob"), before);
+        assert_eq!(app.session_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_forced_change_session_can_still_log_out() {
+        let app = app_with_temp_bob(HOUR);
+        let cookie = signed_in_with_temp(&app).await;
+        let builder = with_cookie(post_request("/logout"), &cookie);
+        let reply = app.send(builder, "").await;
+        assert_redirect(&reply, "/login");
+        assert_eq!(app.session_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_temp_password_works_once() {
+        let app = app_with_temp_bob(HOUR);
+        signed_in_with_temp(&app).await;
+        let second = login_as(&app, "bob", TEMP_PASSWORD).await;
+        assert_temp_rejected_page(&second);
+        assert_eq!(app.session_count(), 1);
+        assert_audit_starts_with(
+            &app,
+            r#"auth event=temp_password_rejected user="bob" reason=used peer=192.0.2.7"#,
+        );
+        assert_eq!(app.user_named("bob").temp_password_expires_at, None);
+    }
+
+    #[tokio::test]
+    async fn a_rejected_temp_password_still_costs_a_login_attempt() {
+        let app = app_with_temp_bob(HOUR);
+        signed_in_with_temp(&app).await;
+        let second = login_as(&app, "bob", TEMP_PASSWORD).await;
+        assert_eq!(second.status, StatusCode::UNAUTHORIZED);
+        let third = login_as(&app, "bob", TEMP_PASSWORD).await;
+        assert_throttled(&third, "1");
+    }
+
+    #[tokio::test]
+    async fn an_expired_temp_password_is_rejected_with_the_same_text() {
+        let app = app_with_temp_bob(-HOUR);
+        let reply = login_as(&app, "bob", TEMP_PASSWORD).await;
+        assert_temp_rejected_page(&reply);
+        assert_eq!(app.session_count(), 0);
+        assert_audit_starts_with(
+            &app,
+            r#"auth event=temp_password_rejected user="bob" reason=expired peer=192.0.2.7"#,
+        );
+    }
+
+    #[tokio::test]
+    async fn a_wrong_password_for_a_temp_user_is_an_ordinary_login_failure() {
+        let app = app_with_temp_bob(HOUR);
+        let reply = login_as(&app, "bob", "wrong-password").await;
+        assert_login_failed_page(&reply);
+        assert_audit(
+            &app,
+            &[r#"auth event=login_failed user="bob" known=true peer=192.0.2.7"#],
+        );
+        assert!(app.user_named("bob").temp_password_expires_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_wrong_password_for_a_user_with_a_used_temp_does_not_reveal_the_temp() {
+        let app = TestApp::new(None);
+        app.add_user_with_password("alice", VALID_PASSWORD);
+        app.add_temp_user("bob", None);
+        let reply = login_as(&app, "bob", "wrong-password").await;
+        assert_login_failed_page(&reply);
+    }
+
+    #[tokio::test]
+    async fn two_logins_verified_before_either_consumes_the_temp_sign_in_once() {
+        let app = app_with_temp_bob(HOUR);
+        let key = throttle_key("bob");
+        let first = verified_user(&app, "bob", TEMP_PASSWORD).await;
+        let second = verified_user(&app, "bob", TEMP_PASSWORD).await;
+        let signed_in = into_reply(finish_login(&app, key, &first)).await;
+        let rejected = into_reply(finish_login(&app, key, &second)).await;
+        assert_redirect(&signed_in, "/");
+        signed_in.session_cookie();
+        assert_temp_rejected_page(&rejected);
+        assert_eq!(app.session_count(), 1);
+        assert_audit_starts_with(
+            &app,
+            r#"auth event=temp_password_rejected user="bob" reason="#,
+        );
+    }
+
+    #[tokio::test]
+    async fn a_temp_password_reset_while_the_password_is_checked_leaves_no_session() {
+        let app = app_with_temp_bob(HOUR);
+        let admin = app.user_id_of("alice");
+        let target = app.user_id_of("bob");
+        let held = app.hold_hashing().await;
+        let pending = app.spawn_send(post_request("/login"), &login_body("bob", TEMP_PASSWORD));
+        let_requests_run().await;
+        assert!(!pending.is_finished());
+        let reset = users::AdminWrite {
+            actor: admin,
+            target,
+            forward_auth: false,
+        };
+        let reissued = users::TempPassword {
+            hash: password::hash("another-temp-password"),
+            expires_at: now() + HOUR,
+        };
+        let issued = users::issue_temp_password(&app.state.lock_db(), &reset, &reissued);
+        assert!(issued.unwrap().is_some());
+        drop(held);
+        let reply = pending.await.unwrap();
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+        assert!(reply.set_cookie().is_none());
+        assert_eq!(app.session_count(), 0);
+        let retry = login_as(&app, "bob", "another-temp-password").await;
+        assert_throttled(&retry, "1");
+    }
+
+    #[tokio::test]
+    async fn a_forward_auth_user_with_a_pending_forced_change_is_not_gated() {
+        let app = TestApp::forward_auth();
+        forward_auth_get(&app, "/", "alice").await;
+        app.require_password_change("alice");
+        let reply = forward_auth_get(&app, "/", "alice").await;
+        assert_eq!(reply.status, StatusCode::OK);
+        assert!(reply.body.contains("alice"));
+    }
+
+    #[tokio::test]
+    async fn the_set_password_form_is_shown_to_a_forced_change_session() {
+        let app = app_with_temp_bob(HOUR);
+        let cookie = signed_in_with_temp(&app).await;
+        let builder = with_cookie(get_request(SET_PASSWORD_PATH), &cookie);
+        let reply = app.send(builder, "").await;
+        assert_eq!(reply.status, StatusCode::OK);
+        assert_account_response(&reply);
+        assert!(reply.body.contains(r#"<h1>設定新密碼</h1>"#));
+        assert!(
+            reply
+                .body
+                .contains(r#"<form method="post" action="/account/set-password">"#)
+        );
+        assert!(reply.body.contains(crate::logout_form(true)));
+    }
+
+    #[tokio::test]
+    async fn a_session_without_a_forced_change_is_sent_from_set_password_to_the_account_page() {
+        let app = app_with_alice();
+        let cookie = app.session_cookie_for("alice");
+        let before = app.password_hash_of("alice");
+        let page = with_cookie(get_request(SET_PASSWORD_PATH), &cookie);
+        assert_redirect(&app.send(page, "").await, "/account");
+        let body = set_password_body(NEW_PASSWORD, NEW_PASSWORD);
+        let reply = set_password(&app, &cookie, &body).await;
+        assert_redirect(&reply, "/account");
+        assert_eq!(app.password_hash_of("alice"), before);
+    }
+
+    #[tokio::test]
+    async fn a_signed_out_visitor_is_sent_to_login_from_set_password() {
+        let app = app_with_temp_bob(HOUR);
+        let page = app.send(get_request(SET_PASSWORD_PATH), "").await;
+        assert_redirect(&page, "/login");
+        let body = set_password_body(NEW_PASSWORD, NEW_PASSWORD);
+        let reply = app.send(post_request(SET_PASSWORD_PATH), &body).await;
+        assert_redirect(&reply, "/login");
+        assert!(reply.set_cookie().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_mismatched_confirmation_is_rejected_and_the_forced_change_stays() {
+        let app = app_with_temp_bob(HOUR);
+        let cookie = signed_in_with_temp(&app).await;
+        let before = app.password_hash_of("bob");
+        let body = set_password_body(NEW_PASSWORD, "something-else-entirely");
+        let reply = set_password(&app, &cookie, &body).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+        assert_alert(&reply, "兩次輸入的新密碼不一致");
+        assert_account_response(&reply);
+        assert!(reply.set_cookie().is_none());
+        assert_eq!(app.password_hash_of("bob"), before);
+        assert!(app.user_named("bob").must_change_password);
+    }
+
+    #[tokio::test]
+    async fn a_weak_new_password_names_the_broken_rule_and_changes_nothing() {
+        let app = app_with_temp_bob(HOUR);
+        let cookie = signed_in_with_temp(&app).await;
+        let before = app.password_hash_of("bob");
+        let attempts = [
+            ("short", PasswordProblem::TooShort),
+            ("password", PasswordProblem::Common),
+            ("bob-horse-battery", PasswordProblem::ContainsUsername),
+        ];
+        for (new, problem) in attempts {
+            let reply = set_password(&app, &cookie, &set_password_body(new, new)).await;
+            assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{new}");
+            assert_alert(&reply, problem.message());
+            assert_account_response(&reply);
+        }
+        assert_eq!(app.password_hash_of("bob"), before);
+        assert!(app.user_named("bob").must_change_password);
+    }
+
+    #[tokio::test]
+    async fn a_new_password_equal_to_the_temp_password_is_rejected() {
+        let app = app_with_temp_bob(HOUR);
+        let cookie = signed_in_with_temp(&app).await;
+        let before = app.password_hash_of("bob");
+        let body = set_password_body(TEMP_PASSWORD, TEMP_PASSWORD);
+        let reply = set_password(&app, &cookie, &body).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+        assert_alert(&reply, "新密碼不能和臨時密碼相同");
+        assert_account_response(&reply);
+        assert_eq!(app.password_hash_of("bob"), before);
+        assert!(app.user_named("bob").must_change_password);
+    }
+
+    #[tokio::test]
+    async fn the_set_password_form_is_not_throttled_and_costs_no_login_attempt() {
+        let app = app_with_temp_bob(HOUR);
+        let cookie = signed_in_with_temp(&app).await;
+        let body = set_password_body(TEMP_PASSWORD, TEMP_PASSWORD);
+        for _ in 0..3 {
+            let reply = set_password(&app, &cookie, &body).await;
+            assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+        }
+        let login = login_as(&app, "bob", "wrong-password").await;
+        assert_eq!(login.status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn setting_a_new_password_rotates_the_cookie_clears_the_forced_change_and_retires_the_temp()
+     {
+        let app = app_with_temp_bob(HOUR);
+        let cookie = signed_in_with_temp(&app).await;
+        let body = set_password_body(NEW_PASSWORD, NEW_PASSWORD);
+        let reply = set_password(&app, &cookie, &body).await;
+        assert_redirect(&reply, "/");
+        let fresh = reply.session_cookie();
+        assert_ne!(fresh, cookie);
+        assert!(is_signed_out(&app, &cookie).await);
+        let home = app.send(with_cookie(get_request("/"), &fresh), "").await;
+        assert_eq!(home.status, StatusCode::OK);
+        assert!(home.body.contains("bob"));
+        let bob = app.user_named("bob");
+        assert!(!bob.must_change_password);
+        assert_eq!(bob.temp_password_expires_at, None);
+        let line = r#"auth event=password_changed user="bob" sessions_ended=0 peer=192.0.2.7"#;
+        assert_audited(&app, line);
+        assert_audit_has_no_secrets(&app, &[NEW_PASSWORD, TEMP_PASSWORD]);
+    }
+
+    #[tokio::test]
+    async fn after_setting_a_new_password_only_the_new_password_logs_in() {
+        let app = app_with_temp_bob(HOUR);
+        let cookie = signed_in_with_temp(&app).await;
+        set_password(
+            &app,
+            &cookie,
+            &set_password_body(NEW_PASSWORD, NEW_PASSWORD),
+        )
+        .await;
+        let with_new = login_as(&app, "bob", NEW_PASSWORD).await;
+        assert_redirect(&with_new, "/");
+        let with_temp = login_as(&app, "bob", TEMP_PASSWORD).await;
+        assert_login_failed_page(&with_temp);
+    }
+
+    #[tokio::test]
+    async fn setting_a_new_password_signs_out_the_other_devices() {
+        let app = app_with_temp_bob(HOUR);
+        let cookie = signed_in_with_temp(&app).await;
+        let tablet = app.session_cookie_for("bob");
+        let body = set_password_body(NEW_PASSWORD, NEW_PASSWORD);
+        let reply = set_password(&app, &cookie, &body).await;
+        assert_redirect(&reply, "/");
+        assert!(!app.holds_session(&tablet));
+        let line = r#"auth event=password_changed user="bob" sessions_ended=1 peer=192.0.2.7"#;
+        assert_audited(&app, line);
+    }
+
+    #[tokio::test]
+    async fn a_cross_site_set_password_post_is_forbidden_without_side_effects() {
+        let app = app_with_temp_bob(HOUR);
+        let cookie = signed_in_with_temp(&app).await;
+        let before = app.password_hash_of("bob");
+        for site in ["cross-site", "same-site", ""] {
+            let builder = bare_post_request(SET_PASSWORD_PATH).header("sec-fetch-site", site);
+            let body = set_password_body(NEW_PASSWORD, NEW_PASSWORD);
+            let reply = app.send(with_cookie(builder, &cookie), &body).await;
+            assert_eq!(reply.status, StatusCode::FORBIDDEN, "{site:?}");
+        }
+        assert_eq!(app.password_hash_of("bob"), before);
+        assert!(app.user_named("bob").must_change_password);
+    }
+
+    #[tokio::test]
+    async fn forward_auth_mounts_no_set_password_route() {
+        let app = TestApp::forward_auth();
+        let page = forward_auth_get(&app, SET_PASSWORD_PATH, "alice").await;
+        assert_eq!(page.status, StatusCode::NOT_FOUND);
+        let builder =
+            with_remote_user(from_trusted_proxy(post_request(SET_PASSWORD_PATH)), "alice");
+        let reply = app
+            .send(builder, &set_password_body(NEW_PASSWORD, NEW_PASSWORD))
+            .await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn a_disabled_user_with_the_right_password_sees_the_wrong_password_page() {
+        let app = app_with_alice_bob_and_carol();
+        app.disable_user("bob");
+        let refused = login_as(&app, "bob", VALID_PASSWORD).await;
+        let wrong = login_as(&app, "carol", "wrong-password").await;
+        assert_login_failed_page(&refused);
+        assert!(refused.header(RETRY_AFTER).is_none());
+        assert_eq!(refused.status, wrong.status);
+        assert_eq!(without_echo(&refused, "bob"), without_echo(&wrong, "carol"));
+        assert_eq!(app.session_count(), 0);
+        assert_audit(
+            &app,
+            &[
+                r#"auth event=login_refused user="bob" reason=disabled peer=192.0.2.7"#,
+                r#"auth event=login_failed user="carol" known=true peer=192.0.2.7"#,
+            ],
+        );
+    }
+
+    #[tokio::test]
+    async fn the_next_attempt_of_a_refused_disabled_user_is_throttled_like_a_wrong_password() {
+        let app = app_with_alice_bob_and_carol();
+        app.disable_user("bob");
+        login_as(&app, "bob", VALID_PASSWORD).await;
+        let again = login_as(&app, "bob", VALID_PASSWORD).await;
+        assert_throttled(&again, "1");
+        assert_eq!(app.session_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_disabled_user_with_a_wrong_password_is_an_ordinary_login_failure() {
+        let app = app_with_alice_bob_and_carol();
+        app.disable_user("bob");
+        let reply = login_as(&app, "bob", "wrong-password").await;
+        assert_login_failed_page(&reply);
+        assert_audit(
+            &app,
+            &[r#"auth event=login_failed user="bob" known=true peer=192.0.2.7"#],
+        );
+    }
+
+    #[tokio::test]
+    async fn a_disabled_users_temp_password_gets_the_wrong_password_page_and_is_not_consumed() {
+        let app = app_with_temp_bob(HOUR);
+        app.disable_user("bob");
+        let expires_at = app.user_named("bob").temp_password_expires_at;
+        assert!(expires_at.is_some());
+        let reply = login_as(&app, "bob", TEMP_PASSWORD).await;
+        assert_login_failed_page(&reply);
+        assert_eq!(app.session_count(), 0);
+        assert_eq!(app.user_named("bob").temp_password_expires_at, expires_at);
+        assert_audit(
+            &app,
+            &[r#"auth event=login_refused user="bob" reason=disabled peer=192.0.2.7"#],
+        );
+    }
+
+    #[tokio::test]
+    async fn an_enabled_user_logs_in_again() {
+        let app = app_with_alice_bob_and_carol();
+        app.disable_user("bob");
+        app.enable_user("bob");
+        let reply = login_as(&app, "bob", VALID_PASSWORD).await;
+        assert_redirect(&reply, "/");
+    }
+
+    #[tokio::test]
+    async fn a_user_disabled_while_the_password_is_checked_gets_no_session() {
+        let app = app_with_alice_bob_and_carol();
+        let held = app.hold_hashing().await;
+        let pending = app.spawn_send(post_request("/login"), &login_body("bob", VALID_PASSWORD));
+        let_requests_run().await;
+        assert!(!pending.is_finished());
+        app.disable_user("bob");
+        drop(held);
+        let reply = pending.await.unwrap();
+        assert_login_failed_page(&reply);
+        assert_eq!(app.session_count(), 0);
+        let retry = login_as(&app, "bob", VALID_PASSWORD).await;
+        assert_throttled(&retry, "1");
+    }
+
+    #[tokio::test]
+    async fn a_login_verified_before_the_user_was_disabled_gets_no_session() {
+        let app = app_with_alice_bob_and_carol();
+        let key = throttle_key("bob");
+        let verified = verified_user(&app, "bob", VALID_PASSWORD).await;
+        app.disable_user("bob");
+        let reply = into_reply(finish_login(&app, key, &verified)).await;
+        assert_login_failed_page(&reply);
+        assert_eq!(app.session_count(), 0);
+        assert_audit(
+            &app,
+            &[r#"auth event=login_failed user="bob" known=true peer=192.0.2.7"#],
+        );
+    }
+
+    #[tokio::test]
+    async fn the_old_cookie_of_a_disabled_user_is_signed_out() {
+        let app = app_with_alice_bob_and_carol();
+        let cookie = app.session_cookie_for("bob");
+        assert!(is_signed_in(&app, &cookie).await);
+        app.disable_user("bob");
+        assert!(is_signed_out(&app, &cookie).await);
+        let home = app.send(with_cookie(get_request("/"), &cookie), "").await;
+        assert_redirect(&home, "/login");
+    }
+
+    async fn forward_auth_app_with_alice_and_bob() -> TestApp {
+        let app = TestApp::forward_auth();
+        forward_auth_get(&app, "/", "alice").await;
+        forward_auth_get(&app, "/", "bob").await;
+        app
+    }
+
+    #[tokio::test]
+    async fn a_disabled_forward_auth_user_is_shown_the_disabled_page() {
+        let app = forward_auth_app_with_alice_and_bob().await;
+        app.disable_user("bob");
+        let reply = forward_auth_get(&app, "/", "bob").await;
+        assert_eq!(reply.status, StatusCode::FORBIDDEN);
+        assert_eq!(reply.header(CONTENT_SECURITY_POLICY), Some(ui::PAGE_CSP));
+        ui::assert_contract(&reply.body);
+        let message = r#"<h1>帳號已停用</h1><p>你的帳號已被 admin 停用，不能使用這個 app。</p><p class="meta">需要恢復時，請聯絡 admin。</p>"#;
+        assert!(reply.body.contains(message));
+        assert!(reply.set_cookie().is_none());
+        assert_eq!(app.user_count(), 2);
+        let line =
+            r#"auth event=access_denied reason=disabled_user method="GET" path="/" peer=10.0.0.1"#;
+        assert_audited(&app, line);
+    }
+
+    #[tokio::test]
+    async fn a_re_enabled_forward_auth_user_passes_again() {
+        let app = forward_auth_app_with_alice_and_bob().await;
+        app.disable_user("bob");
+        assert_eq!(
+            forward_auth_get(&app, "/", "bob").await.status,
+            StatusCode::FORBIDDEN
+        );
+        app.enable_user("bob");
+        let reply = forward_auth_get(&app, "/", "bob").await;
+        assert_eq!(reply.status, StatusCode::OK);
+        assert!(reply.body.contains("bob"));
+    }
+
+    #[tokio::test]
+    async fn an_untrusted_peer_naming_a_disabled_user_gets_no_disabled_page() {
+        let app = forward_auth_app_with_alice_and_bob().await;
+        app.disable_user("bob");
+        let builder = with_remote_user(get_request("/"), "bob");
+        let reply = app.send(builder, "").await;
+        assert_rejected(&reply, "untrusted peer");
+        assert_audited(
+            &app,
+            r#"auth event=access_denied reason=untrusted_peer method="GET" path="/" peer=192.0.2.7"#,
+        );
+    }
+
+    #[tokio::test]
+    async fn a_forward_auth_name_that_differs_only_in_case_from_a_disabled_user_gets_an_empty_403()
+    {
+        let app = forward_auth_app_with_alice_and_bob().await;
+        app.disable_user("bob");
+        let reply = forward_auth_get(&app, "/", "Bob").await;
+        assert_rejected(&reply, "Bob");
+        assert_eq!(app.user_count(), 2);
+        let line = r#"auth event=access_denied reason=username_case_conflict method="GET" path="/" peer=10.0.0.1"#;
+        assert_audited(&app, line);
+    }
+
+    #[tokio::test]
+    async fn a_forward_auth_name_that_differs_only_in_case_from_an_enabled_user_gets_an_empty_403()
+    {
+        let app = forward_auth_app_with_alice_and_bob().await;
+        for variant in ["Alice", "ALICE"] {
+            let reply = forward_auth_get(&app, "/", variant).await;
+            assert_rejected(&reply, variant);
+        }
+        assert_eq!(app.user_count(), 2);
+        let line = r#"auth event=access_denied reason=username_case_conflict method="GET" path="/" peer=10.0.0.1"#;
+        assert_audited(&app, line);
+    }
+
+    #[tokio::test]
+    async fn a_forward_auth_name_matching_an_existing_user_exactly_still_passes() {
+        let app = forward_auth_app_with_alice_and_bob().await;
+        let reply = forward_auth_get(&app, "/", "alice").await;
+        assert_eq!(reply.status, StatusCode::OK);
+        assert_eq!(app.user_count(), 2);
     }
 }

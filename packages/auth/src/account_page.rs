@@ -1,6 +1,6 @@
-use crate::PageShell;
 use crate::pages::{error_paragraph, labeled_input};
 use crate::sessions::DeviceSession;
+use crate::{PageShell, Viewer};
 use axum::response::Html;
 use ui::{escape, time_element};
 
@@ -44,6 +44,7 @@ impl Done {
 
 pub(crate) struct AccountView<'a> {
     pub shell: PageShell,
+    pub viewer: Viewer,
     pub alert: Option<&'a str>,
     pub status: Option<Done>,
     pub devices: &'a [DeviceSession],
@@ -56,7 +57,7 @@ pub(crate) fn account_page(view: &AccountView) -> Html<String> {
         password = password_section(view.alert),
         devices = devices_section(view.devices),
     );
-    (view.shell)(TITLE, ACCOUNT_PATH, true, &body)
+    (view.shell)(TITLE, ACCOUNT_PATH, view.viewer, &body)
 }
 
 fn status_paragraph(status: Option<Done>) -> String {
@@ -153,13 +154,13 @@ mod tests {
     ];
     const ALLOWED_CLASSES: [&str; 4] = ["split", "list", "meta", "visually-hidden"];
 
-    fn test_shell(title: &str, current: &str, can_log_out: bool, body: &str) -> Html<String> {
+    fn test_shell(title: &str, current: &str, viewer: Viewer, body: &str) -> Html<String> {
         let links = [("/account", "帳號")];
         let header = ui::header(&ui::Header {
             app: "test-app",
             links: &links,
             current,
-            logout: crate::logout_form(can_log_out),
+            logout: crate::logout_form(viewer.can_log_out),
         });
         ui::page(title, &header, body)
     }
@@ -196,6 +197,10 @@ mod tests {
     fn view(devices: &[DeviceSession]) -> AccountView<'_> {
         AccountView {
             shell: test_shell,
+            viewer: Viewer {
+                can_log_out: true,
+                is_admin: false,
+            },
             alert: None,
             status: None,
             devices,

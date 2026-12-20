@@ -2,6 +2,7 @@ use crate::html::{self, feed_display_name, site_icon};
 use crate::pages::articles::{ItemView, NO_ARTICLES, article_item};
 use crate::store::articles::{Cursor, FeedArticle};
 use crate::store::sites::Site;
+use auth::Viewer;
 use axum::response::Html;
 use ui::{escape, icon_label};
 
@@ -11,7 +12,7 @@ pub struct SitePage {
     pub older: Option<Cursor>,
 }
 
-pub fn site_page(can_log_out: bool, page: &SitePage) -> Html<String> {
+pub fn site_page(viewer: Viewer, page: &SitePage) -> Html<String> {
     let name = feed_display_name(&page.site.title, &page.site.url);
     let icon = site_icon(page.site.id, page.site.icon_version, &name);
     let site_url = escape(&page.site.site_url);
@@ -26,7 +27,7 @@ pub fn site_page(can_log_out: bool, page: &SitePage) -> Html<String> {
         r#"<h1>{}</h1><p class="meta"><a href="{site_url}" rel="noopener noreferrer">網站</a> · <a href="/subscriptions#feed-{feed_id}">管理訂閱</a></p>{articles}{older}"#,
         icon_label(&icon, &name),
     );
-    html::page(&name, "", can_log_out, &body)
+    html::page(&name, "", viewer, &body)
 }
 
 fn article_list(articles: &[FeedArticle]) -> String {
@@ -57,6 +58,15 @@ fn older_link(feed_id: i64, cursor: &Cursor) -> String {
 mod tests {
     use super::*;
 
+    const SIGNED_IN: Viewer = Viewer {
+        can_log_out: true,
+        is_admin: false,
+    };
+    const SIGNED_OUT: Viewer = Viewer {
+        can_log_out: false,
+        is_admin: false,
+    };
+
     fn site(title: &str) -> Site {
         Site {
             id: 3,
@@ -84,21 +94,21 @@ mod tests {
         }
     }
 
-    fn render(can_log_out: bool, page: &SitePage) -> String {
-        let html = site_page(can_log_out, page).0;
+    fn render(viewer: Viewer, page: &SitePage) -> String {
+        let html = site_page(viewer, page).0;
         ui::assert_contract(&html);
         html
     }
 
     #[test]
     fn site_page_marks_no_link_as_current() {
-        let html = render(true, &page("Feed", Vec::new(), None));
+        let html = render(SIGNED_IN, &page("Feed", Vec::new(), None));
         assert!(!html.contains("aria-current"));
     }
 
     #[test]
     fn header_shows_icon_and_name_then_site_and_manage_links() {
-        let html = render(true, &page("小明的技術筆記", Vec::new(), None));
+        let html = render(SIGNED_IN, &page("小明的技術筆記", Vec::new(), None));
         assert!(html.contains(
             r#"<h1><span><span class="icon" aria-hidden="true">小</span><span>小明的技術筆記</span></span></h1>"#
         ));
@@ -110,13 +120,13 @@ mod tests {
     fn header_uses_the_stored_favicon_when_there_is_one() {
         let mut with_icon = page("Feed", Vec::new(), None);
         with_icon.site.icon_version = Some(7);
-        let html = render(false, &with_icon);
+        let html = render(SIGNED_OUT, &with_icon);
         assert!(html.contains(r#"<h1><span><img class="icon" src="/favicons/3?v=7""#));
     }
 
     #[test]
     fn untitled_site_is_named_by_its_feed_url() {
-        let html = render(false, &page("  ", Vec::new(), None));
+        let html = render(SIGNED_OUT, &page("  ", Vec::new(), None));
         assert!(html.contains("<span>https://example.com/feed.xml</span></span></h1>"));
     }
 
@@ -124,7 +134,7 @@ mod tests {
     fn ampersands_in_a_site_named_by_its_url_are_escaped_exactly_once() {
         let mut ampersand = page("  ", Vec::new(), None);
         ampersand.site.url = "https://example.com/feed?a=1&b=2".into();
-        let html = render(false, &ampersand);
+        let html = render(SIGNED_OUT, &ampersand);
         assert!(html.contains("<span>https://example.com/feed?a=1&amp;b=2</span></span></h1>"));
         assert!(html.contains("<title>https://example.com/feed?a=1&amp;b=2</title>"));
         assert!(!html.contains("&amp;amp;"));
@@ -134,7 +144,7 @@ mod tests {
     fn site_name_and_site_url_are_escaped() {
         let mut hostile = page("<b>x</b>", Vec::new(), None);
         hostile.site.site_url = r#"https://s.example/"><i>"#.into();
-        let html = render(false, &hostile);
+        let html = render(SIGNED_OUT, &hostile);
         assert!(html.contains("<span>&lt;b&gt;x&lt;/b&gt;</span></span></h1>"));
         assert!(!html.contains("<b>x</b>"));
         assert!(html.contains(r#"href="https://s.example/&quot;&gt;&lt;i&gt;""#));
@@ -146,7 +156,7 @@ mod tests {
             article(9, "unread one", false),
             article(8, "read one", true),
         ];
-        let html = render(false, &page("Feed", articles, None));
+        let html = render(SIGNED_OUT, &page("Feed", articles, None));
         let unread = html
             .find(r#"<li><a href="/articles/9">unread one</a>"#)
             .unwrap();
@@ -159,7 +169,7 @@ mod tests {
 
     #[test]
     fn site_without_articles_says_so_and_has_no_list() {
-        let html = render(false, &page("Feed", Vec::new(), None));
+        let html = render(SIGNED_OUT, &page("Feed", Vec::new(), None));
         assert!(html.contains("還沒有文章"));
         assert!(!html.contains(r#"<ul class="list">"#));
     }
@@ -171,7 +181,7 @@ mod tests {
             id: 9,
         };
         let html = render(
-            false,
+            SIGNED_OUT,
             &page("Feed", vec![article(1, "a", false)], Some(cursor)),
         );
         assert!(html.contains(
@@ -181,7 +191,10 @@ mod tests {
 
     #[test]
     fn no_older_link_without_a_cursor() {
-        let html = render(false, &page("Feed", vec![article(1, "a", false)], None));
+        let html = render(
+            SIGNED_OUT,
+            &page("Feed", vec![article(1, "a", false)], None),
+        );
         assert!(!html.contains("較舊的文章"));
     }
 }

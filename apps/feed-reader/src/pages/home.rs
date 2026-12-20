@@ -2,6 +2,7 @@ use crate::html::{self, feed_display_name, site_icon};
 use crate::level::{Group, GroupedSite, Level};
 use crate::pages::articles::{ItemView, article_item};
 use crate::store::articles::LatestPost;
+use auth::Viewer;
 use axum::response::Html;
 use ui::icon_label;
 
@@ -17,8 +18,8 @@ pub struct HomeView {
     pub has_saved: bool,
 }
 
-pub fn home_page(can_log_out: bool, view: &HomeView) -> Html<String> {
-    html::page("feed-reader", "/", can_log_out, &home_body(view))
+pub fn home_page(viewer: Viewer, view: &HomeView) -> Html<String> {
+    html::page("feed-reader", "/", viewer, &home_body(view))
 }
 
 fn home_body(view: &HomeView) -> String {
@@ -83,6 +84,11 @@ fn post_item(post: &LatestPost) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SIGNED_IN: Viewer = Viewer {
+        can_log_out: true,
+        is_admin: false,
+    };
     use crate::level::{self, Level};
     use crate::store::sites::HomeSite;
 
@@ -113,7 +119,7 @@ mod tests {
     }
 
     fn render_view(view: &HomeView) -> String {
-        let html = home_page(true, view).0;
+        let html = home_page(SIGNED_IN, view).0;
         ui::assert_contract(&html);
         html
     }

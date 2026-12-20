@@ -1,4 +1,4 @@
-use crate::users::User;
+use crate::users::{USER_COLUMNS, User};
 use rusqlite::{Connection, OptionalExtension, params};
 
 pub const IDLE_SECONDS: i64 = 7 * 24 * 60 * 60;
@@ -37,7 +37,7 @@ pub fn create(conn: &Connection, new: &NewSession) -> rusqlite::Result<Option<St
     let token = new_token();
     let inserted = conn.execute(
         "INSERT INTO sessions (token, public_id, user_id, created_at, last_seen_at, device)
-         SELECT ?1, ?2, id, ?3, ?3, ?4 FROM users WHERE id = ?5 AND password_hash = ?6",
+         SELECT ?1, ?2, id, ?3, ?3, ?4 FROM users WHERE id = ?5 AND password_hash = ?6 AND disabled_at IS NULL",
         params![
             token,
             new_public_id(),
@@ -126,6 +126,10 @@ pub fn find_user(conn: &Connection, token: &str, now: i64) -> rusqlite::Result<O
     Ok(Some(session.user))
 }
 
+pub fn end_all(conn: &Connection, user_id: i64) -> rusqlite::Result<usize> {
+    conn.execute("DELETE FROM sessions WHERE user_id = ?1", [user_id])
+}
+
 pub fn delete(conn: &Connection, token: &str) -> rusqlite::Result<()> {
     conn.execute("DELETE FROM sessions WHERE token = ?1", [token])?;
     Ok(())
@@ -167,15 +171,17 @@ fn needs_touch(last_seen_at: i64, now: i64) -> bool {
 
 fn find_session(conn: &Connection, token: &str) -> rusqlite::Result<Option<Session>> {
     conn.query_row(
-        "SELECT users.id, users.username, users.password_hash, sessions.created_at, sessions.last_seen_at
-         FROM sessions JOIN users ON users.id = sessions.user_id
-         WHERE sessions.token = ?1",
+        &format!(
+            "SELECT {USER_COLUMNS}, sessions.created_at, sessions.last_seen_at
+             FROM sessions JOIN users ON users.id = sessions.user_id
+             WHERE sessions.token = ?1 AND users.disabled_at IS NULL"
+        ),
         [token],
         |row| {
             Ok(Session {
                 user: User::from_row(row)?,
-                created_at: row.get(3)?,
-                last_seen_at: row.get(4)?,
+                created_at: row.get(7)?,
+                last_seen_at: row.get(8)?,
             })
         },
     )
@@ -350,7 +356,7 @@ mod tests {
     #[test]
     fn create_refuses_a_passwordless_user() {
         let (conn, _) = setup();
-        let (bob, _) = find_or_create_passwordless(&conn, "bob").unwrap();
+        let (bob, _) = find_or_create_passwordless(&conn, "bob").unwrap().unwrap();
         for verified_hash in [HASH, ""] {
             let new = NewSession {
                 user_id: bob.id,
@@ -830,5 +836,94 @@ mod tests {
         assert_eq!(rotate(&conn, "missing").unwrap(), None);
         assert!(find_user(&conn, &token, START).unwrap().is_some());
         assert_eq!(session_count(&conn), 1);
+    }
+
+    fn disable(conn: &Connection, user_id: i64) {
+        conn.execute(
+            "UPDATE users SET disabled_at = ?2 WHERE id = ?1",
+            params![user_id, START],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn create_refuses_a_disabled_user_even_with_the_stored_hash() {
+        let (conn, _) = setup();
+        let bob = add_user(&conn, "bob");
+        disable(&conn, bob);
+        let new = NewSession {
+            user_id: bob,
+            verified_hash: "hash-of-bob",
+            device: "",
+            now: START,
+        };
+        assert_eq!(create(&conn, &new).unwrap(), None);
+        assert_eq!(session_count(&conn), 0);
+    }
+
+    #[test]
+    fn find_user_treats_the_leftover_session_of_a_disabled_user_as_signed_out() {
+        let (conn, _) = setup();
+        let (bob, token) = start_for(&conn, "bob", START);
+        assert!(find_user(&conn, &token, START).unwrap().is_some());
+        disable(&conn, bob);
+        assert_eq!(find_user(&conn, &token, START).unwrap(), None);
+    }
+
+    #[test]
+    fn find_user_returns_the_role_and_the_forced_change_of_the_user() {
+        let (conn, user_id) = setup();
+        let token = start(&conn, user_id, START);
+        conn.execute(
+            "UPDATE users SET must_change_password = 1, temp_password_expires_at = 99 WHERE id = ?1",
+            [user_id],
+        )
+        .unwrap();
+        let user = find_user(&conn, &token, START).unwrap().unwrap();
+        assert!(user.is_admin);
+        assert!(user.must_change_password);
+        assert_eq!(user.temp_password_expires_at, Some(99));
+        assert_eq!(user.disabled_at, None);
+    }
+
+    #[test]
+    fn find_user_returns_a_plain_user_as_not_an_admin() {
+        let (conn, _) = setup();
+        let (_, token) = start_for(&conn, "bob", START);
+        let user = find_user(&conn, &token, START).unwrap().unwrap();
+        assert!(!user.is_admin);
+        assert!(!user.must_change_password);
+        assert_eq!(user.temp_password_expires_at, None);
+    }
+
+    #[test]
+    fn end_all_ends_every_session_of_the_user_and_only_those() {
+        let (conn, alice) = setup();
+        let alices: Vec<String> = (0..3).map(|_| start(&conn, alice, START)).collect();
+        let (_, bobs) = start_for(&conn, "bob", START);
+        let (_, carols) = start_for(&conn, "carol", START);
+        assert_eq!(end_all(&conn, alice).unwrap(), 3);
+        for token in &alices {
+            assert_eq!(find_user(&conn, token, START).unwrap(), None);
+        }
+        assert!(find_user(&conn, &bobs, START).unwrap().is_some());
+        assert!(find_user(&conn, &carols, START).unwrap().is_some());
+        assert_eq!(session_count(&conn), 2);
+    }
+
+    #[test]
+    fn end_all_of_a_user_without_sessions_ends_none() {
+        let (conn, alice) = setup();
+        let (_, bobs) = start_for(&conn, "bob", START);
+        assert_eq!(end_all(&conn, alice).unwrap(), 0);
+        assert!(find_user(&conn, &bobs, START).unwrap().is_some());
+    }
+
+    #[test]
+    fn end_all_of_an_unknown_user_ends_none() {
+        let (conn, alice) = setup();
+        let token = start(&conn, alice, START);
+        assert_eq!(end_all(&conn, alice + 100).unwrap(), 0);
+        assert!(find_user(&conn, &token, START).unwrap().is_some());
     }
 }
