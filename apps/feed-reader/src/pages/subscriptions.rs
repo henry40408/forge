@@ -522,8 +522,9 @@ mod tests {
         for forbidden in ["<style", "style="] {
             assert!(!html.contains(forbidden), "{forbidden}");
         }
-        assert_eq!(html.matches("<script").count(), 1);
+        assert_eq!(html.matches("<script").count(), 2);
         assert!(html.contains(r#"<script src="/ui/local-time.js?v="#));
+        assert!(html.contains(r#"<script src="/ui/reading-position.js?v="#));
     }
 
     #[test]

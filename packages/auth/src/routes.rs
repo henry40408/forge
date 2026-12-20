@@ -18,6 +18,7 @@ use tokio::sync::{AcquireError, Semaphore};
 use tokio::task::{JoinError, spawn_blocking};
 
 const SEC_FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
+const CLEAR_SITE_DATA: HeaderName = HeaderName::from_static("clear-site-data");
 const DUMMY_PASSWORD: &str = "auth dummy password";
 const LOGIN_FAILED: &str = "使用者名稱或密碼錯誤";
 const SETUP_FAILED: &str = "無法建立使用者，請確認所有欄位與 setup code 都正確";
@@ -387,6 +388,7 @@ async fn logout(State(state): State<Auth>, headers: HeaderMap) -> Result<Respons
     end_session(&state, &headers)?;
     Ok((
         [(header::SET_COOKIE, cookies::clear_session())],
+        [(CLEAR_SITE_DATA, "\"storage\", \"cache\"")],
         Redirect::to("/login"),
     )
         .into_response())
@@ -838,6 +840,10 @@ mod tests {
             .await;
         assert_redirect(&reply, "/login");
         assert_eq!(reply.set_cookie(), Some(cookies::clear_session().as_str()));
+        assert_eq!(
+            reply.header(CLEAR_SITE_DATA),
+            Some("\"storage\", \"cache\"")
+        );
         assert_eq!(app.session_count(), 0);
         let home = app.send(with_cookie(get_request("/"), &cookie), "").await;
         assert_redirect(&home, "/login");
@@ -849,6 +855,22 @@ mod tests {
         let reply = app.send(post_request("/logout"), "").await;
         assert_redirect(&reply, "/login");
         assert_eq!(reply.set_cookie(), Some(cookies::clear_session().as_str()));
+        assert_eq!(
+            reply.header(CLEAR_SITE_DATA),
+            Some("\"storage\", \"cache\"")
+        );
+    }
+
+    #[tokio::test]
+    async fn only_logout_sends_clear_site_data() {
+        let app = TestApp::new(None);
+        app.add_user_with_password("alice", "secret");
+        let login = app
+            .send(post_request("/login"), &login_body("alice", "secret"))
+            .await;
+        assert_eq!(login.header(CLEAR_SITE_DATA), None);
+        let form = app.send(get_request("/login"), "").await;
+        assert_eq!(form.header(CLEAR_SITE_DATA), None);
     }
 
     #[tokio::test]

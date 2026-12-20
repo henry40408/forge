@@ -69,7 +69,7 @@ fn css_and_js_live_only_in_ui() {
 #[test]
 fn the_guard_sees_the_shipped_stylesheet_and_script() {
     let files = web_files();
-    for shipped in ["style.css", "local-time.js"] {
+    for shipped in ["style.css", "local-time.js", "reading-position.js"] {
         let expected = Path::new(UI_STATIC).join(shipped);
         assert!(files.contains(&expected), "{}", expected.display());
     }

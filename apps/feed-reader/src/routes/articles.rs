@@ -361,8 +361,10 @@ mod tests {
             .await;
         let body = text(response).await;
         assert!(!body.contains("alert(1)"));
-        assert_eq!(body.matches("<script").count(), 1);
+        assert_eq!(body.matches("<script").count(), 2);
         assert!(body.contains(r#"<script src="/ui/local-time.js?v="#));
+        assert!(body.contains(r#"<script src="/ui/reading-position.js?v="#));
+        assert_eq!(body.matches("<article data-remember-position>").count(), 1);
         assert!(!body.contains("img.example.net"));
         assert!(body.contains(&format!(r#"src="/images/{article}/0""#)));
         assert!(body.contains(&format!(r#"src="/images/{article}/1""#)));

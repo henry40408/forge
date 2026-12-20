@@ -4,7 +4,7 @@ mod components;
 mod contract;
 mod shell;
 
-pub use assets::{local_time_href, router, style_href};
+pub use assets::{local_time_href, reading_position_href, router, style_href};
 pub use components::{fallback_icon, image_icon, time_element};
 #[cfg(feature = "contract")]
 pub use contract::assert_contract;

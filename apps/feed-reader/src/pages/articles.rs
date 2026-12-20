@@ -29,7 +29,7 @@ pub struct Detail {
 pub fn article_page(can_log_out: bool, detail: &Detail) -> Html<String> {
     let title = display_title(&detail.row.summary.title);
     let body = format!(
-        r#"<article><h1>{}</h1><p class="meta">{}</p>{}{}</article>"#,
+        r#"<article data-remember-position><h1>{}</h1><p class="meta">{}</p>{}{}</article>"#,
         escape(title),
         article_meta(&detail.row),
         detail.body,
@@ -208,8 +208,24 @@ mod tests {
         assert_eq!(html.matches(r#"popovertarget="note-7-1""#).count(), 2);
         assert_eq!(html.matches(r#"popovertarget="note-7-2""#).count(), 1);
         assert_eq!(html.matches(r#"<div popover="" id="note-7-"#).count(), 2);
-        let article = &html[html.find("<article>").unwrap()..html.find("</article>").unwrap()];
+        let article = &html[html.find("<article ").unwrap()..html.find("</article>").unwrap()];
         assert!(article.contains(r#"<div popover="" id="note-7-2"><p>second</p></div><p><a href="https://example.com/post" rel="noopener noreferrer">閱讀原文</a></p>"#));
+    }
+
+    #[test]
+    fn article_page_asks_to_remember_the_reading_position_once() {
+        let detail = Detail {
+            row: row("a"),
+            body: sanitize_article(
+                "<article data-remember-position><p>b</p></article>",
+                None,
+                7,
+            ),
+            original_url: None,
+        };
+        let html = render(&detail);
+        assert_eq!(html.matches("data-remember-position").count(), 1);
+        assert!(html.contains("<article data-remember-position><h1>"));
     }
 
     #[test]
