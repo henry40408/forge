@@ -21,6 +21,7 @@
    - Split the design into tasks.
    - Low subagents implement and test each task.
    - A large task gets two subagents in parallel: one writes the tests from the design, one writes the code.
+   - The coder adds no tests of its own; missing tests go back to the test writer.
 4. Review (High)
    - Separate High models review the result adversarially against the design, user stories, and principles.
    - Return to Implement when findings exist. After 2 failed rounds, stop and ask the owner.
