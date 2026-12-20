@@ -2,6 +2,7 @@ mod config;
 mod discover;
 mod favicon;
 mod feed;
+mod footnotes;
 mod html;
 mod html_links;
 mod image_type;

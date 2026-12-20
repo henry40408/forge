@@ -93,6 +93,11 @@ const ALLOWED_LITERALS: &[Allowed] = &[
         property: "padding",
         literal: "100%",
     },
+    Allowed {
+        selector: "[popover]",
+        property: "max-height",
+        literal: "100%",
+    },
 ];
 
 struct Declaration {
@@ -458,6 +463,99 @@ fn group_pressed_state_swaps_text_and_background() {
             );
         }
     }
+}
+
+const POPOVER: &str = "[popover]";
+const POPOVER_TOGGLE: &str = "button[popovertarget]";
+const GUTTER_FALLBACK: &str = ", var(--gutter))";
+
+fn declarations_of(selector: &str) -> Vec<(String, String)> {
+    rules()
+        .into_iter()
+        .filter(|rule| only_selects(rule, selector))
+        .flat_map(|rule| rule.declarations)
+        .map(|declaration| (declaration.property, declaration.value))
+        .collect()
+}
+
+fn declaration_index(declared: &[(String, String)], property: &str, value: &str) -> usize {
+    declared
+        .iter()
+        .position(|(name, text)| name == property && text == value)
+        .unwrap_or_else(|| panic!("{property}: {value} is not declared"))
+}
+
+#[test]
+fn popover_without_an_anchor_falls_back_to_the_bottom_left_gutter() {
+    let declared = declarations_of(POPOVER);
+    let inset = declaration_index(
+        &declared,
+        "inset",
+        "var(--gutter) auto var(--gutter) var(--gutter)",
+    );
+    let bottom = declaration_index(&declared, "bottom", "anchor(top, var(--gutter))");
+    let left = declaration_index(&declared, "left", "anchor(left, var(--gutter))");
+    assert!(inset < bottom);
+    assert!(inset < left);
+    for (property, value) in &declared {
+        if value.contains("anchor(") {
+            assert!(value.ends_with(GUTTER_FALLBACK), "{property}: {value}");
+        }
+    }
+}
+
+#[test]
+fn popover_replaces_the_centered_default_of_the_user_agent() {
+    assert!(styles(POPOVER, "align-self", "end"));
+    assert!(styles(POPOVER, "justify-self", "start"));
+    assert!(styles(POPOVER, "margin", "var(--space-1) 0"));
+    let declared = declarations_of(POPOVER);
+    let capped = declaration_index(&declared, "max-height", "calc(100% - 2 * var(--gutter))");
+    let stretched = declaration_index(&declared, "max-height", "stretch");
+    assert!(capped < stretched);
+}
+
+#[test]
+fn popover_and_its_toggle_use_text_and_background_tokens_never_the_accent() {
+    assert!(styles(POPOVER, "color", "var(--color-text)"));
+    assert!(styles(POPOVER, "background", "var(--color-bg)"));
+    assert!(styles(
+        POPOVER,
+        "border",
+        "var(--rule-strong) solid var(--color-text)"
+    ));
+    assert!(styles(POPOVER_TOGGLE, "color", "var(--color-text)"));
+    for rule in rules()
+        .iter()
+        .filter(|rule| rule.selectors.iter().any(|s| s.contains("popover")))
+    {
+        for declaration in &rule.declarations {
+            assert!(
+                !declaration.value.contains("--color-accent")
+                    && !declaration.value.contains("--color-focus"),
+                "{:?} {}",
+                rule.selectors,
+                declaration.property
+            );
+        }
+    }
+}
+
+#[test]
+fn position_try_bodies_never_become_rules() {
+    let parsed = parse(
+        "@position-try --note { left: var(--gutter); } p { margin: 0; }",
+        None,
+    );
+    assert_eq!(parsed.len(), 1);
+    assert!(only_selects(&parsed[0], "p"));
+    assert!(STYLE.contains("@position-try --note-flush"));
+    assert!(
+        rules()
+            .iter()
+            .flat_map(|rule| &rule.selectors)
+            .all(|selector| !selector.contains("note-flush"))
+    );
 }
 
 #[test]

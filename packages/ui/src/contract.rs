@@ -18,6 +18,10 @@ impl Tag {
             .find(|attribute| attribute.name == name)
             .map(|attribute| attribute.value.as_str())
     }
+
+    fn has(&self, name: &str) -> bool {
+        self.value_of(name).is_some()
+    }
 }
 
 pub fn assert_contract(html: &str) {
@@ -31,14 +35,20 @@ pub fn assert_contract(html: &str) {
 
 fn violations(html: &str) -> Vec<String> {
     let mut found = Vec::new();
+    let mut tags = Vec::new();
     let mut rest = html;
     while let Some(open) = rest.find('<') {
-        rest = consume_markup(&rest[open + 1..], &mut found);
+        rest = consume_markup(&rest[open + 1..], &mut found, &mut tags);
     }
+    found.extend(popover_violations(&tags));
     found
 }
 
-fn consume_markup<'a>(after_open: &'a str, found: &mut Vec<String>) -> &'a str {
+fn consume_markup<'a>(
+    after_open: &'a str,
+    found: &mut Vec<String>,
+    tags: &mut Vec<Tag>,
+) -> &'a str {
     if let Some(comment) = after_open.strip_prefix("!--") {
         return after_marker(comment, "-->");
     }
@@ -50,7 +60,9 @@ fn consume_markup<'a>(after_open: &'a str, found: &mut Vec<String>) -> &'a str {
     }
     let (tag, rest) = read_tag(after_open);
     found.extend(tag_violations(&tag));
-    if tag.name != "script" {
+    let is_script = tag.name == "script";
+    tags.push(tag);
+    if !is_script {
         return rest;
     }
     let (body, rest) = split_script_body(rest);
@@ -203,6 +215,36 @@ fn stylesheet_violation(tag: &Tag) -> Option<String> {
     Some(format!(
         "<link rel=\"stylesheet\" href=\"{href}\"> is not {expected}"
     ))
+}
+
+fn popover_violations(tags: &[Tag]) -> Vec<String> {
+    let mut found = Vec::new();
+    for tag in tags {
+        if tag.has("popover") && tag.value_of("id").is_none_or(str::is_empty) {
+            found.push(format!("<{}> with popover has no id", tag.name));
+        }
+        if let Some(target) = tag.value_of("popovertarget") {
+            found.extend(target_violation(tags, tag, target));
+        }
+    }
+    found
+}
+
+fn target_violation(tags: &[Tag], invoker: &Tag, target: &str) -> Option<String> {
+    let named: Vec<&Tag> = tags
+        .iter()
+        .filter(|tag| {
+            tag.value_of("id")
+                .is_some_and(|id| !id.is_empty() && id == target)
+        })
+        .collect();
+    let invoked = format!("popovertarget \"{target}\" on <{}>", invoker.name);
+    match named.as_slice() {
+        [] => Some(format!("{invoked} names no element")),
+        [only] if only.has("popover") => None,
+        [only] => Some(format!("{invoked} names <{}> without popover", only.name)),
+        several => Some(format!("{invoked} names {} elements", several.len())),
+    }
 }
 
 #[cfg(test)]
@@ -427,6 +469,80 @@ mod tests {
     }
 
     #[test]
+    fn a_popover_invoked_by_buttons_is_accepted() {
+        accepted(
+            r#"<p>a<button popovertarget="n">1</button> b<button popovertarget="n">2</button></p><div popover id="n"><p>x</p></div>"#,
+        );
+        accepted(r#"<button popovertarget=n>1</button><div popover="" id=n>x</div>"#);
+        accepted(
+            r#"<div id="n" popover="manual">x</div><button popovertarget="n" popovertargetaction="show">1</button>"#,
+        );
+        accepted(r#"<div popover id="n">x</div>"#);
+        accepted(r#"<button POPOVERTARGET="n">1</button><div POPOVER ID="n">x</div>"#);
+    }
+
+    #[test]
+    fn a_popover_target_that_names_no_element_is_rejected() {
+        let expected = "names no element";
+        rejected(r#"<button popovertarget="gone">1</button>"#, expected);
+        rejected(r#"<button popovertarget="">1</button>"#, expected);
+        rejected(r#"<button popovertarget>1</button>"#, expected);
+        rejected(
+            r#"<button popovertarget="N">1</button><div popover id="n">x</div>"#,
+            expected,
+        );
+        rejected(
+            r#"<button popovertarget="">1</button><div popover id="">x</div>"#,
+            expected,
+        );
+        rejected(
+            r#"<button popovertarget="n">1</button><script>"<div popover id='n'>"</script>"#,
+            expected,
+        );
+    }
+
+    #[test]
+    fn a_popover_target_on_an_element_without_popover_is_rejected() {
+        rejected(
+            r#"<button popovertarget="n">1</button><div id="n">x</div>"#,
+            r#"popovertarget "n" on <button> names <div> without popover"#,
+        );
+    }
+
+    #[test]
+    fn a_popover_target_id_used_twice_is_rejected() {
+        let expected = r#"popovertarget "n" on <button> names 2 elements"#;
+        rejected(
+            r#"<button popovertarget="n">1</button><div popover id="n">x</div><p id="n">y</p>"#,
+            expected,
+        );
+        rejected(
+            r#"<button popovertarget="n">1</button><div popover id="n">x</div><div popover id="n">y</div>"#,
+            expected,
+        );
+    }
+
+    #[test]
+    fn a_popover_without_an_id_is_rejected() {
+        let expected = "<div> with popover has no id";
+        rejected("<div popover>x</div>", expected);
+        rejected(r#"<div popover="manual">x</div>"#, expected);
+        rejected(r#"<div popover id="">x</div>"#, expected);
+    }
+
+    #[test]
+    fn every_popover_violation_is_listed() {
+        let html = r#"<button popovertarget="a">1</button><button popovertarget="b">2</button><div popover>x</div><p id="b">y</p>"#;
+        assert_eq!(violations(html).len(), 3, "{:?}", violations(html));
+    }
+
+    #[test]
+    #[should_panic(expected = "names no element")]
+    fn assert_contract_panics_for_a_missing_popover() {
+        assert_contract(r#"<button popovertarget="n">1</button>"#);
+    }
+
+    #[test]
     fn every_violation_is_listed() {
         let html =
             r#"<style>a{}</style><p style="x" class="feed" onclick="y">z</p><script>q</script>"#;
@@ -455,5 +571,11 @@ mod tests {
             .0,
         );
         assert_contract(&bare_page("登入", "<h1>x</h1>").0);
+    }
+
+    #[test]
+    fn a_page_with_footnote_popovers_satisfies_the_contract() {
+        let body = r#"<article><p>a<sup><button type="button" popovertarget="note-7-1"><span class="visually-hidden">註腳 </span>1</button></sup></p></article><div popover id="note-7-1"><p>x</p></div>"#;
+        assert_contract(&page("文章", r#"<header><a href="/">app</a></header>"#, body).0);
     }
 }
