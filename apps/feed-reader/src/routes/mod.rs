@@ -17,16 +17,15 @@ use ui::PAGE_CSP;
 
 pub fn router(state: AppState) -> Router {
     let auth = state.auth.clone();
-    Router::new()
+    let app = Router::new()
         .merge(articles::router())
         .merge(sites::router())
         .merge(subscriptions::router())
         .merge(favicons::router())
         .merge(images::router())
         .merge(ui::router())
-        .with_state(state)
-        .merge(auth.router())
-        .layer(middleware::from_fn(page_headers))
+        .with_state(state);
+    auth.protect(app).layer(middleware::from_fn(page_headers))
 }
 
 async fn page_headers(request: Request, next: Next) -> Response {

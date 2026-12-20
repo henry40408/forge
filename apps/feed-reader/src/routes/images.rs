@@ -320,11 +320,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn signed_out_request_is_redirected_and_nothing_is_fetched() {
+    async fn request_without_remote_user_is_forbidden_and_nothing_is_fetched() {
         let server = png_server();
         let (app, id) = single_image_app(&server);
         let reply = send(app.router.clone(), None, &format!("/images/{id}/0")).await;
-        assert_eq!(reply.status, StatusCode::SEE_OTHER);
+        assert_eq!(reply.status, StatusCode::FORBIDDEN);
         assert!(server.requests().is_empty());
     }
 

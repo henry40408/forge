@@ -1815,8 +1815,7 @@ mod tests {
             ("POST", "/subscriptions/1/level"),
         ] {
             let response = app.send(anonymous(method, uri)).await;
-            assert_eq!(response.status(), StatusCode::SEE_OTHER, "{method} {uri}");
-            assert_eq!(location(&response), "/setup", "{method} {uri}");
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method} {uri}");
         }
         assert_nothing_created(&app);
     }

@@ -1,3 +1,4 @@
+use crate::forward_auth;
 use crate::identity::{self, Identity};
 use crate::users::{self, User};
 use crate::{cookies, pages, password, sessions, setup_code};
@@ -36,7 +37,8 @@ pub struct Auth {
 
 impl Auth {
     pub fn new(db: Arc<Mutex<Connection>>, trusted_proxies: Vec<IpAddr>) -> rusqlite::Result<Self> {
-        let setup_code = initial_setup_code(&lock_ignoring_poison(&db))?;
+        eprintln!("{}", mode_line(&trusted_proxies));
+        let setup_code = initial_setup_code(&lock_ignoring_poison(&db), &trusted_proxies)?;
         Ok(Self::with_setup_code(db, trusted_proxies, setup_code))
     }
 
@@ -54,7 +56,18 @@ impl Auth {
         }
     }
 
-    pub fn router(&self) -> Router {
+    pub fn protect(&self, app: Router) -> Router {
+        app.merge(self.router())
+            .layer(middleware::from_fn_with_state(
+                self.clone(),
+                forward_auth::gate,
+            ))
+    }
+
+    fn router(&self) -> Router {
+        if self.forward_auth_enabled() {
+            return Router::new();
+        }
         Router::new()
             .route(
                 "/setup",
@@ -66,6 +79,14 @@ impl Auth {
             )
             .route("/logout", same_origin_post(logout))
             .with_state(self.clone())
+    }
+
+    pub(crate) fn forward_auth_enabled(&self) -> bool {
+        !self.trusted_proxies.is_empty()
+    }
+
+    pub(crate) fn trusted_proxies(&self) -> &[IpAddr] {
+        &self.trusted_proxies
     }
 
     fn lock_db(&self) -> MutexGuard<'_, Connection> {
@@ -84,7 +105,24 @@ impl Auth {
     }
 }
 
-fn initial_setup_code(conn: &Connection) -> rusqlite::Result<Option<String>> {
+pub(crate) fn mode_line(trusted_proxies: &[IpAddr]) -> String {
+    if trusted_proxies.is_empty() {
+        return "auth mode: password".to_owned();
+    }
+    let addresses: Vec<String> = trusted_proxies.iter().map(IpAddr::to_string).collect();
+    format!(
+        "auth mode: forward-auth (trusted proxies: {})",
+        addresses.join(", ")
+    )
+}
+
+fn initial_setup_code(
+    conn: &Connection,
+    trusted_proxies: &[IpAddr],
+) -> rusqlite::Result<Option<String>> {
+    if !trusted_proxies.is_empty() {
+        return Ok(None);
+    }
     if users::count(conn)? != 0 {
         return Ok(None);
     }
@@ -218,7 +256,6 @@ pub(crate) fn current_identity(
     let conn = state.lock_db();
     identity::resolve(&identity::Lookup {
         conn: &conn,
-        setup_code: &state.setup_code,
         headers,
         peer: peer.ip(),
         trusted_proxies: &state.trusted_proxies,
@@ -402,7 +439,8 @@ mod tests {
     use axum::extract::connect_info::MockConnectInfo;
     use axum::http::Request;
     use axum::http::header::{
-        CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, HOST, LOCATION, ORIGIN, SET_COOKIE,
+        CONTENT_LENGTH, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, HOST, LOCATION, ORIGIN,
+        SET_COOKIE,
     };
     use axum::http::request::Builder;
     use axum::response::Html;
@@ -456,10 +494,19 @@ mod tests {
     }
 
     fn test_router(auth: &Auth) -> Router {
-        Router::new()
-            .route("/", get(test_home))
-            .with_state(auth.clone())
-            .merge(auth.router())
+        auth.protect(
+            Router::new()
+                .route("/", get(test_home))
+                .with_state(auth.clone()),
+        )
+    }
+
+    fn open_router(auth: &Auth) -> Router {
+        auth.protect(Router::new().route("/open", get(|| async { "open" })))
+    }
+
+    fn trusted_proxy_ip() -> IpAddr {
+        TRUSTED_PEER.parse::<SocketAddr>().unwrap().ip()
     }
 
     struct TestApp {
@@ -469,7 +516,14 @@ mod tests {
 
     impl TestApp {
         fn new(setup_code: Option<&str>) -> Self {
-            let trusted = vec![TRUSTED_PEER.parse::<SocketAddr>().unwrap().ip()];
+            Self::with_proxies(Vec::new(), setup_code)
+        }
+
+        fn forward_auth() -> Self {
+            Self::with_proxies(vec![trusted_proxy_ip()], None)
+        }
+
+        fn with_proxies(trusted: Vec<IpAddr>, setup_code: Option<&str>) -> Self {
             let state = Auth::with_setup_code(test_db(), trusted, setup_code.map(str::to_owned));
             Self {
                 router: test_router(&state),
@@ -521,6 +575,10 @@ mod tests {
             .unwrap();
         }
 
+        fn add_passwordless_user(&self, username: &str) {
+            users::find_or_create_passwordless(&self.state.lock_db(), username).unwrap();
+        }
+
         fn session_cookie_for(&self, username: &str) -> String {
             let conn = self.state.lock_db();
             let user = users::find_or_create_passwordless(&conn, username).unwrap();
@@ -569,6 +627,12 @@ mod tests {
         builder.header("remote-user", username)
     }
 
+    fn with_remote_user_values(builder: Builder, values: &[&[u8]]) -> Builder {
+        values.iter().fold(builder, |builder, value| {
+            builder.header("remote-user", HeaderValue::from_bytes(value).unwrap())
+        })
+    }
+
     fn setup_body(username: &str, password: &str, confirmation: &str, code: &str) -> String {
         format!(
             "username={username}&password={password}&password_confirmation={confirmation}&setup_code={code}"
@@ -592,6 +656,15 @@ mod tests {
     fn assert_redirect(reply: &Reply, location: &str) {
         assert_eq!(reply.status, StatusCode::SEE_OTHER);
         assert_eq!(reply.location(), Some(location));
+    }
+
+    fn assert_rejected(reply: &Reply, context: &str) {
+        assert_eq!(reply.status, StatusCode::FORBIDDEN, "{context}");
+        assert!(reply.body.is_empty(), "{context}");
+        assert!(
+            reply.headers.keys().all(|name| name == CONTENT_LENGTH),
+            "{context}"
+        );
     }
 
     #[tokio::test]
@@ -810,7 +883,7 @@ mod tests {
     async fn login_failures_look_identical() {
         let app = TestApp::new(None);
         app.add_user_with_password("alice", "secret");
-        forward_auth_get(&app, "/", "bob").await;
+        app.add_passwordless_user("bob");
         let attempts = [
             login_body("alice", "wrong"),
             login_body("nobody", "secret"),
@@ -891,7 +964,7 @@ mod tests {
 
     #[tokio::test]
     async fn forward_auth_creates_passwordless_user_without_logout_form() {
-        let app = TestApp::awaiting_setup();
+        let app = TestApp::forward_auth();
         let reply = forward_auth_get(&app, "/", "  alice ").await;
         assert_eq!(reply.status, StatusCode::OK);
         assert!(reply.body.contains("alice"));
@@ -904,7 +977,7 @@ mod tests {
 
     #[tokio::test]
     async fn forward_auth_reuses_existing_user() {
-        let app = TestApp::new(None);
+        let app = TestApp::forward_auth();
         app.add_user_with_password("alice", "secret");
         let reply = forward_auth_get(&app, "/", "alice").await;
         assert_eq!(reply.status, StatusCode::OK);
@@ -913,15 +986,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn forward_auth_skips_login_form() {
-        let app = TestApp::new(None);
-        let reply = forward_auth_get(&app, "/login", "alice").await;
-        assert_redirect(&reply, "/");
-    }
-
-    #[tokio::test]
     async fn forward_auth_takes_priority_over_session_cookie() {
-        let app = TestApp::new(None);
+        let app = TestApp::forward_auth();
         let cookie = app.session_cookie_for("alice");
         let builder = with_cookie(from_trusted_proxy(get_request("/")), &cookie);
         let reply = app.send(with_remote_user(builder, "bob"), "").await;
@@ -930,72 +996,120 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn forward_auth_with_zero_users_closes_setup() {
-        let app = TestApp::awaiting_setup();
-        forward_auth_get(&app, "/", "alice").await;
-        let form = app.send(get_request("/setup"), "").await;
-        let submit = setup_as(&app, "bob").await;
-        assert_eq!(form.status, StatusCode::NOT_FOUND);
-        assert_eq!(submit.status, StatusCode::NOT_FOUND);
-        assert_eq!(app.user_count(), 1);
-        assert!(!app.state.setup_code_is_set());
+    async fn forward_auth_accepts_ipv4_mapped_ipv6_peer() {
+        let app = TestApp::forward_auth();
+        let request = get_request("/").extension(connect_info("[::ffff:10.0.0.1]:4000"));
+        let reply = app.send(with_remote_user(request, "alice"), "").await;
+        assert_eq!(reply.status, StatusCode::OK);
+        assert!(reply.body.contains("alice"));
     }
 
     #[tokio::test]
-    async fn forward_auth_on_setup_form_redirects_home_and_creates_user() {
-        let app = TestApp::awaiting_setup();
-        let builder = with_remote_user(from_trusted_proxy(get_request("/setup")), "alice");
-        let reply = app.send(builder, "").await;
-        assert_redirect(&reply, "/");
-        assert_eq!(app.user_count(), 1);
+    async fn forward_auth_does_not_mount_password_routes() {
+        let app = TestApp::forward_auth();
+        for uri in ["/login", "/setup"] {
+            let reply = forward_auth_get(&app, uri, "alice").await;
+            assert_eq!(reply.status, StatusCode::NOT_FOUND, "GET {uri}");
+        }
+        for uri in ["/login", "/setup", "/logout"] {
+            let builder = with_remote_user(from_trusted_proxy(post_request(uri)), "alice");
+            let reply = app.send(builder, "").await;
+            assert_eq!(reply.status, StatusCode::NOT_FOUND, "POST {uri}");
+            assert!(reply.set_cookie().is_none(), "POST {uri}");
+        }
+        assert_eq!(app.session_count(), 0);
     }
 
     #[tokio::test]
-    async fn forward_auth_on_setup_submit_redirects_home_and_creates_user() {
-        let app = TestApp::awaiting_setup();
-        let builder = with_remote_user(from_trusted_proxy(post_request("/setup")), "alice");
-        let reply = app.send(builder, "").await;
-        assert_redirect(&reply, "/");
-        assert_eq!(app.user_count(), 1);
-    }
-
-    #[tokio::test]
-    async fn remote_user_from_untrusted_peer_is_ignored() {
-        let app = TestApp::awaiting_setup();
-        let builder = with_remote_user(get_request("/"), "alice");
-        let reply = app.send(builder, "").await;
-        assert_redirect(&reply, "/setup");
+    async fn forward_auth_rejects_untrusted_peer_on_every_route() {
+        let app = TestApp::forward_auth();
+        for uri in ["/", "/login", "/setup", "/logout", "/nowhere"] {
+            let builder = with_remote_user(get_request(uri), "alice");
+            assert_rejected(&app.send(builder, "").await, &format!("GET {uri}"));
+        }
+        for uri in ["/login", "/setup", "/logout", "/nowhere"] {
+            let builder = with_remote_user(post_request(uri), "alice");
+            assert_rejected(&app.send(builder, "").await, &format!("POST {uri}"));
+        }
         assert_eq!(app.user_count(), 0);
-        assert!(app.state.setup_code_is_set());
+        assert_eq!(app.session_count(), 0);
     }
 
     #[tokio::test]
-    async fn remote_user_from_untrusted_peer_cannot_impersonate_existing_user() {
-        let app = TestApp::new(None);
+    async fn forward_auth_rejects_trusted_peer_without_a_usable_remote_user() {
+        let app = TestApp::forward_auth();
+        let unusable: [&[&[u8]]; 6] = [
+            &[],
+            &[b""],
+            &[b"   "],
+            &[b"alice", b"bob"],
+            &[b"alice", b"alice"],
+            &[&[0xff, 0xfe]],
+        ];
+        for values in unusable {
+            let builder = with_remote_user_values(from_trusted_proxy(get_request("/")), values);
+            let reply = app.send(builder, "").await;
+            assert_rejected(&reply, &format!("{values:?}"));
+        }
+        assert_eq!(app.user_count(), 0);
+        assert_eq!(app.session_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn forward_auth_rejects_session_cookie_without_remote_user() {
+        let app = TestApp::forward_auth();
+        let cookie = app.session_cookie_for("alice");
+        let home = with_cookie(from_trusted_proxy(get_request("/")), &cookie);
+        let logout = with_cookie(from_trusted_proxy(post_request("/logout")), &cookie);
+        assert_rejected(&app.send(home, "").await, "GET /");
+        assert_rejected(&app.send(logout, "").await, "POST /logout");
+        assert_eq!(app.user_count(), 1);
+        assert_eq!(app.session_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn forward_auth_rejects_untrusted_login_with_correct_password() {
+        let app = TestApp::forward_auth();
         app.add_user_with_password("alice", "secret");
-        let builder = with_remote_user(get_request("/"), "alice");
-        let reply = app.send(builder, "").await;
-        assert_redirect(&reply, "/login");
+        let body = login_body("alice", "secret");
+        let reply = app.send(post_request("/login"), &body).await;
+        assert_rejected(&reply, "POST /login");
+        assert_eq!(app.user_count(), 1);
+        assert_eq!(app.session_count(), 0);
     }
 
     #[tokio::test]
-    async fn two_remote_user_headers_from_trusted_peer_are_ignored() {
-        let app = TestApp::awaiting_setup();
-        let builder = with_remote_user(from_trusted_proxy(get_request("/")), "alice");
-        let reply = app.send(with_remote_user(builder, "bob"), "").await;
-        assert_redirect(&reply, "/setup");
+    async fn forward_auth_rejects_untrusted_setup_with_a_valid_setup_code() {
+        let app = TestApp::with_proxies(vec![trusted_proxy_ip()], Some(SETUP_CODE));
+        let reply = setup_as(&app, "alice").await;
+        assert_rejected(&reply, "POST /setup");
         assert_eq!(app.user_count(), 0);
-        assert!(app.state.setup_code_is_set());
+        assert_eq!(app.session_count(), 0);
     }
 
     #[tokio::test]
-    async fn blank_remote_user_from_trusted_peer_is_ignored() {
+    async fn password_mode_ignores_remote_user_from_any_peer() {
         let app = TestApp::awaiting_setup();
-        for username in ["", "   "] {
-            let reply = forward_auth_get(&app, "/", username).await;
+        for peer in [OTHER_PEER, TRUSTED_PEER] {
+            let request = get_request("/").extension(connect_info(peer));
+            let reply = app.send(with_remote_user(request, "alice"), "").await;
             assert_redirect(&reply, "/setup");
         }
         assert_eq!(app.user_count(), 0);
+        assert!(app.state.setup_code_is_set());
+    }
+
+    #[tokio::test]
+    async fn password_mode_remote_user_cannot_impersonate_existing_user() {
+        let app = TestApp::new(None);
+        app.add_user_with_password("alice", "secret");
+        for peer in [OTHER_PEER, TRUSTED_PEER] {
+            let request = get_request("/").extension(connect_info(peer));
+            let reply = app.send(with_remote_user(request, "alice"), "").await;
+            assert_redirect(&reply, "/login");
+        }
+        assert_eq!(app.user_count(), 1);
+        assert_eq!(app.session_count(), 0);
     }
 
     #[tokio::test]
@@ -1148,6 +1262,12 @@ mod tests {
     }
 
     #[test]
+    fn new_in_forward_auth_mode_never_generates_a_setup_code() {
+        let auth = Auth::new(test_db(), vec![trusted_proxy_ip()]).unwrap();
+        assert!(!auth.setup_code_is_set());
+    }
+
+    #[test]
     fn new_has_no_setup_code_when_users_exist() {
         let db = test_db();
         users::find_or_create_passwordless(&lock_ignoring_poison(&db), "alice").unwrap();
@@ -1174,5 +1294,48 @@ mod tests {
         let request = Request::builder().uri("/").body(Body::empty()).unwrap();
         let response = app.router.clone().oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn forward_auth_without_connect_info_is_a_server_error() {
+        let app = TestApp::forward_auth();
+        let request = Request::builder().uri("/open").body(Body::empty()).unwrap();
+        let response = open_router(&app.state).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn password_mode_without_connect_info_passes_through() {
+        let app = TestApp::new(None);
+        let request = Request::builder().uri("/open").body(Body::empty()).unwrap();
+        let response = open_router(&app.state).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn mode_line_names_password_mode_without_trusted_proxies() {
+        assert_eq!(mode_line(&[]), "auth mode: password");
+    }
+
+    #[test]
+    fn mode_line_names_forward_auth_mode_with_one_trusted_proxy() {
+        assert_eq!(
+            mode_line(&[trusted_proxy_ip()]),
+            "auth mode: forward-auth (trusted proxies: 10.0.0.1)"
+        );
+    }
+
+    #[test]
+    fn mode_line_lists_trusted_proxies_in_config_order() {
+        let proxies: [IpAddr; 2] = ["10.0.0.1", "::1"].map(|text| text.parse().unwrap());
+        let reversed = [proxies[1], proxies[0]];
+        assert_eq!(
+            mode_line(&proxies),
+            "auth mode: forward-auth (trusted proxies: 10.0.0.1, ::1)"
+        );
+        assert_eq!(
+            mode_line(&reversed),
+            "auth mode: forward-auth (trusted proxies: ::1, 10.0.0.1)"
+        );
     }
 }
