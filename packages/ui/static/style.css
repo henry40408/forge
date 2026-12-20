@@ -45,6 +45,7 @@
   --control-height: 2.75rem;
   --icon-size: 1rem;
   --cell-min: 8rem;
+  --note-width: min(24rem, 100vw - 2 * var(--gutter));
 }
 
 @media (prefers-color-scheme: dark) {
@@ -507,4 +508,52 @@ hr {
   margin: var(--space-6) 0;
   border: 0;
   border-top: var(--rule-strong) solid var(--color-text);
+}
+
+button[popovertarget] {
+  min-height: 0;
+  padding: 0 var(--space-1);
+  border: 0;
+  background: none;
+  color: var(--color-text);
+  font-weight: var(--weight-regular);
+  text-decoration: underline;
+  text-decoration-thickness: var(--rule-hair);
+  text-underline-offset: var(--underline-offset);
+}
+
+button[popovertarget]:hover {
+  background: none;
+  color: var(--color-text);
+  text-decoration-thickness: var(--rule-strong);
+}
+
+[popover] {
+  inset: var(--gutter) auto var(--gutter) var(--gutter);
+  bottom: anchor(top, var(--gutter));
+  left: anchor(left, var(--gutter));
+  align-self: end;
+  justify-self: start;
+  width: var(--note-width);
+  max-height: calc(100% - 2 * var(--gutter));
+  max-height: stretch;
+  margin: var(--space-1) 0;
+  padding: var(--space-3) var(--space-4);
+  overflow: auto;
+  border: var(--rule-strong) solid var(--color-text);
+  background: var(--color-bg);
+  color: var(--color-text);
+  font-size: var(--text-sm);
+  line-height: var(--leading-body);
+  position-anchor: auto;
+  position-try-fallbacks: flip-block, --note-flush, --note-flush flip-block;
+  position-try-order: most-block-size;
+}
+
+@position-try --note-flush {
+  left: var(--gutter);
+}
+
+[popover] > :last-child {
+  margin-bottom: 0;
 }

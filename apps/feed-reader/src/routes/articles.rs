@@ -369,6 +369,52 @@ mod tests {
         assert!(body.contains(r#"<a href="https://example.com/post""#));
     }
 
+    const FOOTNOTED_CONTENT: &str = r##"<p>A quick search using a term that's only found at Bell Labs<sup class="footnote-ref" id="fnref:A"><a rel="footnote" href="#fn:A">1</a></sup>, e.g., “This is a start at making available some of the material from the Tenth Edition Research Unix manual.”, reveals that bing indexes the page.</p>
+
+<p>We don't need to make it even harder, nor do we need to accidentally<sup class="footnote-ref" id="fnref:2"><a rel="footnote" href="#fn:2">2</a></sup> ban the Internet Archive bot.</p>
+<div class="footnotes">
+
+<hr />
+
+<ol>
+<li id="fn:A">At least until this page gets indexed. Google has a turnaround time of minutes to hours on updates to this page, which I find pretty amazing.
+ <a class="footnote-return" href="#fnref:A"><sup>[return]</sup></a></li>
+<li id="fn:2">I don't object, in principle, to a robots.txt that prevents archive.org from archiving sites. But it should be an informed decision, not an accident.
+ <a class="footnote-return" href="#fnref:2"><sup>[return]</sup></a></li>
+</ol>
+</div>"##;
+
+    #[tokio::test]
+    async fn article_footnotes_become_popovers_and_the_end_list_stays() {
+        let harness = Harness::new();
+        let (user, cookie) = harness.subscribed_user("alice");
+        let feed = harness.feed_of(user);
+        let article = harness.insert_article(feed, "post", PUBLISHED_AT, FOOTNOTED_CONTENT);
+        let response = harness
+            .get_with_cookie(&format!("/articles/{article}"), &cookie)
+            .await;
+        let body = text(response).await;
+        let first = format!("note-{article}-1");
+        let second = format!("note-{article}-2");
+        let button = |target: &str, label: &str| {
+            format!(
+                r#"<sup><button type="button" popovertarget="{target}"><span class="visually-hidden">註腳 </span>{label}</button></sup>"#
+            )
+        };
+        assert!(body.contains(&format!("Bell Labs{}, e.g.", button(&first, "1"))));
+        assert!(body.contains(&format!("accidentally{} ban", button(&second, "2"))));
+        let (list, popovers) = body.split_at(position(&body, r#"<div popover"#));
+        assert_eq!(list.matches("[return]").count(), 2);
+        assert!(!popovers.contains("[return]"));
+        assert!(popovers.starts_with(&format!(
+            r#"<div popover="" id="{first}"><p>At least until this page gets indexed."#
+        )));
+        assert!(popovers.contains(&format!(
+            r#"<div popover="" id="{second}"><p>I don't object"#
+        )));
+        assert!(!body.contains(r#"id="fn"#));
+    }
+
     #[tokio::test]
     async fn rewritten_image_numbers_match_the_image_route() {
         let harness = Harness::new();

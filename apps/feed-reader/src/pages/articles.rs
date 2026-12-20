@@ -189,6 +189,29 @@ mod tests {
 
     const RICH_BODY: &str = r#"<h2 class="x" style="color:red" onclick="a()">Heading</h2><p id="y">text <small>small</small> <code>code</code></p><pre>fn main() {}</pre><table><tr><td>cell</td></tr></table><ul><li>item</li></ul><figure><img src="https://img.example.net/a.png" alt="x"><figcaption>caption</figcaption></figure><blockquote>quote</blockquote><script>alert(1)</script><style>p{}</style><p>write style="x" or class="y" in text</p>"#;
 
+    const FOOTNOTED_BODY: &str = r##"<p>one<sup id="r1"><a href="#n1">1</a></sup> two<sup id="r2"><a href="#n2">2</a></sup> again<sup id="r3"><a href="#n1">1</a></sup></p><ol><li id="n1"><p>first <a href="#r1">↩</a></p></li><li id="n2">second <a href="#r2">↩</a></li></ol>"##;
+
+    #[test]
+    fn article_with_footnote_popovers_satisfies_the_contract() {
+        let base = Url::parse("https://example.com/post").unwrap();
+        let detail = Detail {
+            row: row("a"),
+            body: sanitize_article(FOOTNOTED_BODY, Some(&base), 7),
+            original_url: Some(base),
+        };
+        let html = render(&detail);
+        assert_eq!(
+            html.matches(r#"<button type="button" popovertarget="#)
+                .count(),
+            3
+        );
+        assert_eq!(html.matches(r#"popovertarget="note-7-1""#).count(), 2);
+        assert_eq!(html.matches(r#"popovertarget="note-7-2""#).count(), 1);
+        assert_eq!(html.matches(r#"<div popover="" id="note-7-"#).count(), 2);
+        let article = &html[html.find("<article>").unwrap()..html.find("</article>").unwrap()];
+        assert!(article.contains(r#"<div popover="" id="note-7-2"><p>second</p></div><p><a href="https://example.com/post" rel="noopener noreferrer">閱讀原文</a></p>"#));
+    }
+
     #[test]
     fn article_with_a_rich_sanitized_body_satisfies_the_contract() {
         let detail = Detail {

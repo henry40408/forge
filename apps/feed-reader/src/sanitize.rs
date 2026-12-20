@@ -1,3 +1,4 @@
+use crate::footnotes::attach_popovers_to_clean;
 use crate::url_input::absolute_http_url;
 use ammonia::{Builder, UrlRelative};
 use std::borrow::Cow;
@@ -10,6 +11,7 @@ const LINK_REL: &str = "noopener noreferrer nofollow";
 const IMG_OPEN: &str = "<img";
 const FOCUSABLE_SCROLL_TAGS: [&str; 2] = ["pre", "table"];
 const NO_ALT_PLACEHOLDER: &str = "〔圖片無法顯示〕";
+const SPOKEN_LABEL_CLASS: &str = "visually-hidden";
 const ATTRIBUTE_ENTITIES: [(&str, &str); 5] = [
     ("&amp;", "&"),
     ("&lt;", "<"),
@@ -17,6 +19,33 @@ const ATTRIBUTE_ENTITIES: [(&str, &str); 5] = [
     ("&quot;", "\""),
     ("&nbsp;", "\u{a0}"),
 ];
+
+struct ProxyScope {
+    image_prefix: String,
+    note_prefix: String,
+}
+
+impl ProxyScope {
+    fn new(article_id: i64) -> Self {
+        ProxyScope {
+            image_prefix: format!("/images/{article_id}/"),
+            note_prefix: format!("note-{article_id}-"),
+        }
+    }
+
+    fn allows(&self, element: &str, attribute: &str, value: &str) -> bool {
+        match (element, attribute) {
+            ("img", "src") => ends_in_number(value, &self.image_prefix),
+            ("img", "loading") => value == "lazy",
+            ("button", "type") => value == "button",
+            ("button", "popovertarget") | ("div", "id") => ends_in_number(value, &self.note_prefix),
+            ("div", "popover") => value.is_empty(),
+            ("span", "class") => value == SPOKEN_LABEL_CLASS,
+            (_, "href") => Url::parse(value).is_ok(),
+            _ => true,
+        }
+    }
+}
 
 struct ScannedImage {
     range: Range<usize>,
@@ -51,14 +80,17 @@ impl ImgAttributes {
 pub fn sanitize_article(html: &str, base: Option<&Url>, article_id: i64) -> String {
     let cleaned = clean(html, base);
     let rewritten = rewrite_images(&cleaned, article_id);
-    restrict_to_proxy(&rewritten, article_id)
+    let footnoted = attach_popovers_to_clean(&rewritten, base, article_id);
+    restrict_to_proxy(&footnoted, article_id)
 }
 
 pub fn clean(html: &str, base: Option<&Url>) -> String {
     let mut builder = base_builder();
-    builder.url_relative(UrlRelative::Custom(Box::new(relative_resolver(
-        base.cloned(),
-    ))));
+    builder
+        .add_generic_attributes(&["id"])
+        .url_relative(UrlRelative::Custom(Box::new(relative_resolver(
+            base.cloned(),
+        ))));
     builder.clean(html).to_string()
 }
 
@@ -88,33 +120,24 @@ fn relative_resolver(
 }
 
 fn restrict_to_proxy(html: &str, article_id: i64) -> String {
-    let prefix = format!("/images/{article_id}/");
+    let scope = ProxyScope::new(article_id);
     let mut builder = base_builder();
     builder
         .url_relative(UrlRelative::PassThrough)
+        .add_tags(&["button"])
         .add_tag_attributes("img", &["loading"])
+        .add_tag_attributes("button", &["type", "popovertarget"])
+        .add_tag_attributes("div", &["id", "popover"])
+        .add_tag_attributes("span", &["class"])
         .attribute_filter(move |element, attribute, value| {
-            proxy_only(&prefix, element, attribute, value)
+            scope
+                .allows(element, attribute, value)
+                .then_some(Cow::Borrowed(value))
         });
     builder.clean(html).to_string()
 }
 
-fn proxy_only<'v>(
-    prefix: &str,
-    element: &str,
-    attribute: &str,
-    value: &'v str,
-) -> Option<Cow<'v, str>> {
-    let allowed = match (element, attribute) {
-        ("img", "src") => is_proxy_path(value, prefix),
-        ("img", "loading") => value == "lazy",
-        (_, "href") => Url::parse(value).is_ok(),
-        _ => true,
-    };
-    allowed.then_some(Cow::Borrowed(value))
-}
-
-fn is_proxy_path(value: &str, prefix: &str) -> bool {
+fn ends_in_number(value: &str, prefix: &str) -> bool {
     value
         .strip_prefix(prefix)
         .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
@@ -614,5 +637,152 @@ mod tests {
                 rel = REL
             )
         );
+    }
+
+    const FOOTNOTED: &str = r##"<p>Claim<sup id="r1"><a href="#n1">1</a></sup>.</p><ol><li id="n1"><p>Source. <a href="#r1">↩</a></p></li></ol>"##;
+
+    fn note_pair(article_id: i64) -> String {
+        format!(
+            r#"<button type="button" popovertarget="note-{article_id}-1">x</button><div popover="" id="note-{article_id}-1">y</div>"#
+        )
+    }
+
+    #[test]
+    fn clean_keeps_ids_for_the_footnote_pass_and_the_article_drops_them() {
+        let input = r#"<p id="x">t</p>"#;
+        assert_eq!(clean(input, None), input);
+        assert_eq!(article(input), "<p>t</p>");
+    }
+
+    #[test]
+    fn a_footnote_becomes_a_button_and_a_popover_of_the_article() {
+        let html = article(FOOTNOTED);
+        let link = format!(r#"<a href="https://example.com/feed/#r1" {REL}>↩</a>"#);
+        assert_eq!(
+            html,
+            format!(
+                concat!(
+                    r#"<p>Claim<sup><button type="button" popovertarget="note-7-1">"#,
+                    r#"<span class="visually-hidden">註腳 </span>1</button></sup>.</p>"#,
+                    r#"<ol><li><p>Source. {link}</p></li></ol>"#,
+                    r#"<div popover="" id="note-7-1"><p>Source.</p></div>"#,
+                ),
+                link = link
+            )
+        );
+    }
+
+    #[test]
+    fn feed_markup_cannot_produce_buttons_popovers_or_their_attributes() {
+        let html = article(concat!(
+            r#"<button type="button" popovertarget="note-7-1">b</button>"#,
+            r#"<div popover id="note-7-1">d</div>"#,
+            r#"<div popover="manual" popovertarget="note-7-1">m</div>"#,
+            r#"<span commandfor="note-7-1" command="show-popover" anchor="a" class="visually-hidden" id="note-7-2">s</span>"#,
+            r#"<a href="https://example.com/" popovertarget="note-7-1" id="note-7-3">l</a>"#,
+        ));
+        assert_eq!(
+            html,
+            format!(
+                r#"b<div>d</div><div>m</div><span>s</span><a href="https://example.com/" {REL}>l</a>"#
+            )
+        );
+    }
+
+    #[test]
+    fn a_feed_id_cannot_collide_with_a_generated_popover_id() {
+        let html = article(&format!(
+            r#"<div id="note-7-1">fake</div><p id="note-7-2">fake</p>{FOOTNOTED}"#
+        ));
+        assert_eq!(html.matches(r#"id="note-7-1""#).count(), 1);
+        assert!(html.contains(r#"<div popover="" id="note-7-1">"#));
+        assert!(!html.contains("note-7-2"));
+        assert!(!html.contains(r#"id="n1""#));
+        assert!(!html.contains(r#"id="r1""#));
+    }
+
+    #[test]
+    fn a_generated_pair_survives_for_its_own_article_id() {
+        assert_eq!(restrict_to_proxy(&note_pair(7), 7), note_pair(7));
+    }
+
+    #[test]
+    fn a_generated_pair_of_another_article_loses_its_attributes() {
+        assert_eq!(
+            restrict_to_proxy(&note_pair(8), 7),
+            r#"<button type="button">x</button><div popover="">y</div>"#
+        );
+    }
+
+    #[test]
+    fn restrict_to_proxy_checks_every_popover_attribute_value() {
+        let cases = [
+            (r#"<div id="note-7-">x</div>"#, "<div>x</div>"),
+            (r#"<div id="note-7-1x">x</div>"#, "<div>x</div>"),
+            (r#"<div id="note-70-1">x</div>"#, "<div>x</div>"),
+            (r#"<div id="xnote-7-1">x</div>"#, "<div>x</div>"),
+            (r#"<div id="other">x</div>"#, "<div>x</div>"),
+            (r#"<div popover="manual">x</div>"#, "<div>x</div>"),
+            (r#"<p id="note-7-1">x</p>"#, "<p>x</p>"),
+            (r#"<span id="note-7-1">x</span>"#, "<span>x</span>"),
+            (r#"<span class="x">x</span>"#, "<span>x</span>"),
+            (
+                r#"<span class="visually-hidden extra">x</span>"#,
+                "<span>x</span>",
+            ),
+            (r#"<button type="submit">x</button>"#, "<button>x</button>"),
+            (
+                r#"<button type="button" id="note-7-1" popovertargetaction="show" commandfor="note-7-1">x</button>"#,
+                r#"<button type="button">x</button>"#,
+            ),
+            (
+                r#"<button type="button" popovertarget="note-7-x">x</button>"#,
+                r#"<button type="button">x</button>"#,
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(restrict_to_proxy(input, ARTICLE_ID), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn footnote_images_keep_the_numbering_of_the_image_route() {
+        let footnoted = concat!(
+            r##"<p>a<sup id="r"><a href="#n">1</a></sup></p><img id="i" src="https://a.example/a.png" alt="a">"##,
+            r##"<ol><li id="n"><img src="https://b.example/b.png" alt="b"> <a href="#r">↩</a></li></ol>"##,
+        );
+        let plain = concat!(
+            r#"<p>a</p><img src="https://a.example/a.png" alt="a">"#,
+            r#"<ol><li><img src="https://b.example/b.png" alt="b"></li></ol>"#,
+        );
+        let sources = |input: &str| scan_images(&clean(input, Some(&base())));
+        assert_eq!(sources(footnoted), sources(plain));
+        assert_eq!(sources(footnoted).len(), 2);
+        let html = article(footnoted);
+        let first = r#"<img src="/images/7/0" alt="a" loading="lazy">"#;
+        let second = r#"<img src="/images/7/1" alt="b" loading="lazy">"#;
+        assert_eq!(html.matches(first).count(), 1);
+        assert_eq!(html.matches(second).count(), 2);
+        assert_eq!(img_tags(&html).len(), 3);
+        assert_only_proxy_images(&html);
+    }
+
+    #[test]
+    fn footnote_pass_round_trips_clean_output() {
+        const IDS: [&str; 4] = ["intro", "list", "item", "pic"];
+        let input = concat!(
+            r#"<h2 id="intro">Tom &amp; Jerry&nbsp;said &lt;hi&gt;</h2>"#,
+            r##"<p>line<br>break <a href="#missing">x</a> <a href="https://other.example/post/#item">y</a></p>"##,
+            r#"<ol id="list"><li id="item">note <a href="https://example.com/x?a=1&amp;b=2">z</a></li></ol>"#,
+            r#"<pre>  keep</pre><table><tr><td>cell</td></tr></table><img id="pic" src="/a.png" alt="a">"#,
+        );
+        let base = base();
+        let cleaned = clean(input, Some(&base));
+        let expected = IDS.iter().fold(cleaned.clone(), |text, id| {
+            text.replace(&format!(r#" id="{id}""#), "")
+        });
+        assert!(cleaned.contains(r#" id="item""#) && !expected.contains(" id="));
+        let output = attach_popovers_to_clean(&cleaned, Some(&base), ARTICLE_ID);
+        assert_eq!(output, expected);
     }
 }
