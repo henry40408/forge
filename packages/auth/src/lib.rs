@@ -1,5 +1,6 @@
 mod cookies;
 mod current_user;
+mod forward_auth;
 mod identity;
 mod pages;
 mod password;

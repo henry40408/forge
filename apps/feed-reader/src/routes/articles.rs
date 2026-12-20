@@ -142,7 +142,7 @@ mod tests {
     use axum::extract::ConnectInfo;
     use axum::http::header::{CONTENT_SECURITY_POLICY, COOKIE};
     use axum::http::{Request, Response};
-    use std::net::SocketAddr;
+    use std::net::{IpAddr, SocketAddr};
     use std::sync::{Arc, Mutex};
     use tower::ServiceExt;
     use url::Url;
@@ -161,8 +161,16 @@ mod tests {
 
     impl Harness {
         fn new() -> Self {
+            Self::trusting(Vec::new())
+        }
+
+        fn forward_auth() -> Self {
+            Self::trusting(vec![PROXY.parse().unwrap()])
+        }
+
+        fn trusting(trusted_proxies: Vec<IpAddr>) -> Self {
             let db = Arc::new(Mutex::new(open()));
-            let auth = Auth::new(Arc::clone(&db), vec![PROXY.parse().unwrap()]).unwrap();
+            let auth = Auth::new(Arc::clone(&db), trusted_proxies).unwrap();
             let (worker, _receiver) = worker::channel();
             let state = AppState::new(auth, Arc::clone(&db), Fetcher::without_discovery(), worker);
             Harness {
@@ -487,11 +495,13 @@ mod tests {
 
     #[tokio::test]
     async fn logout_is_offered_only_for_password_sessions() {
-        let harness = Harness::new();
-        let (_, cookie) = harness.subscribed_user("alice");
-        let session_body = text(harness.get_with_cookie("/", &cookie).await).await;
+        let password = Harness::new();
+        let (_, cookie) = password.subscribed_user("alice");
+        let session_body = text(password.get_with_cookie("/", &cookie).await).await;
         assert!(session_body.contains(r#"action="/logout""#));
-        let forwarded = harness.get("/", &[("remote-user", "bob")]).await;
+        let forwarded = Harness::forward_auth()
+            .get("/", &[("remote-user", "bob")])
+            .await;
         assert_eq!(forwarded.status(), StatusCode::OK);
         let forwarded_body = text(forwarded).await;
         assert!(!forwarded_body.contains("/logout"));

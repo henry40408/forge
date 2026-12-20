@@ -142,9 +142,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn anonymous_visitor_is_redirected_to_setup() {
+    async fn anonymous_visitor_is_forbidden() {
         let app = App::new();
         let response = app.send(anonymous("GET", "/favicons/1")).await;
-        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
 }

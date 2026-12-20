@@ -96,10 +96,18 @@ mod tests {
     const TRUSTED_PEER: &str = "10.0.0.1:4000";
     const OTHER_PEER: &str = "192.0.2.7:4000";
 
-    fn test_router() -> Router {
+    fn behind_proxy_router() -> Router {
+        let trusted = vec![TRUSTED_PEER.parse::<SocketAddr>().unwrap().ip()];
+        router_trusting(trusted)
+    }
+
+    fn password_router() -> Router {
+        router_trusting(Vec::new())
+    }
+
+    fn router_trusting(trusted: Vec<IpAddr>) -> Router {
         let conn = db_migrate::open_in_memory(MIGRATIONS).unwrap();
         let db = Arc::new(Mutex::new(conn));
-        let trusted = vec![TRUSTED_PEER.parse::<SocketAddr>().unwrap().ip()];
         let auth = Auth::new(Arc::clone(&db), trusted).unwrap();
         let (worker, _receiver) = worker::channel();
         routes::router(AppState::new(
@@ -115,9 +123,9 @@ mod tests {
         Request::builder().uri("/").extension(ConnectInfo(peer))
     }
 
-    async fn send(builder: Builder) -> Response {
+    async fn send(router: Router, builder: Builder) -> Response {
         let request = builder.body(Body::empty()).unwrap();
-        test_router().oneshot(request).await.unwrap()
+        router.oneshot(request).await.unwrap()
     }
 
     async fn body_text(response: Response) -> String {
@@ -588,7 +596,7 @@ mod tests {
     #[tokio::test]
     async fn forward_auth_user_sees_home_without_logout_form() {
         let builder = home_request(TRUSTED_PEER).header("remote-user", "alice");
-        let response = send(builder).await;
+        let response = send(behind_proxy_router(), builder).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
             response.headers()[axum::http::header::CONTENT_SECURITY_POLICY],
@@ -602,8 +610,52 @@ mod tests {
 
     #[tokio::test]
     async fn visitor_without_identity_is_sent_to_setup() {
-        let response = send(home_request(OTHER_PEER)).await;
+        let response = send(password_router(), home_request(OTHER_PEER)).await;
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
         assert_eq!(response.headers().get(LOCATION).unwrap(), "/setup");
+    }
+
+    fn request_from(peer: &str, method: &str, uri: &str) -> Builder {
+        let peer = peer.parse::<SocketAddr>().unwrap();
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("remote-user", "alice")
+            .header("sec-fetch-site", "same-origin")
+            .extension(ConnectInfo(peer))
+    }
+
+    #[tokio::test]
+    async fn untrusted_peer_gets_403_on_every_route() {
+        let routes = [
+            ("GET", "/"),
+            ("GET", "/articles/1"),
+            ("GET", "/sites/1"),
+            ("GET", "/subscriptions"),
+            ("GET", "/favicons/1"),
+            ("GET", "/images/1/1"),
+            ("GET", "/ui/style.css"),
+            ("GET", "/nope"),
+            ("POST", "/subscriptions"),
+        ];
+        for (method, uri) in routes {
+            let builder = request_from(OTHER_PEER, method, uri);
+            let response = send(behind_proxy_router(), builder).await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method} {uri}");
+            assert!(body_text(response).await.is_empty(), "{method} {uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn stylesheet_requires_remote_user_in_forward_auth_mode() {
+        let stylesheet = ui::style_href();
+        let without_header = Request::builder()
+            .uri(stylesheet.as_str())
+            .extension(ConnectInfo(TRUSTED_PEER.parse::<SocketAddr>().unwrap()));
+        let denied = send(behind_proxy_router(), without_header).await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        let with_header = request_from(TRUSTED_PEER, "GET", &stylesheet);
+        let served = send(behind_proxy_router(), with_header).await;
+        assert_eq!(served.status(), StatusCode::OK);
     }
 }

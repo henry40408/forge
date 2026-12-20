@@ -1,6 +1,7 @@
+use crate::forward_auth::{self, Denial};
+use crate::identity::forward_auth_username;
 use crate::routes::{Auth, ServerError, current_identity, signed_out_destination};
 use axum::extract::{ConnectInfo, FromRef, FromRequestParts};
-use axum::http::HeaderMap;
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Redirect, Response};
 use std::net::SocketAddr;
@@ -22,13 +23,14 @@ where
         let ConnectInfo(peer) = ConnectInfo::<SocketAddr>::from_request_parts(parts, state)
             .await
             .map_err(IntoResponse::into_response)?;
-        lookup(&Auth::from_ref(state), &parts.headers, peer)
+        lookup(&Auth::from_ref(state), parts, peer)
     }
 }
 
-fn lookup(auth: &Auth, headers: &HeaderMap, peer: SocketAddr) -> Result<CurrentUser, Response> {
-    let Some(identity) = current_identity(auth, headers, peer).map_err(database_error)? else {
-        return Err(signed_out_redirect(auth));
+fn lookup(auth: &Auth, parts: &Parts, peer: SocketAddr) -> Result<CurrentUser, Response> {
+    let Some(identity) = current_identity(auth, &parts.headers, peer).map_err(database_error)?
+    else {
+        return Err(signed_out_response(auth, parts, peer));
     };
     let user = identity.user();
     Ok(CurrentUser {
@@ -36,6 +38,20 @@ fn lookup(auth: &Auth, headers: &HeaderMap, peer: SocketAddr) -> Result<CurrentU
         username: user.username.clone(),
         can_log_out: identity.can_log_out(),
     })
+}
+
+fn signed_out_response(auth: &Auth, parts: &Parts, peer: SocketAddr) -> Response {
+    if auth.forward_auth_enabled() {
+        return forward_auth_rejection(auth, parts, peer);
+    }
+    signed_out_redirect(auth)
+}
+
+fn forward_auth_rejection(auth: &Auth, parts: &Parts, peer: SocketAddr) -> Response {
+    let cause = forward_auth_username(&parts.headers, peer.ip(), auth.trusted_proxies())
+        .err()
+        .unwrap_or(Denial::MissingRemoteUser);
+    forward_auth::reject(cause, peer.ip(), &parts.method, parts.uri.path())
 }
 
 fn signed_out_redirect(auth: &Auth) -> Response {
