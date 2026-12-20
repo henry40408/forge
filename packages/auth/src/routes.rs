@@ -154,7 +154,7 @@ fn is_same_origin(headers: &HeaderMap) -> bool {
             .all(is_same_origin_value);
     }
     let Some(origin) = headers.get(header::ORIGIN) else {
-        return true;
+        return false;
     };
     origin_matches_host(origin, headers)
 }
@@ -546,6 +546,10 @@ mod tests {
     }
 
     fn post_request(uri: &str) -> Builder {
+        bare_post_request(uri).header("sec-fetch-site", "same-origin")
+    }
+
+    fn bare_post_request(uri: &str) -> Builder {
         Request::builder()
             .method("POST")
             .uri(uri)
@@ -657,7 +661,7 @@ mod tests {
     async fn setup_submit_is_still_guarded_by_same_origin() {
         let app = TestApp::awaiting_setup();
         let body = setup_body("alice", "secret", "secret", SETUP_CODE);
-        let builder = post_request("/setup").header("sec-fetch-site", "cross-site");
+        let builder = bare_post_request("/setup").header("sec-fetch-site", "cross-site");
         let reply = app.send(builder, &body).await;
         assert_eq!(reply.status, StatusCode::FORBIDDEN);
         assert_eq!(app.user_count(), 0);
@@ -1007,7 +1011,7 @@ mod tests {
                 ("/logout", String::new()),
             ];
             for (uri, body) in bodies {
-                let builder = post_request(uri).header("sec-fetch-site", site);
+                let builder = bare_post_request(uri).header("sec-fetch-site", site);
                 let reply = app.send(builder, &body).await;
                 assert_eq!(reply.status, StatusCode::FORBIDDEN, "{uri} from {site:?}");
             }
@@ -1029,15 +1033,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn same_origin_and_none_and_missing_header_are_allowed() {
+    async fn same_origin_and_none_are_allowed() {
         let app = TestApp::new(None);
-        for site in [Some("same-origin"), Some("none"), None] {
-            let builder = match site {
-                Some(site) => post_request("/logout").header("sec-fetch-site", site),
-                None => post_request("/logout"),
-            };
+        for site in ["same-origin", "none"] {
+            let builder = bare_post_request("/logout").header("sec-fetch-site", site);
             let reply = app.send(builder, "").await;
             assert_redirect(&reply, "/login");
+        }
+    }
+
+    #[tokio::test]
+    async fn post_without_fetch_metadata_or_origin_is_forbidden() {
+        let app = TestApp::new(None);
+        for uri in ["/login", "/logout"] {
+            let reply = app.send(bare_post_request(uri), "").await;
+            assert_eq!(reply.status, StatusCode::FORBIDDEN, "{uri}");
         }
     }
 
@@ -1045,7 +1055,7 @@ mod tests {
     async fn origin_mismatching_host_is_forbidden_without_fetch_metadata() {
         let app = TestApp::new(None);
         for origin in ["https://evil.example", "http://evil.example", "null"] {
-            let builder = post_request("/logout")
+            let builder = bare_post_request("/logout")
                 .header(HOST, "app.test")
                 .header(ORIGIN, origin);
             let reply = app.send(builder, "").await;
@@ -1056,7 +1066,7 @@ mod tests {
     #[tokio::test]
     async fn origin_matching_host_ignores_case() {
         let app = TestApp::new(None);
-        let builder = post_request("/logout")
+        let builder = bare_post_request("/logout")
             .header(HOST, "Example.com:3000")
             .header(ORIGIN, "http://example.com:3000");
         let reply = app.send(builder, "").await;
@@ -1067,7 +1077,7 @@ mod tests {
     async fn origin_matching_host_is_allowed_without_fetch_metadata() {
         let app = TestApp::new(None);
         for origin in ["http://app.test", "https://app.test"] {
-            let builder = post_request("/logout")
+            let builder = bare_post_request("/logout")
                 .header(HOST, "app.test")
                 .header(ORIGIN, origin);
             let reply = app.send(builder, "").await;
@@ -1078,7 +1088,7 @@ mod tests {
     #[tokio::test]
     async fn any_cross_site_value_among_several_headers_is_forbidden() {
         let app = TestApp::new(None);
-        let builder = post_request("/logout")
+        let builder = bare_post_request("/logout")
             .header("sec-fetch-site", "same-origin")
             .header("sec-fetch-site", "cross-site");
         let reply = app.send(builder, "").await;

@@ -576,6 +576,7 @@ pub(super) mod test_support {
             .method(method)
             .uri(uri)
             .header("remote-user", user)
+            .header("sec-fetch-site", "same-origin")
             .extension(ConnectInfo(proxy))
     }
 
@@ -584,6 +585,7 @@ pub(super) mod test_support {
         Request::builder()
             .method(method)
             .uri(uri)
+            .header("sec-fetch-site", "same-origin")
             .extension(ConnectInfo(stranger))
             .body(Body::empty())
             .unwrap()
@@ -1757,18 +1759,6 @@ mod tests {
         assert_eq!(feed_state(&app, feed), ("now".to_owned(), 0, Some(0)));
         assert!(server.requests().is_empty());
         assert!(app.wakes.try_recv().is_err());
-    }
-
-    #[tokio::test]
-    async fn same_origin_post_is_accepted() {
-        let app = App::new();
-        app.add_user("alice");
-        let (mut parts, body) = upload("alice", NESTED_OPML.as_bytes()).into_parts();
-        parts
-            .headers
-            .insert("sec-fetch-site", "same-origin".parse().unwrap());
-        let response = app.send(Request::from_parts(parts, body)).await;
-        assert_eq!(response.status(), StatusCode::SEE_OTHER);
     }
 
     #[tokio::test]
