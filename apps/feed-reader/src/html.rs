@@ -73,9 +73,15 @@ mod tests {
     fn page_links_shared_assets_and_has_no_inline_code() {
         let html = checked_page("/", true);
         let link = format!(r#"<link rel="stylesheet" href="{}">"#, ui::style_href());
-        let script = format!(r#"<script src="{}" defer></script>"#, ui::local_time_href());
+        let local_time = format!(r#"<script src="{}" defer></script>"#, ui::local_time_href());
+        let reading_position = format!(
+            r#"<script src="{}" defer></script>"#,
+            ui::reading_position_href()
+        );
         assert!(html.contains(&link));
-        assert!(html.contains(&script));
+        assert!(html.contains(&local_time));
+        assert!(html.contains(&reading_position));
+        assert_eq!(html.matches("<script").count(), 2);
         assert!(!html.contains("<style"));
         assert!(!html.contains("style="));
         assert!(!html.contains("<script>"));

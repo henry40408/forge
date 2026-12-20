@@ -6,8 +6,10 @@ use axum::routing::get;
 
 const STYLE: &str = include_str!("../static/style.css");
 const LOCAL_TIME: &str = include_str!("../static/local-time.js");
+const READING_POSITION: &str = include_str!("../static/reading-position.js");
 const STYLE_VERSION: u64 = content_version(STYLE.as_bytes());
 const LOCAL_TIME_VERSION: u64 = content_version(LOCAL_TIME.as_bytes());
+const READING_POSITION_VERSION: u64 = content_version(READING_POSITION.as_bytes());
 const VERSIONED: &str = "public, max-age=31536000, immutable";
 const UNVERSIONED: &str = "no-cache";
 
@@ -15,6 +17,7 @@ pub fn router<S: Clone + Send + Sync + 'static>() -> Router<S> {
     Router::new()
         .route("/ui/style.css", get(style))
         .route("/ui/local-time.js", get(local_time))
+        .route("/ui/reading-position.js", get(reading_position))
 }
 
 pub fn style_href() -> String {
@@ -25,12 +28,20 @@ pub fn local_time_href() -> String {
     format!("/ui/local-time.js?{}", local_time_query())
 }
 
+pub fn reading_position_href() -> String {
+    format!("/ui/reading-position.js?{}", reading_position_query())
+}
+
 fn style_query() -> String {
     format!("v={STYLE_VERSION:016x}")
 }
 
 fn local_time_query() -> String {
     format!("v={LOCAL_TIME_VERSION:016x}")
+}
+
+fn reading_position_query() -> String {
+    format!("v={READING_POSITION_VERSION:016x}")
 }
 
 const fn content_version(bytes: &[u8]) -> u64 {
@@ -52,6 +63,11 @@ async fn style(RawQuery(query): RawQuery) -> Response {
 async fn local_time(RawQuery(query): RawQuery) -> Response {
     let cache = cache_policy(query, &local_time_query());
     static_file("text/javascript; charset=utf-8", LOCAL_TIME, cache)
+}
+
+async fn reading_position(RawQuery(query): RawQuery) -> Response {
+    let cache = cache_policy(query, &reading_position_query());
+    static_file("text/javascript; charset=utf-8", READING_POSITION, cache)
 }
 
 fn cache_policy(query: Option<String>, current: &str) -> &'static str {
@@ -105,6 +121,13 @@ mod tests {
             local_time_href(),
             format!("/ui/local-time.js?v={}", file_version("local-time.js"))
         );
+        assert_eq!(
+            reading_position_href(),
+            format!(
+                "/ui/reading-position.js?v={}",
+                file_version("reading-position.js")
+            )
+        );
     }
 
     #[tokio::test]
@@ -124,10 +147,16 @@ mod tests {
         assert_eq!(current.headers()[CACHE_CONTROL], VERSIONED);
         let script = local_time(RawQuery(Some(local_time_query()))).await;
         assert_eq!(script.headers()[CACHE_CONTROL], VERSIONED);
+        let script = reading_position(RawQuery(Some(reading_position_query()))).await;
+        assert_eq!(script.headers()[CACHE_CONTROL], VERSIONED);
         for query in [None, Some("v=0".to_owned()), Some(local_time_query())] {
             let response = style(RawQuery(query.clone())).await;
             assert_eq!(response.headers()[CACHE_CONTROL], UNVERSIONED, "{query:?}");
+            let response = reading_position(RawQuery(query.clone())).await;
+            assert_eq!(response.headers()[CACHE_CONTROL], UNVERSIONED, "{query:?}");
         }
+        let response = local_time(RawQuery(Some(reading_position_query()))).await;
+        assert_eq!(response.headers()[CACHE_CONTROL], UNVERSIONED);
     }
 
     #[tokio::test]
@@ -140,6 +169,19 @@ mod tests {
         assert_eq!(response.headers()[X_CONTENT_TYPE_OPTIONS], "nosniff");
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let file = concat!(env!("CARGO_MANIFEST_DIR"), "/static/local-time.js");
+        assert_eq!(body, std::fs::read(file).unwrap());
+    }
+
+    #[tokio::test]
+    async fn reading_position_serves_the_script_as_javascript() {
+        let response = reading_position(RawQuery(None)).await;
+        assert_eq!(
+            response.headers()[CONTENT_TYPE],
+            "text/javascript; charset=utf-8"
+        );
+        assert_eq!(response.headers()[X_CONTENT_TYPE_OPTIONS], "nosniff");
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let file = concat!(env!("CARGO_MANIFEST_DIR"), "/static/reading-position.js");
         assert_eq!(body, std::fs::read(file).unwrap());
     }
 }

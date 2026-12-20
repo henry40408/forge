@@ -1,5 +1,7 @@
 use crate::CLASSES;
-use crate::assets::{local_time_href, style_href};
+use crate::assets::{local_time_href, reading_position_href, style_href};
+
+const REMEMBER_POSITION: &str = "data-remember-position";
 
 struct Attribute {
     name: String,
@@ -41,6 +43,7 @@ fn violations(html: &str) -> Vec<String> {
         rest = consume_markup(&rest[open + 1..], &mut found, &mut tags);
     }
     found.extend(popover_violations(&tags));
+    found.extend(remember_position_violations(&tags));
     found
 }
 
@@ -177,6 +180,11 @@ fn attribute_violations(tag: &Tag, attribute: &Attribute) -> Vec<String> {
     if name == "style" || name.starts_with("on") {
         return vec![format!("{name} attribute on <{element}>")];
     }
+    if name == REMEMBER_POSITION && element != "article" {
+        return vec![format!(
+            "{name} attribute on <{element}>, only <article> may have it"
+        )];
+    }
     if name != "class" {
         return Vec::new();
     }
@@ -192,11 +200,14 @@ fn script_violation(tag: &Tag) -> Option<String> {
     let Some(src) = tag.value_of("src") else {
         return Some("<script> without src".to_owned());
     };
-    let expected = local_time_href();
-    if src == expected {
+    let local_time = local_time_href();
+    let reading_position = reading_position_href();
+    if src == local_time || src == reading_position {
         return None;
     }
-    Some(format!("<script src=\"{src}\"> is not {expected}"))
+    Some(format!(
+        "<script src=\"{src}\"> is not {local_time} or {reading_position}"
+    ))
 }
 
 fn stylesheet_violation(tag: &Tag) -> Option<String> {
@@ -214,6 +225,19 @@ fn stylesheet_violation(tag: &Tag) -> Option<String> {
     }
     Some(format!(
         "<link rel=\"stylesheet\" href=\"{href}\"> is not {expected}"
+    ))
+}
+
+fn remember_position_violations(tags: &[Tag]) -> Option<String> {
+    let remembered = tags
+        .iter()
+        .filter(|tag| tag.name == "article" && tag.has(REMEMBER_POSITION))
+        .count();
+    if remembered <= 1 {
+        return None;
+    }
+    Some(format!(
+        "{remembered} <article> elements have {REMEMBER_POSITION}, at most 1 allowed"
     ))
 }
 
@@ -356,8 +380,10 @@ mod tests {
     }
 
     #[test]
-    fn a_script_other_than_the_local_time_asset_is_rejected() {
-        let expected = format!("is not {}", local_time_href());
+    fn a_script_other_than_the_two_script_assets_is_rejected() {
+        let local_time = local_time_href();
+        let reading_position = reading_position_href();
+        let expected = format!("is not {local_time} or {reading_position}");
         for src in [
             "/x.js",
             "//ui/x.js",
@@ -367,18 +393,16 @@ mod tests {
             "/ui/../x.js",
             "/ui/local-time.js",
             "/ui/local-time.js?v=0123456789abcdef",
+            "/ui/reading-position.js",
+            "/ui/reading-position.js?v=0123456789abcdef",
             "/ui/style.css?v=0123456789abcdef",
         ] {
             rejected(&script_with(src), &expected);
         }
-        rejected(
-            &script_with(&format!("{}&x=1", local_time_href())),
-            &expected,
-        );
-        rejected(
-            &script_with(&format!("{}/../x.js", local_time_href())),
-            &expected,
-        );
+        for href in [&local_time, &reading_position] {
+            rejected(&script_with(&format!("{href}&x=1")), &expected);
+            rejected(&script_with(&format!("{href}/../x.js")), &expected);
+        }
         rejected(&script_with(&style_href()), &expected);
     }
 
@@ -387,8 +411,9 @@ mod tests {
         assert_eq!(
             violations(&script_with("/x.js")),
             [format!(
-                "<script src=\"/x.js\"> is not {}",
-                local_time_href()
+                "<script src=\"/x.js\"> is not {} or {}",
+                local_time_href(),
+                reading_position_href()
             )]
         );
         assert_eq!(
@@ -401,11 +426,12 @@ mod tests {
     }
 
     #[test]
-    fn a_script_with_the_local_time_asset_and_no_body_is_accepted() {
-        let href = local_time_href();
-        accepted(&format!(r#"<script src="{href}" defer></script>"#));
-        accepted(&format!(r#"<script defer src='{href}'></script><p>x</p>"#));
-        accepted(&format!("<script src={href}></script>"));
+    fn a_script_with_a_script_asset_and_no_body_is_accepted() {
+        for href in [local_time_href(), reading_position_href()] {
+            accepted(&format!(r#"<script src="{href}" defer></script>"#));
+            accepted(&format!(r#"<script defer src='{href}'></script><p>x</p>"#));
+            accepted(&format!("<script src={href}></script>"));
+        }
     }
 
     #[test]
@@ -428,6 +454,44 @@ mod tests {
             &expected,
         );
         rejected(&stylesheet_with(&local_time_href()), &expected);
+    }
+
+    #[test]
+    fn the_remember_attribute_is_accepted_on_one_article() {
+        accepted("<article data-remember-position><p>x</p></article>");
+        accepted(r#"<ARTICLE DATA-REMEMBER-POSITION=""><p>x</p></ARTICLE>"#);
+        accepted("<article data-remember-position>a</article><article>b</article>");
+    }
+
+    #[test]
+    fn the_remember_attribute_on_another_element_is_rejected() {
+        rejected(
+            "<div data-remember-position>x</div>",
+            "data-remember-position attribute on <div>",
+        );
+        rejected(
+            "<article><section data-remember-position>x</section></article>",
+            "data-remember-position attribute on <section>",
+        );
+    }
+
+    #[test]
+    fn attributes_that_only_resemble_the_remember_attribute_are_accepted() {
+        accepted("<div data-remember-position-x>x</div>");
+        accepted("<div data-remember-positions>x</div>");
+        accepted(r#"<div data-remember="1">x</div>"#);
+    }
+
+    #[test]
+    fn a_second_article_with_the_remember_attribute_is_rejected() {
+        rejected(
+            "<article data-remember-position>a</article><article data-remember-position>b</article>",
+            "2 <article> elements have data-remember-position",
+        );
+        rejected(
+            "<article data-remember-position><article data-remember-position>b</article></article>",
+            "2 <article> elements have data-remember-position",
+        );
     }
 
     #[test]

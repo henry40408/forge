@@ -170,6 +170,21 @@ mod tests {
         assert!(response.headers().get(CONTENT_SECURITY_POLICY).is_none());
     }
 
+    #[tokio::test]
+    async fn reading_position_script_is_served_as_javascript_without_html_csp() {
+        let response = send(test_router(), get_request(&ui::reading_position_href())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[CONTENT_TYPE],
+            "text/javascript; charset=utf-8"
+        );
+        assert_eq!(
+            response.headers()[CACHE_CONTROL],
+            "public, max-age=31536000, immutable"
+        );
+        assert!(response.headers().get(CONTENT_SECURITY_POLICY).is_none());
+    }
+
     fn same_origin_router() -> Router {
         Router::new()
             .route("/", post(|| async {}))

@@ -1,4 +1,4 @@
-use crate::assets::{local_time_href, style_href};
+use crate::assets::{local_time_href, reading_position_href, style_href};
 use axum::response::Html;
 
 pub struct Header<'a> {
@@ -19,9 +19,10 @@ pub fn escape(text: &str) -> String {
 pub fn page(title: &str, header: &str, body: &str) -> Html<String> {
     let title = escape(title);
     let style = style_href();
-    let script = local_time_href();
+    let local_time = local_time_href();
+    let reading_position = reading_position_href();
     Html(format!(
-        r#"<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>{title}</title><link rel="stylesheet" href="{style}"><script src="{script}" defer></script></head><body>{header}<main>{body}</main></body></html>"#
+        r#"<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>{title}</title><link rel="stylesheet" href="{style}"><script src="{local_time}" defer></script><script src="{reading_position}" defer></script></head><body>{header}<main>{body}</main></body></html>"#
     ))
 }
 
@@ -82,13 +83,19 @@ mod tests {
     }
 
     #[test]
-    fn page_links_the_versioned_stylesheet_and_script() {
+    fn page_links_the_versioned_stylesheet_and_scripts() {
         let html = page("首頁", "", "<p>x</p>").0;
         let link = format!(r#"<link rel="stylesheet" href="{}">"#, style_href());
-        let script = format!(r#"<script src="{}" defer></script>"#, local_time_href());
+        let local_time = format!(r#"<script src="{}" defer></script>"#, local_time_href());
+        let reading_position = format!(
+            r#"<script src="{}" defer></script>"#,
+            reading_position_href()
+        );
         assert!(html.contains(&link));
-        assert!(html.contains(&script));
-        assert_eq!(html.matches("<script").count(), 1);
+        assert!(html.contains(&local_time));
+        assert!(html.contains(&reading_position));
+        assert_eq!(html.matches("<script").count(), 2);
+        assert!(html.contains(&format!("{link}{local_time}{reading_position}</head>")));
         assert!(!html.contains("<style"));
         assert!(!html.contains("style="));
     }
