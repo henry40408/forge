@@ -35,6 +35,7 @@
   - 每個裝置顯示瀏覽器、作業系統、登入時間和最近使用時間（精確到 1 小時）；不記錄 IP。
 - 身為不是 admin 的使用者，我只能管理自己的帳號，看不到其他使用者。
 - 身為 admin，我可以新增使用者；app 產生一次性的臨時密碼，只顯示給我看一次。
+  - 只有英文字母大小寫不同的使用者名稱，視為已經有人使用。
   - 啟用 forward-auth 時不提供；使用者由 proxy 管理。
   - 使用者用臨時密碼登入後，必須先改成自己的密碼，才能使用 app。
   - 安全：臨時密碼由 app 隨機產生，admin 不能自己指定。
@@ -45,8 +46,19 @@
   - 啟用 forward-auth 時不提供。
 - 身為 admin，我可以把其他使用者設為 admin。
   - 只有一個 admin 時，admin 忘記密碼就無法重設。
+- 身為 admin，我可以取消任何 admin 的 admin 身分，包括我自己。
+  - 只剩一個 admin 時，不能取消。
+  - 沒有啟用 forward-auth 時，沒有密碼的 admin 不算在內。
+- 身為 admin，我可以停用或恢復其他使用者。
+  - 安全：停用後，這個使用者的所有 session 立即失效，也不能再登入。
+  - 啟用 forward-auth 時，被停用的使用者通過 proxy 驗證後仍然被拒絕。
+  - 停用不刪除這個使用者在 app 裡的資料。
+  - 不能停用 admin；要先取消 admin 身分。
+  - 重設被停用使用者的密碼，不會恢復這個使用者。
+  - 被停用的使用者要先恢復，才能設為 admin。
 - 身為 admin，我做的管理操作都有紀錄，而且每次都要先確認是我本人。
-  - 安全：新增使用者、重設密碼、設為 admin 之前，必須再輸入一次自己的密碼。
+  - 安全：新增使用者、重設密碼、設定或取消 admin、停用或恢復使用者之前，必須再輸入一次自己的密碼。
+  - 安全：再次輸入的密碼連續錯誤時，和登入共用同一個失敗計數與等待時間。
   - 啟用 forward-auth 時，重新確認身分交給 proxy。
   - 安全：這些操作都寫進 log，記錄是哪個 admin 對哪個使用者做的。
 - 身為使用者，通過 reverse proxy 驗證後，我可以直接使用 app，不必再登入。
@@ -56,6 +68,7 @@
   - 安全：啟用 forward-auth 時，不是來自受信任 proxy IP 的連線一律拒絕。
   - 安全：使用者名稱取自受信任 proxy 傳來的 `Remote-User` header，其他來源的 header 一律忽略。
   - 使用者不存在時，自動建立沒有密碼的帳號。
+  - 安全：使用者名稱只有英文字母大小寫不同時，視為已經存在：不自動建立，請求被拒絕。
   - 關閉 forward-auth 後，由它建立的帳號沒有密碼，要由 admin 產生臨時密碼才能登入。
   - 所有帳號都沒有密碼時，關閉 forward-auth 後沒有人能登入。
   - 安全：啟用 forward-auth 時，不能用密碼登入；沒有 `Remote-User` header 的請求一律拒絕。
@@ -68,6 +81,14 @@
   - 文字與背景的對比至少符合 WCAG 2.2 AA。
   - 只用鍵盤就能操作，焦點位置清楚可見。
   - 不依賴 JavaScript，也不從外部載入字型或資源。
+
+# adblocker
+
+# bookmark-manager
+
+# comic-reader
+
+# cron-watcher
 
 # feed-reader
 
@@ -169,3 +190,13 @@
   - 安全：抓取 favicon 時套用和訂閱相同的 IP 限制。
   - 安全：只接受 PNG、ICO、GIF、JPEG、WebP 和 SVG，且不超過 100 KB。
   - 安全：提供 favicon 時一律帶上禁止執行程式碼的 header，SVG 也不必另外 sanitize。
+
+# lua-runner
+
+# mcp-proxy
+
+# note-shelf
+
+# smart-home
+
+# workout-tracker
