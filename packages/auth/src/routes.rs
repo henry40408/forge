@@ -1,5 +1,6 @@
 use crate::forward_auth;
 use crate::identity::{self, Identity};
+use crate::password_policy::{PasswordProblem, check_new_password};
 use crate::users::{self, User};
 use crate::{cookies, pages, password, sessions, setup_code};
 use axum::extract::{ConnectInfo, Request, State};
@@ -225,6 +226,20 @@ struct Credentials {
     password: String,
 }
 
+enum SetupRejection {
+    Invalid,
+    WeakPassword(PasswordProblem),
+}
+
+impl SetupRejection {
+    fn message(&self) -> &'static str {
+        match self {
+            Self::Invalid => SETUP_FAILED,
+            Self::WeakPassword(problem) => problem.message(),
+        }
+    }
+}
+
 fn now() -> i64 {
     let elapsed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -277,15 +292,16 @@ fn setup_is_open(state: &Auth) -> rusqlite::Result<bool> {
     Ok(users::count(&state.lock_db())? == 0)
 }
 
-fn setup_credentials(state: &Auth, fields: &FormFields) -> Option<Credentials> {
+fn setup_credentials(state: &Auth, fields: &FormFields) -> Result<Credentials, SetupRejection> {
     let username = field(fields, "username").trim();
     let password = field(fields, "password");
     let passwords_match = password == field(fields, "password_confirmation");
     let code_matches = state.setup_code_matches(field(fields, "setup_code"));
     if username.is_empty() || password.is_empty() || !passwords_match || !code_matches {
-        return None;
+        return Err(SetupRejection::Invalid);
     }
-    Some(Credentials {
+    check_new_password(password, username).map_err(SetupRejection::WeakPassword)?;
+    Ok(Credentials {
         username: username.to_owned(),
         password: password.to_owned(),
     })
@@ -367,7 +383,7 @@ async fn setup_form(
     if !setup_is_open(&state)? {
         return Ok(not_found());
     }
-    Ok(pages::secured(pages::setup_page(None)))
+    Ok(pages::secured(pages::setup_page(None, "")))
 }
 
 async fn setup_submit(
@@ -382,9 +398,13 @@ async fn setup_submit(
     if !setup_is_open(&state)? {
         return Ok(not_found());
     }
-    let Some(credentials) = setup_credentials(&state, &fields) else {
-        let page = pages::secured(pages::setup_page(Some(SETUP_FAILED)));
-        return Ok((StatusCode::BAD_REQUEST, page).into_response());
+    let credentials = match setup_credentials(&state, &fields) {
+        Ok(credentials) => credentials,
+        Err(rejection) => {
+            let username = field(&fields, "username").trim();
+            let page = pages::secured(pages::setup_page(Some(rejection.message()), username));
+            return Ok((StatusCode::BAD_REQUEST, page).into_response());
+        }
     };
     let password_hash = hash_password(&state, credentials.password).await?;
     let Some(token) = create_first_session(&state, &credentials.username, &password_hash)? else {
@@ -434,6 +454,7 @@ async fn logout(State(state): State<Auth>, headers: HeaderMap) -> Result<Respons
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::password_policy::PasswordProblem;
     use crate::{CurrentUser, MIGRATIONS, PAGE_CSP};
     use axum::body::{Body, to_bytes};
     use axum::extract::connect_info::MockConnectInfo;
@@ -449,6 +470,7 @@ mod tests {
     const TRUSTED_PEER: &str = "10.0.0.1:4000";
     const OTHER_PEER: &str = "192.0.2.7:4000";
     const SETUP_CODE: &str = "ABCD2345";
+    const VALID_PASSWORD: &str = "correct-horse-battery";
     const FORM: &str = "application/x-www-form-urlencoded";
     const SESSION_PREFIX: &str = "__Host-session=";
 
@@ -649,7 +671,7 @@ mod tests {
     }
 
     async fn setup_as(app: &TestApp, username: &str) -> Reply {
-        let body = setup_body(username, "secret", "secret", SETUP_CODE);
+        let body = setup_body(username, VALID_PASSWORD, VALID_PASSWORD, SETUP_CODE);
         app.send(post_request("/setup"), &body).await
     }
 
@@ -723,7 +745,7 @@ mod tests {
     #[tokio::test]
     async fn setup_error_rerender_is_secured() {
         let app = TestApp::awaiting_setup();
-        let body = setup_body("alice", "secret", "different", SETUP_CODE);
+        let body = setup_body("alice", VALID_PASSWORD, "different", SETUP_CODE);
         let reply = app.send(post_request("/setup"), &body).await;
         assert_eq!(reply.status, StatusCode::BAD_REQUEST);
         assert!(reply.body.contains(SETUP_FAILED));
@@ -733,7 +755,7 @@ mod tests {
     #[tokio::test]
     async fn setup_submit_is_still_guarded_by_same_origin() {
         let app = TestApp::awaiting_setup();
-        let body = setup_body("alice", "secret", "secret", SETUP_CODE);
+        let body = setup_body("alice", VALID_PASSWORD, VALID_PASSWORD, SETUP_CODE);
         let builder = bare_post_request("/setup").header("sec-fetch-site", "cross-site");
         let reply = app.send(builder, &body).await;
         assert_eq!(reply.status, StatusCode::FORBIDDEN);
@@ -763,7 +785,7 @@ mod tests {
         assert_eq!(app.user_count(), 1);
         assert_eq!(app.session_count(), 1);
         let hash = app.password_hash_of("alice").unwrap();
-        assert!(password::verify("secret", &hash));
+        assert!(password::verify(VALID_PASSWORD, &hash));
         let cookie = reply.session_cookie();
         let home = app.send(with_cookie(get_request("/"), &cookie), "").await;
         assert_eq!(home.status, StatusCode::OK);
@@ -785,7 +807,7 @@ mod tests {
     #[tokio::test]
     async fn setup_accepts_lowercase_code_and_trims_username() {
         let app = TestApp::awaiting_setup();
-        let body = setup_body("%20alice%20", "secret", "secret", "abcd2345");
+        let body = setup_body("%20alice%20", VALID_PASSWORD, VALID_PASSWORD, "abcd2345");
         let reply = app.send(post_request("/setup"), &body).await;
         assert_redirect(&reply, "/");
         assert!(app.password_hash_of("alice").is_some());
@@ -794,7 +816,7 @@ mod tests {
     #[tokio::test]
     async fn setup_with_wrong_code_creates_no_user() {
         let app = TestApp::awaiting_setup();
-        let body = setup_body("alice", "secret", "secret", "ZZZZ2222");
+        let body = setup_body("alice", VALID_PASSWORD, VALID_PASSWORD, "ZZZZ2222");
         let reply = app.send(post_request("/setup"), &body).await;
         assert_eq!(reply.status, StatusCode::BAD_REQUEST);
         assert!(reply.body.contains(SETUP_FAILED));
@@ -808,7 +830,7 @@ mod tests {
     #[tokio::test]
     async fn setup_with_mismatched_passwords_creates_no_user() {
         let app = TestApp::awaiting_setup();
-        let body = setup_body("alice", "secret", "different", SETUP_CODE);
+        let body = setup_body("alice", VALID_PASSWORD, "different", SETUP_CODE);
         let reply = app.send(post_request("/setup"), &body).await;
         assert_eq!(reply.status, StatusCode::BAD_REQUEST);
         assert!(reply.body.contains(SETUP_FAILED));
@@ -819,10 +841,10 @@ mod tests {
     async fn setup_with_empty_fields_creates_no_user() {
         let app = TestApp::awaiting_setup();
         let bodies = [
-            setup_body("", "secret", "secret", SETUP_CODE),
-            setup_body("%20%20", "secret", "secret", SETUP_CODE),
+            setup_body("", VALID_PASSWORD, VALID_PASSWORD, SETUP_CODE),
+            setup_body("%20%20", VALID_PASSWORD, VALID_PASSWORD, SETUP_CODE),
             setup_body("alice", "", "", SETUP_CODE),
-            setup_body("alice", "secret", "secret", ""),
+            setup_body("alice", VALID_PASSWORD, VALID_PASSWORD, ""),
             "username=alice".to_owned(),
             String::new(),
         ];
@@ -832,6 +854,93 @@ mod tests {
             assert!(reply.body.contains(SETUP_FAILED));
         }
         assert_eq!(app.user_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn setup_with_a_weak_password_names_the_broken_rule_and_creates_no_user() {
+        let app = TestApp::awaiting_setup();
+        let cases = [
+            ("alice", "abc1234", PasswordProblem::TooShort),
+            ("alice", "xALICEx-horse", PasswordProblem::ContainsUsername),
+            (
+                "%20alice%20",
+                "xALICEx-horse",
+                PasswordProblem::ContainsUsername,
+            ),
+            ("alice", "iloveyou", PasswordProblem::Common),
+        ];
+        for (username, password, problem) in cases {
+            let body = setup_body(username, password, password, SETUP_CODE);
+            let reply = app.send(post_request("/setup"), &body).await;
+            assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{password}");
+            assert!(reply.body.contains(problem.message()), "{password}");
+            assert!(!reply.body.contains(password), "{password}");
+            assert!(!reply.body.contains(SETUP_CODE), "{password}");
+            assert!(reply.set_cookie().is_none(), "{password}");
+            assert_secured_page(&reply);
+        }
+        assert_eq!(app.user_count(), 0);
+        assert_eq!(app.session_count(), 0);
+        assert!(app.state.setup_code_is_set());
+        let retry = setup_as(&app, "alice").await;
+        assert_redirect(&retry, "/");
+    }
+
+    #[tokio::test]
+    async fn setup_failures_before_the_password_rules_keep_the_generic_message() {
+        let app = TestApp::awaiting_setup();
+        let policy_problems = [
+            PasswordProblem::TooShort,
+            PasswordProblem::ContainsUsername,
+            PasswordProblem::Common,
+        ];
+        let bodies = [
+            setup_body("alice", "password", "password", "ZZZZ2222"),
+            setup_body("alice", "password", "different", SETUP_CODE),
+            setup_body("", "password", "password", SETUP_CODE),
+        ];
+        for body in bodies {
+            let reply = app.send(post_request("/setup"), &body).await;
+            assert_eq!(reply.status, StatusCode::BAD_REQUEST, "body: {body}");
+            assert!(reply.body.contains(SETUP_FAILED), "body: {body}");
+            for problem in &policy_problems {
+                assert!(!reply.body.contains(problem.message()), "body: {body}");
+            }
+        }
+        assert_eq!(app.user_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn setup_rejections_keep_the_escaped_username_in_the_form() {
+        let app = TestApp::awaiting_setup();
+        let bodies = [
+            setup_body("a%22b%3C", "abc1234", "abc1234", SETUP_CODE),
+            setup_body("a%22b%3C", VALID_PASSWORD, "different", SETUP_CODE),
+        ];
+        for body in bodies {
+            let reply = app.send(post_request("/setup"), &body).await;
+            assert_eq!(reply.status, StatusCode::BAD_REQUEST, "body: {body}");
+            assert!(
+                reply.body.contains(r#"value="a&quot;b&lt;""#),
+                "body: {body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn setup_stores_the_password_without_changing_its_case() {
+        let app = TestApp::awaiting_setup();
+        let password = "Correct-Horse-Battery";
+        let body = setup_body("alice", password, password, SETUP_CODE);
+        let reply = app.send(post_request("/setup"), &body).await;
+        assert_redirect(&reply, "/");
+        let lowercase = login_body("alice", &password.to_lowercase());
+        let wrong_case = app.send(post_request("/login"), &lowercase).await;
+        assert_eq!(wrong_case.status, StatusCode::UNAUTHORIZED);
+        let exact = app
+            .send(post_request("/login"), &login_body("alice", password))
+            .await;
+        assert_redirect(&exact, "/");
     }
 
     #[tokio::test]
@@ -846,7 +955,7 @@ mod tests {
     #[tokio::test]
     async fn login_error_rerender_is_secured() {
         let app = TestApp::new(None);
-        app.add_user_with_password("alice", "secret");
+        app.add_user_with_password("alice", VALID_PASSWORD);
         let reply = app
             .send(post_request("/login"), &login_body("alice", "wrong"))
             .await;
@@ -868,8 +977,8 @@ mod tests {
     #[tokio::test]
     async fn login_with_correct_password_signs_in() {
         let app = TestApp::new(None);
-        app.add_user_with_password("alice", "secret");
-        let body = login_body("%20alice%20", "secret");
+        app.add_user_with_password("alice", VALID_PASSWORD);
+        let body = login_body("%20alice%20", VALID_PASSWORD);
         let reply = app.send(post_request("/login"), &body).await;
         assert_redirect(&reply, "/");
         assert_eq!(app.session_count(), 1);
@@ -907,9 +1016,9 @@ mod tests {
     #[tokio::test]
     async fn logout_invalidates_the_session() {
         let app = TestApp::new(None);
-        app.add_user_with_password("alice", "secret");
+        app.add_user_with_password("alice", VALID_PASSWORD);
         let login = app
-            .send(post_request("/login"), &login_body("alice", "secret"))
+            .send(post_request("/login"), &login_body("alice", VALID_PASSWORD))
             .await;
         let cookie = login.session_cookie();
         let reply = app
@@ -941,9 +1050,9 @@ mod tests {
     #[tokio::test]
     async fn only_logout_sends_clear_site_data() {
         let app = TestApp::new(None);
-        app.add_user_with_password("alice", "secret");
+        app.add_user_with_password("alice", VALID_PASSWORD);
         let login = app
-            .send(post_request("/login"), &login_body("alice", "secret"))
+            .send(post_request("/login"), &login_body("alice", VALID_PASSWORD))
             .await;
         assert_eq!(login.header(CLEAR_SITE_DATA), None);
         let form = app.send(get_request("/login"), "").await;
@@ -1119,7 +1228,7 @@ mod tests {
             let bodies = [
                 (
                     "/setup",
-                    setup_body("alice", "secret", "secret", SETUP_CODE),
+                    setup_body("alice", VALID_PASSWORD, VALID_PASSWORD, SETUP_CODE),
                 ),
                 ("/login", login_body("alice", "secret")),
                 ("/logout", String::new()),
