@@ -32,3 +32,4 @@
 - Content shown in place uses the native `popover` attribute
 - No CSS, JS, `<style>`, `style=`, or inline scripts in apps
 - Every page test calls `ui::assert_contract`
+- `<article data-remember-position>` returns the reader to where they left off
