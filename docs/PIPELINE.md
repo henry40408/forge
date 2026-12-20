@@ -20,6 +20,7 @@
 3. Implement (Medium)
    - Split the design into tasks.
    - Low subagents implement and test each task.
+   - A large task gets two subagents in parallel: one writes the tests from the design, one writes the code.
 4. Review (High)
    - Separate High models review the result adversarially against the design, user stories, and principles.
    - Return to Implement when findings exist. After 2 failed rounds, stop and ask the owner.
@@ -32,10 +33,14 @@
 - Other changes get one reviewer.
 - Reviewers run the design's checks and the tests before reading code.
 - From the second round, review only the previous findings and what changed.
+- Each reviewer works in its own worktree and leaves tracked files unchanged.
 
 ## Agents
 
 - Every browser or server step has a time limit; after two failures, skip it and report it unverified.
+- Each round starts a fresh agent; agents hand off through files, not by resuming.
+- Performance experiments use release builds.
+- Build time compares rebuilds of the changed crates on an idle machine.
 
 ## Shortcuts
 
