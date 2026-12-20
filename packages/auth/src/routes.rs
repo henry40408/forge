@@ -1,10 +1,12 @@
+use crate::account;
 use crate::audit::{Audit, Event, Reason};
 use crate::forward_auth;
 use crate::identity::{self, Identity};
 use crate::password_policy::{PasswordProblem, check_new_password};
+use crate::sessions::NewSession;
 use crate::throttle::{CAPACITY, Room, Throttle, throttle_key};
 use crate::users::{self, User};
-use crate::{cookies, pages, password, sessions, setup_code};
+use crate::{PageShell, cookies, device, pages, password, sessions, setup_code};
 use axum::extract::{ConnectInfo, Request, State};
 use axum::handler::Handler;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
@@ -29,7 +31,7 @@ const SETUP_FAILED: &str = "無法建立使用者，請確認所有欄位與 set
 const SETUP_PATH: &str = "/setup";
 const SETUP_KEY: u64 = 0;
 
-type FormFields = HashMap<String, String>;
+pub(crate) type FormFields = HashMap<String, String>;
 type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
 
 #[derive(Clone)]
@@ -39,23 +41,29 @@ pub struct Auth {
     trusted_proxies: Arc<Vec<IpAddr>>,
     dummy_hash: Arc<String>,
     hashing: Arc<Semaphore>,
-    login_throttle: Arc<Throttle>,
+    pub(crate) login_throttle: Arc<Throttle>,
     setup_throttle: Arc<Throttle>,
     clock: Clock,
     audit: Audit,
+    pub(crate) page: PageShell,
 }
 
 impl Auth {
-    pub fn new(db: Arc<Mutex<Connection>>, trusted_proxies: Vec<IpAddr>) -> rusqlite::Result<Self> {
+    pub fn new(
+        db: Arc<Mutex<Connection>>,
+        trusted_proxies: Vec<IpAddr>,
+        page: PageShell,
+    ) -> rusqlite::Result<Self> {
         forge_log::log!("{}", mode_line(&trusted_proxies));
         let setup_code = initial_setup_code(&lock_ignoring_poison(&db), &trusted_proxies)?;
-        Ok(Self::with_setup_code(db, trusted_proxies, setup_code))
+        Ok(Self::with_setup_code(db, trusted_proxies, setup_code, page))
     }
 
     fn with_setup_code(
         db: Arc<Mutex<Connection>>,
         trusted_proxies: Vec<IpAddr>,
         setup_code: Option<String>,
+        page: PageShell,
     ) -> Self {
         Self {
             db,
@@ -67,6 +75,7 @@ impl Auth {
             setup_throttle: Arc::new(Throttle::new(1)),
             clock: Arc::new(Instant::now),
             audit: Audit::stderr(),
+            page,
         }
     }
 
@@ -92,6 +101,19 @@ impl Auth {
                 get(login_form).merge(same_origin_post(login_submit)),
             )
             .route("/logout", same_origin_post(logout))
+            .route("/account", get(account::show))
+            .route(
+                "/account/password",
+                same_origin_post(account::change_password),
+            )
+            .route(
+                "/account/sessions/{id}/logout",
+                same_origin_post(account::end_device),
+            )
+            .route(
+                "/account/sessions/logout-others",
+                same_origin_post(account::end_other_devices),
+            )
             .with_state(self.clone())
     }
 
@@ -107,11 +129,11 @@ impl Auth {
         &self.audit
     }
 
-    fn now(&self) -> Instant {
+    pub(crate) fn now(&self) -> Instant {
         (self.clock)()
     }
 
-    fn lock_db(&self) -> MutexGuard<'_, Connection> {
+    pub(crate) fn lock_db(&self) -> MutexGuard<'_, Connection> {
         lock_ignoring_poison(&self.db)
     }
 
@@ -259,7 +281,7 @@ struct Credentials {
     password: String,
 }
 
-enum Outcome {
+pub(crate) enum Outcome {
     Succeeded(User),
     Failed { known: bool },
 }
@@ -278,14 +300,14 @@ impl SetupRejection {
     }
 }
 
-fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     let elapsed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("system clock is before 1970");
     elapsed.as_secs() as i64
 }
 
-fn field<'a>(fields: &'a FormFields, name: &str) -> &'a str {
+pub(crate) fn field<'a>(fields: &'a FormFields, name: &str) -> &'a str {
     fields.get(name).map_or("", String::as_str)
 }
 
@@ -350,16 +372,36 @@ fn create_first_session(
     state: &Auth,
     username: &str,
     password_hash: &str,
+    device: &str,
 ) -> rusqlite::Result<Option<String>> {
     let conn = state.lock_db();
     if !users::create_first_with_password(&conn, username, password_hash)? {
         return Ok(None);
     }
-    sessions::create(&conn, conn.last_insert_rowid(), now()).map(Some)
+    sessions::create(
+        &conn,
+        &NewSession {
+            user_id: conn.last_insert_rowid(),
+            verified_hash: password_hash,
+            device,
+            now: now(),
+        },
+    )
 }
 
-fn start_session(state: &Auth, user_id: i64) -> rusqlite::Result<String> {
-    sessions::create(&state.lock_db(), user_id, now())
+fn start_session(state: &Auth, user: &User, device: &str) -> rusqlite::Result<Option<String>> {
+    let Some(verified_hash) = user.password_hash.as_deref() else {
+        return Ok(None);
+    };
+    sessions::create(
+        &state.lock_db(),
+        &NewSession {
+            user_id: user.id,
+            verified_hash,
+            device,
+            now: now(),
+        },
+    )
 }
 
 fn end_session(state: &Auth, headers: &HeaderMap) -> rusqlite::Result<Option<String>> {
@@ -390,7 +432,7 @@ where
     .await?)
 }
 
-async fn hash_password(state: &Auth, password: String) -> Result<String, ServerError> {
+pub(crate) async fn hash_password(state: &Auth, password: String) -> Result<String, ServerError> {
     run_hashing(state, move || password::hash(&password)).await
 }
 
@@ -402,7 +444,7 @@ async fn verify_password(
     run_hashing(state, move || password::verify(&password, &hash)).await
 }
 
-async fn authenticate(
+pub(crate) async fn authenticate(
     state: &Auth,
     user: Option<User>,
     password: String,
@@ -419,11 +461,11 @@ async fn authenticate(
     Ok(Outcome::Failed { known })
 }
 
-fn retry_seconds(wait: Duration) -> u64 {
+pub(crate) fn retry_seconds(wait: Duration) -> u64 {
     wait.as_secs() + u64::from(wait.subsec_nanos() > 0)
 }
 
-fn wait_message(seconds: u64) -> String {
+pub(crate) fn wait_message(seconds: u64) -> String {
     if seconds < 60 {
         return format!("嘗試次數過多，請在 {seconds} 秒後再試");
     }
@@ -511,7 +553,9 @@ async fn setup_submit(
         Err(rejection) => return Ok(setup_bad_request(rejection.message(), username)),
     };
     let password_hash = hash_password(&state, credentials.password).await?;
-    let Some(token) = create_first_session(&state, &credentials.username, &password_hash)? else {
+    let device = device_label(&headers);
+    let created = create_first_session(&state, &credentials.username, &password_hash, &device)?;
+    let Some(token) = created else {
         return Ok(setup_closed(&state, &Method::POST, peer));
     };
     identity::clear_setup_code(&state.setup_code);
@@ -533,9 +577,17 @@ async fn login_form(
     Ok(pages::secured(pages::login_page(None, "")))
 }
 
+fn device_label(headers: &HeaderMap) -> String {
+    headers
+        .get(header::USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+        .map_or_else(String::new, device::label)
+}
+
 struct LoginAttempt<'a> {
     username: &'a str,
     peer: IpAddr,
+    device: &'a str,
 }
 
 impl LoginAttempt<'_> {
@@ -570,20 +622,23 @@ fn login_succeeded(
     state: &Auth,
     key: u64,
     user: &User,
-    peer: IpAddr,
+    attempt: &LoginAttempt,
 ) -> Result<Response, ServerError> {
+    let Some(token) = start_session(state, user, attempt.device)? else {
+        return Ok(login_failed(state, attempt, true));
+    };
     state.login_throttle.forgive(key);
     state.audit.record(Event::LoginSucceeded {
         user: user.username.clone(),
-        peer,
+        peer: attempt.peer,
     });
-    let token = start_session(state, user.id)?;
     Ok(signed_in(&token))
 }
 
 async fn login_submit(
     State(state): State<Auth>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Form(fields): Form<FormFields>,
 ) -> Result<Response, ServerError> {
     let username = field(&fields, "username").trim();
@@ -591,16 +646,18 @@ async fn login_submit(
     let known = user.is_some();
     let room = if known { Room::Reserved } else { Room::IfFree };
     let key = throttle_key(username);
+    let device = device_label(&headers);
     let attempt = LoginAttempt {
         username,
         peer: peer.ip(),
+        device: &device,
     };
     if let Err(wait) = state.login_throttle.claim(key, room, state.now()) {
         return Ok(login_throttled(&state, &attempt, known, wait));
     }
     let password = field(&fields, "password").to_owned();
     match authenticate(&state, user, password).await? {
-        Outcome::Succeeded(user) => login_succeeded(&state, key, &user, attempt.peer),
+        Outcome::Succeeded(user) => login_succeeded(&state, key, &user, &attempt),
         Outcome::Failed { known } => Ok(login_failed(&state, &attempt, known)),
     }
 }
@@ -635,13 +692,14 @@ mod tests {
     use axum::extract::connect_info::MockConnectInfo;
     use axum::http::Request;
     use axum::http::header::{
-        CONTENT_LENGTH, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, HOST, LOCATION, ORIGIN,
-        RETRY_AFTER, SET_COOKIE,
+        CACHE_CONTROL, CONTENT_LENGTH, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, HOST,
+        LOCATION, ORIGIN, RETRY_AFTER, SET_COOKIE, USER_AGENT,
     };
     use axum::http::request::Builder;
     use axum::response::Html;
     use std::time::{Duration, Instant};
-    use tokio::task::JoinSet;
+    use tokio::sync::OwnedSemaphorePermit;
+    use tokio::task::{JoinHandle, JoinSet};
     use tower::ServiceExt;
 
     const TRUSTED_PEER: &str = "10.0.0.1:4000";
@@ -651,6 +709,8 @@ mod tests {
     const VALID_PASSWORD: &str = "correct-horse-battery";
     const FORM: &str = "application/x-www-form-urlencoded";
     const SESSION_PREFIX: &str = "__Host-session=";
+    const FIXTURE_HASH: &str = "fixture-hash";
+    const PASSWORDLESS_TOKEN: &str = "passwordless-token";
 
     struct Reply {
         status: StatusCode,
@@ -700,7 +760,13 @@ mod tests {
         } else {
             ""
         };
-        Html(format!("<p>{}</p>{logout_form}", current.username))
+        let account_link = crate::account_link(current.can_log_out)
+            .map(|(href, label)| format!(r#"<a href="{href}">{label}</a>"#))
+            .unwrap_or_default();
+        Html(format!(
+            "<p>{}</p>{account_link}{logout_form}",
+            current.username
+        ))
     }
 
     fn test_router(auth: &Auth) -> Router {
@@ -717,6 +783,20 @@ mod tests {
 
     fn trusted_proxy_ip() -> IpAddr {
         TRUSTED_PEER.parse::<SocketAddr>().unwrap().ip()
+    }
+
+    fn test_shell(title: &str, current: &str, can_log_out: bool, body: &str) -> Html<String> {
+        let links: Vec<(&str, &str)> = [("/", "首頁")]
+            .into_iter()
+            .chain(crate::account_link(can_log_out))
+            .collect();
+        let header = ui::header(&ui::Header {
+            app: "test-app",
+            links: &links,
+            current,
+            logout: crate::logout_form(can_log_out),
+        });
+        ui::page(title, &header, body)
     }
 
     struct TestApp {
@@ -739,6 +819,7 @@ mod tests {
                 test_db(),
                 trusted,
                 setup_code.map(str::to_owned),
+                test_shell,
             ))
         }
 
@@ -809,10 +890,107 @@ mod tests {
         }
 
         fn session_cookie_for(&self, username: &str) -> String {
+            self.session_cookie_with_device(username, "")
+        }
+
+        fn session_cookie_with_device(&self, username: &str, device: &str) -> String {
             let conn = self.state.lock_db();
             let (user, _) = users::find_or_create_passwordless(&conn, username).unwrap();
-            let token = sessions::create(&conn, user.id, now()).unwrap();
+            let hash = user.password_hash.unwrap_or_else(|| {
+                conn.execute(
+                    "UPDATE users SET password_hash = ?1 WHERE id = ?2",
+                    rusqlite::params![FIXTURE_HASH, user.id],
+                )
+                .unwrap();
+                FIXTURE_HASH.to_owned()
+            });
+            let new_session = sessions::NewSession {
+                user_id: user.id,
+                verified_hash: &hash,
+                device,
+                now: now(),
+            };
+            let token = sessions::create(&conn, &new_session)
+                .unwrap()
+                .expect("fixture session was refused");
             format!("{SESSION_PREFIX}{token}")
+        }
+
+        fn passwordless_session(&self, username: &str) -> String {
+            let conn = self.state.lock_db();
+            let (user, _) = users::find_or_create_passwordless(&conn, username).unwrap();
+            conn.execute(
+                "INSERT INTO sessions (token, public_id, user_id, created_at, last_seen_at) VALUES (?1, ?2, ?3, ?4, ?4)",
+                rusqlite::params![PASSWORDLESS_TOKEN, "passwordless-id", user.id, now()],
+            )
+            .unwrap();
+            format!("{SESSION_PREFIX}{PASSWORDLESS_TOKEN}")
+        }
+
+        fn session_details(&self, cookie: &str) -> (String, i64, String) {
+            self.state
+                .lock_db()
+                .query_row(
+                    "SELECT public_id, created_at, device FROM sessions WHERE token = ?1",
+                    [token_of(cookie)],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap()
+        }
+
+        fn public_id_of(&self, cookie: &str) -> String {
+            self.session_details(cookie).0
+        }
+
+        fn device_of(&self, cookie: &str) -> String {
+            self.session_details(cookie).2
+        }
+
+        fn holds_session(&self, cookie: &str) -> bool {
+            let held: i64 = self
+                .state
+                .lock_db()
+                .query_row(
+                    "SELECT COUNT(*) FROM sessions WHERE token = ?1",
+                    [token_of(cookie)],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            held == 1
+        }
+
+        fn expire(&self, cookie: &str) {
+            self.state
+                .lock_db()
+                .execute(
+                    "UPDATE sessions SET last_seen_at = 0 WHERE token = ?1",
+                    [token_of(cookie)],
+                )
+                .unwrap();
+        }
+
+        fn end_session_row(&self, cookie: &str) {
+            sessions::delete(&self.state.lock_db(), token_of(cookie)).unwrap();
+        }
+
+        fn user_id_of(&self, username: &str) -> i64 {
+            find_user(&self.state, username).unwrap().unwrap().id
+        }
+
+        async fn hold_hashing(&self) -> OwnedSemaphorePermit {
+            let permits = self.state.hashing.available_permits() as u32;
+            self.state
+                .hashing
+                .clone()
+                .acquire_many_owned(permits)
+                .await
+                .unwrap()
+        }
+
+        fn spawn_send(&self, builder: Builder, body: &str) -> JoinHandle<Reply> {
+            let router = self.router.clone();
+            let request = builder.body(Body::from(body.to_owned())).unwrap();
+            tokio::spawn(async move { into_reply(router.oneshot(request).await.unwrap()).await })
         }
 
         fn password_hash_of(&self, username: &str) -> Option<String> {
@@ -1607,7 +1785,7 @@ mod tests {
     async fn hashing_permit_is_held_while_work_runs() {
         let state = Auth {
             hashing: Arc::new(Semaphore::new(1)),
-            ..Auth::with_setup_code(test_db(), Vec::new(), None)
+            ..Auth::with_setup_code(test_db(), Vec::new(), None, test_shell)
         };
         let hashing = state.hashing.clone();
         let permits_during_work = run_hashing(&state, move || hashing.available_permits())
@@ -1634,13 +1812,13 @@ mod tests {
 
     #[test]
     fn new_generates_setup_code_when_no_users_exist() {
-        let auth = Auth::new(test_db(), Vec::new()).unwrap();
+        let auth = Auth::new(test_db(), Vec::new(), test_shell).unwrap();
         assert!(auth.setup_code_is_set());
     }
 
     #[test]
     fn new_in_forward_auth_mode_never_generates_a_setup_code() {
-        let auth = Auth::new(test_db(), vec![trusted_proxy_ip()]).unwrap();
+        let auth = Auth::new(test_db(), vec![trusted_proxy_ip()], test_shell).unwrap();
         assert!(!auth.setup_code_is_set());
     }
 
@@ -1648,7 +1826,7 @@ mod tests {
     fn new_has_no_setup_code_when_users_exist() {
         let db = test_db();
         users::find_or_create_passwordless(&lock_ignoring_poison(&db), "alice").unwrap();
-        let auth = Auth::new(db, Vec::new()).unwrap();
+        let auth = Auth::new(db, Vec::new(), test_shell).unwrap();
         assert!(!auth.setup_code_is_set());
     }
 
@@ -1872,7 +2050,12 @@ mod tests {
     async fn existing_users_still_log_in_while_unknown_names_share_the_overflow_wait() {
         let state = Auth {
             login_throttle: Arc::new(Throttle::new(1)),
-            ..Auth::with_setup_code(test_db(), Vec::new(), Some(SETUP_CODE.to_owned()))
+            ..Auth::with_setup_code(
+                test_db(),
+                Vec::new(),
+                Some(SETUP_CODE.to_owned()),
+                test_shell,
+            )
         };
         let app = TestApp::from_state(state);
         setup_as(&app, "alice").await;
@@ -2077,5 +2260,845 @@ mod tests {
         assert!(rejected.body.contains(PasswordProblem::Common.message()));
         let accepted = setup_as(&app, "alice").await;
         assert_redirect(&accepted, "/");
+    }
+
+    const NEW_PASSWORD: &str = "another-horse-battery-staple";
+    const CHROME_ON_MAC: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+    const FIREFOX_ON_WINDOWS: &str =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0";
+    const CURL: &str = "curl/8.7.1";
+    const WRONG_CURRENT: &str = "目前的密碼錯誤";
+    const PASSWORD_CHANGE_FAILED: &str =
+        r#"auth event=password_change_failed user="alice" peer=192.0.2.7"#;
+    const PASSWORD_CHANGE_THROTTLED: &str =
+        r#"auth event=password_change_throttled user="alice" retry_after=1 peer=192.0.2.7"#;
+    const ACCOUNT_PATHS: [&str; 3] = [
+        "/account/password",
+        "/account/sessions/abc/logout",
+        "/account/sessions/logout-others",
+    ];
+
+    fn token_of(cookie: &str) -> &str {
+        &cookie[SESSION_PREFIX.len()..]
+    }
+
+    fn password_change_body(current: &str, new: &str, confirmation: &str) -> String {
+        format!(
+            "current_password={current}&new_password={new}&new_password_confirmation={confirmation}"
+        )
+    }
+
+    fn valid_change_body() -> String {
+        password_change_body(VALID_PASSWORD, NEW_PASSWORD, NEW_PASSWORD)
+    }
+
+    fn password_changed_line(sessions_ended: usize) -> String {
+        format!(
+            r#"auth event=password_changed user="alice" sessions_ended={sessions_ended} peer=192.0.2.7"#
+        )
+    }
+
+    fn sessions_ended_line(count: usize) -> String {
+        format!(r#"auth event=sessions_ended user="alice" count={count} peer=192.0.2.7"#)
+    }
+
+    async fn change_password(app: &TestApp, cookie: &str, body: &str) -> Reply {
+        let builder = with_cookie(post_request("/account/password"), cookie);
+        app.send(builder, body).await
+    }
+
+    async fn show_account(app: &TestApp, cookie: &str, uri: &str) -> Reply {
+        app.send(with_cookie(get_request(uri), cookie), "").await
+    }
+
+    async fn end_device(app: &TestApp, cookie: &str, public_id: &str) -> Reply {
+        let uri = format!("/account/sessions/{public_id}/logout");
+        app.send(with_cookie(post_request(&uri), cookie), "").await
+    }
+
+    async fn end_other_devices(app: &TestApp, cookie: &str) -> Reply {
+        let builder = with_cookie(post_request("/account/sessions/logout-others"), cookie);
+        app.send(builder, "").await
+    }
+
+    async fn is_signed_in(app: &TestApp, cookie: &str) -> bool {
+        show_account(app, cookie, "/account").await.status == StatusCode::OK
+    }
+
+    async fn is_signed_out(app: &TestApp, cookie: &str) -> bool {
+        let reply = show_account(app, cookie, "/account").await;
+        reply.status == StatusCode::SEE_OTHER && reply.location() == Some("/login")
+    }
+
+    async fn let_requests_run() {
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    fn assert_account_response(reply: &Reply) {
+        assert_eq!(reply.header(CONTENT_SECURITY_POLICY), Some(ui::PAGE_CSP));
+        assert_eq!(reply.header(CACHE_CONTROL), Some("no-store"));
+        ui::assert_contract(&reply.body);
+    }
+
+    fn assert_alert(reply: &Reply, message: &str) {
+        let alert = format!(r#"<p role="alert">{message}</p>"#);
+        assert!(reply.body.contains(&alert), "{message}");
+    }
+
+    fn assert_audited(app: &TestApp, line: &str) {
+        assert!(
+            app.audit_lines().iter().any(|logged| logged == line),
+            "{line}"
+        );
+    }
+
+    fn assert_audit_has_no_secrets(app: &TestApp, secrets: &[&str]) {
+        for line in app.audit_lines() {
+            for secret in secrets {
+                assert!(!line.contains(secret), "{line}");
+            }
+        }
+    }
+
+    fn app_with_alice() -> TestApp {
+        let app = TestApp::new(None);
+        app.add_user_with_password("alice", VALID_PASSWORD);
+        app
+    }
+
+    fn finish_login(app: &TestApp, key: u64, user: &User) -> Response {
+        let attempt = LoginAttempt {
+            username: &user.username,
+            peer: OTHER_PEER.parse::<SocketAddr>().unwrap().ip(),
+            device: "",
+        };
+        login_succeeded(&app.state, key, user, &attempt)
+            .ok()
+            .expect("login ended in a server error")
+    }
+
+    #[tokio::test]
+    async fn a_login_verified_against_the_old_password_gets_no_session_after_a_change() {
+        let app = app_with_alice();
+        let key = throttle_key("alice");
+        let user = find_user(&app.state, "alice").unwrap().unwrap();
+        let old_hash = user.password_hash.clone().unwrap();
+        let claimed = app
+            .state
+            .login_throttle
+            .claim(key, Room::Reserved, app.now());
+        assert_eq!(claimed, Ok(()));
+        let outcome = authenticate(&app.state, Some(user), VALID_PASSWORD.to_owned())
+            .await
+            .ok()
+            .expect("hashing work failed");
+        let Outcome::Succeeded(verified) = outcome else {
+            panic!("the old password was refused");
+        };
+        let new_hash = password::hash(NEW_PASSWORD);
+        let replaced =
+            users::replace_password_hash(&app.state.lock_db(), verified.id, &old_hash, &new_hash);
+        assert!(replaced.unwrap());
+
+        let reply = into_reply(finish_login(&app, key, &verified)).await;
+
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+        assert!(reply.body.contains(LOGIN_FAILED));
+        assert!(reply.set_cookie().is_none());
+        assert_secured_page(&reply);
+        assert_eq!(app.session_count(), 0);
+        assert_audit(
+            &app,
+            &[r#"auth event=login_failed user="alice" known=true peer=192.0.2.7"#],
+        );
+        let again = app
+            .state
+            .login_throttle
+            .claim(key, Room::Reserved, app.now());
+        assert!(again.is_err(), "the throttle was forgiven");
+        assert_eq!(app.password_hash_of("alice"), Some(new_hash));
+    }
+
+    #[tokio::test]
+    async fn the_same_login_steps_without_a_change_sign_the_user_in() {
+        let app = app_with_alice();
+        let key = throttle_key("alice");
+        let user = find_user(&app.state, "alice").unwrap().unwrap();
+        let claimed = app
+            .state
+            .login_throttle
+            .claim(key, Room::Reserved, app.now());
+        assert_eq!(claimed, Ok(()));
+        let outcome = authenticate(&app.state, Some(user), VALID_PASSWORD.to_owned())
+            .await
+            .ok()
+            .expect("hashing work failed");
+        let Outcome::Succeeded(verified) = outcome else {
+            panic!("the password was refused");
+        };
+
+        let reply = into_reply(finish_login(&app, key, &verified)).await;
+
+        assert_redirect(&reply, "/");
+        reply.session_cookie();
+        assert_eq!(app.session_count(), 1);
+        let reclaimed = app
+            .state
+            .login_throttle
+            .claim(key, Room::Reserved, app.now());
+        assert_eq!(reclaimed, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn a_signed_out_visitor_is_sent_to_login_from_every_account_route() {
+        let app = app_with_alice();
+        let before = app.password_hash_of("alice");
+        let page = app.send(get_request("/account"), "").await;
+        assert_redirect(&page, "/login");
+        for uri in ACCOUNT_PATHS {
+            let reply = app.send(post_request(uri), &valid_change_body()).await;
+            assert_redirect(&reply, "/login");
+            assert!(reply.set_cookie().is_none(), "{uri}");
+        }
+        assert_audit(
+            &app,
+            &[
+                r#"auth event=access_denied reason=no_session method="GET" path="/account" peer=192.0.2.7"#,
+                r#"auth event=access_denied reason=no_session method="POST" path="/account/password" peer=192.0.2.7"#,
+                r#"auth event=access_denied reason=no_session method="POST" path="/account/sessions/abc/logout" peer=192.0.2.7"#,
+                r#"auth event=access_denied reason=no_session method="POST" path="/account/sessions/logout-others" peer=192.0.2.7"#,
+            ],
+        );
+        assert_eq!(app.password_hash_of("alice"), before);
+    }
+
+    #[tokio::test]
+    async fn the_account_page_is_shown_to_a_signed_in_user() {
+        let app = TestApp::new(None);
+        let cookie = app.session_cookie_for("alice");
+        let reply = show_account(&app, &cookie, "/account").await;
+        assert_eq!(reply.status, StatusCode::OK);
+        assert_account_response(&reply);
+        assert!(reply.body.contains(r#"action="/account/password""#));
+        assert!(!reply.body.contains(r#"role="status""#));
+        assert!(!reply.body.contains(r#"role="alert""#));
+    }
+
+    #[tokio::test]
+    async fn the_account_page_lists_only_the_devices_of_the_signed_in_user() {
+        let app = TestApp::new(None);
+        let other = app.session_cookie_with_device("alice", "Safari · iOS");
+        let mine = app.session_cookie_with_device("alice", "Chrome · macOS");
+        let bobs = app.session_cookie_with_device("bob", "Firefox · Linux");
+        let reply = show_account(&app, &mine, "/account").await;
+        assert_eq!(reply.status, StatusCode::OK);
+        let body = &reply.body;
+        assert!(body.contains("Safari · iOS"));
+        assert!(!body.contains("Firefox · Linux"));
+        assert_eq!(body.matches("這個裝置").count(), 1);
+        let current_at = body.find("Chrome · macOS").unwrap();
+        let other_at = body.find("Safari · iOS").unwrap();
+        assert!(current_at < other_at);
+        let other_action = format!("/account/sessions/{}/logout", app.public_id_of(&other));
+        assert!(body.contains(&other_action));
+        for hidden in [&mine, &bobs] {
+            let action = format!("/account/sessions/{}/logout", app.public_id_of(hidden));
+            assert!(!body.contains(&action));
+        }
+        assert!(body.contains("/account/sessions/logout-others"));
+        for cookie in [&mine, &other, &bobs] {
+            assert!(!body.contains(token_of(cookie)));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_account_page_hides_expired_sessions() {
+        let app = TestApp::new(None);
+        let stale = app.session_cookie_with_device("alice", "Safari · iOS");
+        let mine = app.session_cookie_with_device("alice", "Chrome · macOS");
+        app.expire(&stale);
+        let reply = show_account(&app, &mine, "/account").await;
+        assert_eq!(reply.status, StatusCode::OK);
+        assert!(!reply.body.contains("Safari · iOS"));
+        assert!(reply.body.contains("沒有其他登入中的裝置。"));
+        assert!(!reply.body.contains("登出其他所有裝置"));
+    }
+
+    #[tokio::test]
+    async fn a_known_done_value_shows_its_fixed_status_line() {
+        let app = TestApp::new(None);
+        let cookie = app.session_cookie_for("alice");
+        let cases = [
+            ("password", "密碼已更改，其他裝置都已登出。"),
+            ("device", "已登出 1 個裝置。"),
+            ("others", "其他裝置都已登出。"),
+        ];
+        for (done, text) in cases {
+            let reply = show_account(&app, &cookie, &format!("/account?done={done}")).await;
+            assert_eq!(reply.status, StatusCode::OK, "{done}");
+            assert_account_response(&reply);
+            let status = format!(r#"<p role="status">{text}</p>"#);
+            assert!(reply.body.contains(&status), "{done}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_done_value_shows_no_status_line_and_is_never_echoed() {
+        let app = TestApp::new(None);
+        let cookie = app.session_cookie_for("alice");
+        let values = ["bogus", "", "PASSWORD", "password%20", "%3Cb%3Ex", "1"];
+        for done in values {
+            let reply = show_account(&app, &cookie, &format!("/account?done={done}")).await;
+            assert_eq!(reply.status, StatusCode::OK, "{done}");
+            assert_account_response(&reply);
+            assert!(!reply.body.contains(r#"role="status""#), "{done}");
+            assert!(!reply.body.contains("<b>x"), "{done}");
+        }
+    }
+
+    #[tokio::test]
+    async fn forward_auth_mounts_no_account_route() {
+        let app = TestApp::forward_auth();
+        let page = forward_auth_get(&app, "/account", "alice").await;
+        assert_eq!(page.status, StatusCode::NOT_FOUND);
+        for uri in ACCOUNT_PATHS {
+            let builder = with_remote_user(from_trusted_proxy(post_request(uri)), "alice");
+            let reply = app.send(builder, &valid_change_body()).await;
+            assert_eq!(reply.status, StatusCode::NOT_FOUND, "POST {uri}");
+            assert!(reply.set_cookie().is_none(), "POST {uri}");
+        }
+        assert_eq!(app.session_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn forward_auth_rejects_an_untrusted_peer_on_every_account_route() {
+        let app = TestApp::forward_auth();
+        let page = with_remote_user(get_request("/account"), "alice");
+        assert_rejected(&app.send(page, "").await, "GET /account");
+        for uri in ACCOUNT_PATHS {
+            let builder = with_remote_user(post_request(uri), "alice");
+            assert_rejected(&app.send(builder, "").await, &format!("POST {uri}"));
+        }
+        assert_eq!(app.user_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_account_link_is_offered_to_password_sessions_and_never_under_forward_auth() {
+        let password_app = TestApp::new(None);
+        let cookie = password_app.session_cookie_for("alice");
+        let home = password_app
+            .send(with_cookie(get_request("/"), &cookie), "")
+            .await;
+        assert!(home.body.contains(r#"<a href="/account">帳號</a>"#));
+        let forward_app = TestApp::forward_auth();
+        let reply = forward_auth_get(&forward_app, "/", "alice").await;
+        assert_eq!(reply.status, StatusCode::OK);
+        assert!(!reply.body.contains("/account"));
+    }
+
+    #[tokio::test]
+    async fn cross_site_account_posts_are_forbidden_without_side_effects() {
+        let app = app_with_alice();
+        let mine = app.session_cookie_for("alice");
+        let other = app.session_cookie_for("alice");
+        let other_id = app.public_id_of(&other);
+        let before = app.password_hash_of("alice");
+        let uris = [
+            "/account/password".to_owned(),
+            format!("/account/sessions/{other_id}/logout"),
+            "/account/sessions/logout-others".to_owned(),
+        ];
+        for site in ["cross-site", "same-site", ""] {
+            for uri in &uris {
+                let builder =
+                    with_cookie(bare_post_request(uri).header("sec-fetch-site", site), &mine);
+                let reply = app.send(builder, &valid_change_body()).await;
+                assert_eq!(reply.status, StatusCode::FORBIDDEN, "{uri} from {site:?}");
+            }
+        }
+        assert_eq!(app.password_hash_of("alice"), before);
+        assert!(app.holds_session(&mine));
+        assert!(app.holds_session(&other));
+        assert_audit(&app, &[]);
+    }
+
+    #[tokio::test]
+    async fn a_mismatched_confirmation_is_rejected_before_it_costs_a_guess() {
+        let app = app_with_alice();
+        let cookie = app.session_cookie_for("alice");
+        let body = password_change_body(VALID_PASSWORD, NEW_PASSWORD, "different-password");
+        let reply = change_password(&app, &cookie, &body).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+        assert_alert(&reply, "兩次輸入的新密碼不一致");
+        assert_account_response(&reply);
+        assert!(reply.set_cookie().is_none());
+        for typed in [VALID_PASSWORD, NEW_PASSWORD, "different-password"] {
+            assert!(!reply.body.contains(typed), "{typed}");
+        }
+        assert_audit(&app, &[]);
+        let retry = change_password(&app, &cookie, &valid_change_body()).await;
+        assert_redirect(&retry, "/account?done=password");
+    }
+
+    #[tokio::test]
+    async fn a_weak_new_password_names_the_broken_rule_and_costs_no_guess() {
+        let app = app_with_alice();
+        let cookie = app.session_cookie_for("alice");
+        let cases = [
+            (VALID_PASSWORD, "abc1234", PasswordProblem::TooShort),
+            ("wrong-current", "abc1234", PasswordProblem::TooShort),
+            (
+                VALID_PASSWORD,
+                "xALICEx-horse",
+                PasswordProblem::ContainsUsername,
+            ),
+            (VALID_PASSWORD, "iloveyou", PasswordProblem::Common),
+            ("wrong-current", "iloveyou", PasswordProblem::Common),
+        ];
+        for (current, new, problem) in cases {
+            let body = password_change_body(current, new, new);
+            let reply = change_password(&app, &cookie, &body).await;
+            assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{new}");
+            assert_alert(&reply, problem.message());
+            assert!(!reply.body.contains(WRONG_CURRENT), "{new}");
+            assert!(!reply.body.contains(new), "{new}");
+            assert_account_response(&reply);
+            assert!(reply.set_cookie().is_none(), "{new}");
+        }
+        assert_audit(&app, &[]);
+        let retry = change_password(&app, &cookie, &valid_change_body()).await;
+        assert_redirect(&retry, "/account?done=password");
+    }
+
+    #[tokio::test]
+    async fn a_wrong_current_password_is_rejected_and_audited() {
+        let app = app_with_alice();
+        let cookie = app.session_cookie_for("alice");
+        let before = app.password_hash_of("alice");
+        let body = password_change_body("wrong-current", NEW_PASSWORD, NEW_PASSWORD);
+        let reply = change_password(&app, &cookie, &body).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+        assert_alert(&reply, WRONG_CURRENT);
+        assert_account_response(&reply);
+        assert!(reply.set_cookie().is_none());
+        for typed in ["wrong-current", NEW_PASSWORD] {
+            assert!(!reply.body.contains(typed), "{typed}");
+        }
+        assert_eq!(app.password_hash_of("alice"), before);
+        assert!(is_signed_in(&app, &cookie).await);
+        assert_audit(&app, &[PASSWORD_CHANGE_FAILED]);
+    }
+
+    #[tokio::test]
+    async fn a_second_immediate_change_is_throttled_even_with_the_right_password() {
+        let app = app_with_alice();
+        let cookie = app.session_cookie_for("alice");
+        let before = app.password_hash_of("alice");
+        let wrong = password_change_body("wrong-current", NEW_PASSWORD, NEW_PASSWORD);
+        let first = change_password(&app, &cookie, &wrong).await;
+        assert_eq!(first.status, StatusCode::BAD_REQUEST);
+        let second = change_password(&app, &cookie, &valid_change_body()).await;
+        assert_throttled(&second, "1");
+        assert_alert(&second, "嘗試次數過多，請在 1 秒後再試");
+        assert_account_response(&second);
+        for typed in [VALID_PASSWORD, NEW_PASSWORD] {
+            assert!(!second.body.contains(typed), "{typed}");
+        }
+        assert_eq!(app.password_hash_of("alice"), before);
+        assert_audit(&app, &[PASSWORD_CHANGE_FAILED, PASSWORD_CHANGE_THROTTLED]);
+    }
+
+    #[tokio::test]
+    async fn a_throttled_change_rounds_the_wait_like_a_throttled_login() {
+        let app = app_with_alice();
+        let cookie = app.session_cookie_for("alice");
+        lock_alice_out(&app, 6);
+        let reply = change_password(&app, &cookie, &valid_change_body()).await;
+        assert_throttled(&reply, "63");
+        assert_alert(&reply, "嘗試次數過多，請在 2 分鐘後再試");
+        assert_account_response(&reply);
+    }
+
+    #[tokio::test]
+    async fn a_wrong_current_password_makes_the_next_login_wait() {
+        let app = app_with_alice();
+        let cookie = app.session_cookie_for("alice");
+        let wrong = password_change_body("wrong-current", NEW_PASSWORD, NEW_PASSWORD);
+        let failed = change_password(&app, &cookie, &wrong).await;
+        assert_eq!(failed.status, StatusCode::BAD_REQUEST);
+        let login = login_as(&app, "alice", VALID_PASSWORD).await;
+        assert_throttled(&login, "1");
+    }
+
+    #[tokio::test]
+    async fn a_failed_login_makes_the_next_change_wait() {
+        let app = app_with_alice();
+        let cookie = app.session_cookie_for("alice");
+        let failed = login_as(&app, "alice", "wrong").await;
+        assert_eq!(failed.status, StatusCode::UNAUTHORIZED);
+        let before = app.password_hash_of("alice");
+        let reply = change_password(&app, &cookie, &valid_change_body()).await;
+        assert_throttled(&reply, "1");
+        assert_audited(&app, PASSWORD_CHANGE_THROTTLED);
+        assert_eq!(app.password_hash_of("alice"), before);
+    }
+
+    #[tokio::test]
+    async fn a_successful_change_redirects_with_a_fresh_cookie_for_the_same_device() {
+        let app = app_with_alice();
+        let login = login_as(&app, "alice", VALID_PASSWORD).await;
+        let cookie = login.session_cookie();
+        let before = app.session_details(&cookie);
+        let reply = change_password(&app, &cookie, &valid_change_body()).await;
+        assert_redirect(&reply, "/account?done=password");
+        let rotated = reply.session_cookie();
+        assert_ne!(rotated, cookie);
+        let expected = cookies::set_session(token_of(&rotated));
+        assert_eq!(reply.set_cookie(), Some(expected.as_str()));
+        assert_eq!(app.session_details(&rotated), before);
+        assert_eq!(app.session_count(), 1);
+        assert!(is_signed_in(&app, &rotated).await);
+        let page = show_account(&app, &rotated, "/account?done=password").await;
+        assert!(page.body.contains("密碼已更改，其他裝置都已登出。"));
+    }
+
+    #[tokio::test]
+    async fn a_successful_change_signs_out_the_old_cookie_and_every_other_device() {
+        let app = app_with_alice();
+        let cookie = app.session_cookie_for("alice");
+        let tablet = app.session_cookie_for("alice");
+        let phone = app.session_cookie_for("alice");
+        let bobs = app.session_cookie_for("bob");
+        let reply = change_password(&app, &cookie, &valid_change_body()).await;
+        assert_redirect(&reply, "/account?done=password");
+        assert!(is_signed_out(&app, &cookie).await);
+        assert!(is_signed_out(&app, &tablet).await);
+        assert!(is_signed_out(&app, &phone).await);
+        assert!(is_signed_in(&app, &bobs).await);
+        assert!(is_signed_in(&app, &reply.session_cookie()).await);
+        assert_eq!(app.session_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn after_a_change_only_the_new_password_logs_in_even_following_an_earlier_wrong_guess() {
+        let app = app_with_alice();
+        let cookie = app.session_cookie_for("alice");
+        let wrong = password_change_body("wrong-current", NEW_PASSWORD, NEW_PASSWORD);
+        let failed = change_password(&app, &cookie, &wrong).await;
+        assert_eq!(failed.status, StatusCode::BAD_REQUEST);
+        app.advance(Duration::from_secs(1));
+        let changed = change_password(&app, &cookie, &valid_change_body()).await;
+        assert_redirect(&changed, "/account?done=password");
+        let hash = app.password_hash_of("alice").unwrap();
+        assert!(password::verify(NEW_PASSWORD, &hash));
+        assert!(!password::verify(VALID_PASSWORD, &hash));
+        let new_login = login_as(&app, "alice", NEW_PASSWORD).await;
+        assert_redirect(&new_login, "/");
+        let old_login = login_as(&app, "alice", VALID_PASSWORD).await;
+        assert_eq!(old_login.status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn a_new_password_equal_to_the_current_one_is_accepted() {
+        let app = app_with_alice();
+        let cookie = app.session_cookie_for("alice");
+        let body = password_change_body(VALID_PASSWORD, VALID_PASSWORD, VALID_PASSWORD);
+        let reply = change_password(&app, &cookie, &body).await;
+        assert_redirect(&reply, "/account?done=password");
+        let hash = app.password_hash_of("alice").unwrap();
+        assert!(password::verify(VALID_PASSWORD, &hash));
+    }
+
+    #[tokio::test]
+    async fn a_successful_change_is_audited_without_secrets() {
+        let app = app_with_alice();
+        let cookie = app.session_cookie_for("alice");
+        let tablet = app.session_cookie_for("alice");
+        let reply = change_password(&app, &cookie, &valid_change_body()).await;
+        let rotated = reply.session_cookie();
+        assert_audit(&app, &[&password_changed_line(1)]);
+        let secrets = [
+            VALID_PASSWORD,
+            NEW_PASSWORD,
+            token_of(&cookie),
+            token_of(&tablet),
+            token_of(&rotated),
+        ];
+        assert_audit_has_no_secrets(&app, &secrets);
+        let public_id = app.public_id_of(&rotated);
+        assert_audit_has_no_secrets(&app, &[public_id.as_str()]);
+    }
+
+    #[tokio::test]
+    async fn a_change_without_other_devices_logs_zero_ended_sessions() {
+        let app = app_with_alice();
+        let cookie = app.session_cookie_for("alice");
+        let reply = change_password(&app, &cookie, &valid_change_body()).await;
+        assert_redirect(&reply, "/account?done=password");
+        assert_audit(&app, &[&password_changed_line(0)]);
+    }
+
+    #[tokio::test]
+    async fn the_ended_session_count_leaves_out_expired_sessions() {
+        let app = app_with_alice();
+        let cookie = app.session_cookie_for("alice");
+        app.session_cookie_for("alice");
+        let stale = app.session_cookie_for("alice");
+        app.expire(&stale);
+        let reply = change_password(&app, &cookie, &valid_change_body()).await;
+        assert_redirect(&reply, "/account?done=password");
+        assert_audit(&app, &[&password_changed_line(1)]);
+        assert_eq!(app.session_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_passwordless_session_cannot_change_a_password() {
+        let app = TestApp::new(None);
+        let cookie = app.passwordless_session("alice");
+        let dummy = DUMMY_PASSWORD.replace(' ', "%20");
+        let attempts = [VALID_PASSWORD.to_owned(), dummy, String::new()];
+        for current in attempts {
+            let body = password_change_body(&current, NEW_PASSWORD, NEW_PASSWORD);
+            let reply = change_password(&app, &cookie, &body).await;
+            assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{current:?}");
+            assert_alert(&reply, WRONG_CURRENT);
+            assert!(reply.set_cookie().is_none(), "{current:?}");
+            assert_eq!(app.password_hash_of("alice"), None, "{current:?}");
+            app.advance(Duration::from_secs(16));
+        }
+        assert!(is_signed_in(&app, &cookie).await);
+        assert_eq!(app.audit_lines()[0], PASSWORD_CHANGE_FAILED);
+    }
+
+    #[tokio::test]
+    async fn a_session_ended_between_verify_and_commit_leaves_the_hash_and_other_devices_alone() {
+        let app = app_with_alice();
+        let cookie = app.session_cookie_for("alice");
+        let tablet = app.session_cookie_for("alice");
+        let before = app.password_hash_of("alice");
+        let held = app.hold_hashing().await;
+        let builder = with_cookie(post_request("/account/password"), &cookie);
+        let pending = app.spawn_send(builder, &valid_change_body());
+        let_requests_run().await;
+        assert!(!pending.is_finished());
+        app.end_session_row(&cookie);
+        drop(held);
+        let reply = pending.await.unwrap();
+        assert_redirect(&reply, "/login");
+        assert_eq!(app.password_hash_of("alice"), before);
+        assert!(app.holds_session(&tablet));
+        assert_eq!(app.session_count(), 1);
+        let changed = app
+            .audit_lines()
+            .iter()
+            .any(|line| line.contains("password_changed"));
+        assert!(!changed);
+    }
+
+    #[tokio::test]
+    async fn a_hash_replaced_between_verify_and_commit_is_a_wrong_current_password() {
+        let app = app_with_alice();
+        let cookie = app.session_cookie_for("alice");
+        let tablet = app.session_cookie_for("alice");
+        let verified = app.password_hash_of("alice").unwrap();
+        let replacement = password::hash(VALID_PASSWORD);
+        let user_id = app.user_id_of("alice");
+        let held = app.hold_hashing().await;
+        let builder = with_cookie(post_request("/account/password"), &cookie);
+        let pending = app.spawn_send(builder, &valid_change_body());
+        let_requests_run().await;
+        assert!(!pending.is_finished());
+        let replaced =
+            users::replace_password_hash(&app.state.lock_db(), user_id, &verified, &replacement);
+        assert!(replaced.unwrap());
+        drop(held);
+        let reply = pending.await.unwrap();
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+        assert_alert(&reply, WRONG_CURRENT);
+        assert_account_response(&reply);
+        assert!(reply.set_cookie().is_none());
+        assert_eq!(app.password_hash_of("alice"), Some(replacement));
+        assert!(app.holds_session(&cookie));
+        assert!(app.holds_session(&tablet));
+        assert_audit(&app, &[PASSWORD_CHANGE_FAILED]);
+        let retry = change_password(&app, &cookie, &valid_change_body()).await;
+        assert_throttled(&retry, "1");
+    }
+
+    #[tokio::test]
+    async fn ending_another_device_signs_that_cookie_out_and_logs_it() {
+        let app = TestApp::new(None);
+        let mine = app.session_cookie_for("alice");
+        let tablet = app.session_cookie_for("alice");
+        let phone = app.session_cookie_for("alice");
+        let reply = end_device(&app, &mine, &app.public_id_of(&tablet)).await;
+        assert_redirect(&reply, "/account?done=device");
+        assert!(reply.set_cookie().is_none());
+        assert_audit(&app, &[&sessions_ended_line(1)]);
+        assert!(is_signed_out(&app, &tablet).await);
+        assert!(is_signed_in(&app, &mine).await);
+        assert!(is_signed_in(&app, &phone).await);
+    }
+
+    #[tokio::test]
+    async fn ending_a_device_logs_neither_a_token_nor_a_public_id() {
+        let app = TestApp::new(None);
+        let mine = app.session_cookie_for("alice");
+        let tablet = app.session_cookie_for("alice");
+        let tablet_id = app.public_id_of(&tablet);
+        end_device(&app, &mine, &tablet_id).await;
+        let own_id = app.public_id_of(&mine);
+        let secrets = [
+            token_of(&mine),
+            token_of(&tablet),
+            tablet_id.as_str(),
+            own_id.as_str(),
+        ];
+        assert_eq!(app.audit_lines().len(), 1);
+        assert_audit_has_no_secrets(&app, &secrets);
+    }
+
+    #[tokio::test]
+    async fn ending_a_session_of_another_user_is_ignored() {
+        let app = TestApp::new(None);
+        let mine = app.session_cookie_for("alice");
+        let bobs = app.session_cookie_for("bob");
+        let reply = end_device(&app, &mine, &app.public_id_of(&bobs)).await;
+        assert_redirect(&reply, "/account");
+        assert_audit(&app, &[]);
+        assert!(is_signed_in(&app, &bobs).await);
+        assert!(is_signed_in(&app, &mine).await);
+        assert_eq!(app.session_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn ending_the_current_device_by_its_id_is_ignored() {
+        let app = TestApp::new(None);
+        let mine = app.session_cookie_for("alice");
+        let reply = end_device(&app, &mine, &app.public_id_of(&mine)).await;
+        assert_redirect(&reply, "/account");
+        assert!(is_signed_in(&app, &mine).await);
+        assert_audit(&app, &[]);
+    }
+
+    #[tokio::test]
+    async fn ending_an_expired_session_of_the_user_is_ignored() {
+        let app = TestApp::new(None);
+        let stale = app.session_cookie_for("alice");
+        let mine = app.session_cookie_for("alice");
+        let stale_id = app.public_id_of(&stale);
+        app.expire(&stale);
+        let reply = end_device(&app, &mine, &stale_id).await;
+        assert_redirect(&reply, "/account");
+        assert!(is_signed_in(&app, &mine).await);
+        assert_eq!(app.session_count(), 1);
+        assert_audit(&app, &[]);
+    }
+
+    #[tokio::test]
+    async fn ending_an_id_that_matches_no_session_is_ignored() {
+        let app = TestApp::new(None);
+        let mine = app.session_cookie_for("alice");
+        let tablet = app.session_cookie_for("alice");
+        let unknown = "0".repeat(32);
+        let ids = ["abc", unknown.as_str(), "%27%20OR%20%271%27%3D%271", "%25"];
+        for public_id in ids {
+            let reply = end_device(&app, &mine, public_id).await;
+            assert_redirect(&reply, "/account");
+        }
+        assert!(is_signed_in(&app, &tablet).await);
+        assert_eq!(app.session_count(), 2);
+        assert_audit(&app, &[]);
+    }
+
+    #[tokio::test]
+    async fn ending_other_devices_keeps_only_the_current_session_of_the_user() {
+        let app = TestApp::new(None);
+        let mine = app.session_cookie_for("alice");
+        let tablet = app.session_cookie_for("alice");
+        let phone = app.session_cookie_for("alice");
+        let bobs = app.session_cookie_for("bob");
+        let reply = end_other_devices(&app, &mine).await;
+        assert_redirect(&reply, "/account?done=others");
+        assert!(reply.set_cookie().is_none());
+        assert_audit(&app, &[&sessions_ended_line(2)]);
+        assert!(is_signed_out(&app, &tablet).await);
+        assert!(is_signed_out(&app, &phone).await);
+        assert!(is_signed_in(&app, &mine).await);
+        assert!(is_signed_in(&app, &bobs).await);
+    }
+
+    #[tokio::test]
+    async fn ending_other_devices_counts_only_live_sessions() {
+        let app = TestApp::new(None);
+        let mine = app.session_cookie_for("alice");
+        app.session_cookie_for("alice");
+        let stale = app.session_cookie_for("alice");
+        app.expire(&stale);
+        let reply = end_other_devices(&app, &mine).await;
+        assert_redirect(&reply, "/account?done=others");
+        assert_audit(&app, &[&sessions_ended_line(1)]);
+        assert_eq!(app.session_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn ending_other_devices_with_none_left_logs_nothing() {
+        let app = TestApp::new(None);
+        let mine = app.session_cookie_for("alice");
+        let reply = end_other_devices(&app, &mine).await;
+        assert_redirect(&reply, "/account?done=others");
+        assert!(is_signed_in(&app, &mine).await);
+        assert_audit(&app, &[]);
+    }
+
+    #[tokio::test]
+    async fn login_stores_the_device_label_from_the_user_agent() {
+        let app = app_with_alice();
+        let cases = [
+            (Some(CHROME_ON_MAC), "Chrome · macOS"),
+            (Some(FIREFOX_ON_WINDOWS), "Firefox · Windows"),
+            (Some(CURL), ""),
+            (None, ""),
+        ];
+        for (user_agent, expected) in cases {
+            let mut builder = post_request("/login");
+            if let Some(user_agent) = user_agent {
+                builder = builder.header(USER_AGENT, user_agent);
+            }
+            let body = login_body("alice", VALID_PASSWORD);
+            let reply = app.send(builder, &body).await;
+            assert_redirect(&reply, "/");
+            assert_eq!(app.device_of(&reply.session_cookie()), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_account_page_shows_the_device_label_stored_at_login() {
+        let app = app_with_alice();
+        let builder = post_request("/login").header(USER_AGENT, CHROME_ON_MAC);
+        let body = login_body("alice", VALID_PASSWORD);
+        let login = app.send(builder, &body).await;
+        let reply = show_account(&app, &login.session_cookie(), "/account").await;
+        assert!(reply.body.contains("<strong>Chrome · macOS</strong>"));
+    }
+
+    #[tokio::test]
+    async fn setup_stores_the_device_label_from_the_user_agent() {
+        let app = TestApp::awaiting_setup();
+        let body = setup_body("alice", VALID_PASSWORD, VALID_PASSWORD, SETUP_CODE);
+        let builder = post_request("/setup").header(USER_AGENT, FIREFOX_ON_WINDOWS);
+        let reply = app.send(builder, &body).await;
+        assert_redirect(&reply, "/");
+        assert_eq!(app.device_of(&reply.session_cookie()), "Firefox · Windows");
+    }
+
+    #[tokio::test]
+    async fn setup_without_a_user_agent_stores_an_empty_device() {
+        let app = TestApp::awaiting_setup();
+        let reply = setup_as(&app, "alice").await;
+        assert_redirect(&reply, "/");
+        assert_eq!(app.device_of(&reply.session_cookie()), "");
     }
 }

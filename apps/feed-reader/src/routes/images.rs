@@ -207,7 +207,8 @@ mod tests {
             let conn = db_migrate::open_in_memory(crate::MIGRATIONS).unwrap();
             let db = Arc::new(Mutex::new(conn));
             let peer: SocketAddr = PROXY_PEER.parse().unwrap();
-            let auth = auth::Auth::new(Arc::clone(&db), vec![peer.ip()]).unwrap();
+            let auth =
+                auth::Auth::new(Arc::clone(&db), vec![peer.ip()], crate::html::page).unwrap();
             let (worker, _receiver) = worker::channel();
             let state = AppState::new(auth, db, server.fetcher(), worker);
             let router = router()

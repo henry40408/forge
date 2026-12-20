@@ -238,7 +238,18 @@ mod tests {
 
     fn cookie_headers_for(conn: &Connection, username: &str) -> HeaderMap {
         let (user, _) = users::find_or_create_passwordless(conn, username).unwrap();
-        let token = sessions::create(conn, user.id, NOW).unwrap();
+        conn.execute(
+            "UPDATE users SET password_hash = 'hash' WHERE id = ?1",
+            [user.id],
+        )
+        .unwrap();
+        let new_session = sessions::NewSession {
+            user_id: user.id,
+            verified_hash: "hash",
+            device: "",
+            now: NOW,
+        };
+        let token = sessions::create(conn, &new_session).unwrap().unwrap();
         let mut headers = HeaderMap::new();
         let cookie = format!("{SESSION_COOKIE}={token}");
         headers.insert(COOKIE, HeaderValue::from_str(&cookie).unwrap());

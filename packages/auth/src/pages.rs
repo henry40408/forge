@@ -7,14 +7,14 @@ pub fn secured(page: Html<String>) -> Response {
     ([(CONTENT_SECURITY_POLICY, PAGE_CSP)], page).into_response()
 }
 
-fn error_paragraph(error: Option<&str>) -> String {
+pub(crate) fn error_paragraph(error: Option<&str>) -> String {
     match error {
         Some(message) => format!(r#"<p role="alert">{}</p>"#, escape(message)),
         None => String::new(),
     }
 }
 
-fn labeled_input(label: &str, attributes: &str) -> String {
+pub(crate) fn labeled_input(label: &str, attributes: &str) -> String {
     format!("<label>{label}<input {attributes}></label>")
 }
 

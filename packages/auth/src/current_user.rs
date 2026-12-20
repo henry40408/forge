@@ -41,7 +41,7 @@ fn lookup(auth: &Auth, parts: &Parts, peer: SocketAddr) -> Result<CurrentUser, R
     })
 }
 
-fn signed_out_response(auth: &Auth, parts: &Parts, peer: SocketAddr) -> Response {
+pub(crate) fn signed_out_response(auth: &Auth, parts: &Parts, peer: SocketAddr) -> Response {
     if auth.forward_auth_enabled() {
         return forward_auth_rejection(auth, parts, peer);
     }

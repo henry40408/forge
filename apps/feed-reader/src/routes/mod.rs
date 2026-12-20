@@ -70,7 +70,7 @@ mod tests {
     fn test_router() -> Router {
         let conn = db_migrate::open_in_memory(crate::MIGRATIONS).unwrap();
         let db = Arc::new(Mutex::new(conn));
-        let auth = auth::Auth::new(Arc::clone(&db), Vec::new()).unwrap();
+        let auth = auth::Auth::new(Arc::clone(&db), Vec::new(), crate::html::page).unwrap();
         let (worker, _receiver) = worker::channel();
         router(AppState::new(
             auth,

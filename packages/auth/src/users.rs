@@ -1,4 +1,4 @@
-use rusqlite::{Connection, OptionalExtension, Row};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct User {
@@ -40,6 +40,19 @@ pub fn create_first_with_password(
         [username, password_hash],
     )?;
     Ok(inserted == 1)
+}
+
+pub fn replace_password_hash(
+    conn: &Connection,
+    user_id: i64,
+    verified_hash: &str,
+    new_hash: &str,
+) -> rusqlite::Result<bool> {
+    let updated = conn.execute(
+        "UPDATE users SET password_hash = ?3 WHERE id = ?1 AND password_hash = ?2",
+        params![user_id, verified_hash, new_hash],
+    )?;
+    Ok(updated == 1)
 }
 
 pub fn find_or_create_passwordless(
@@ -114,5 +127,77 @@ mod tests {
         assert!(first_created);
         assert!(!second_created);
         assert_eq!(first, second);
+    }
+
+    fn id_of(conn: &Connection, username: &str) -> i64 {
+        find_by_username(conn, username).unwrap().unwrap().id
+    }
+
+    fn hash_of(conn: &Connection, username: &str) -> Option<String> {
+        find_by_username(conn, username)
+            .unwrap()
+            .unwrap()
+            .password_hash
+    }
+
+    #[test]
+    fn replace_password_hash_replaces_the_verified_hash() {
+        let conn = open_in_memory(MIGRATIONS).unwrap();
+        create_first_with_password(&conn, "alice", "old").unwrap();
+        let id = id_of(&conn, "alice");
+        assert!(replace_password_hash(&conn, id, "old", "new").unwrap());
+        assert_eq!(hash_of(&conn, "alice").as_deref(), Some("new"));
+    }
+
+    #[test]
+    fn replace_password_hash_refuses_a_stale_hash_and_changes_nothing() {
+        let conn = open_in_memory(MIGRATIONS).unwrap();
+        create_first_with_password(&conn, "alice", "current").unwrap();
+        let id = id_of(&conn, "alice");
+        assert!(!replace_password_hash(&conn, id, "old", "new").unwrap());
+        assert_eq!(hash_of(&conn, "alice").as_deref(), Some("current"));
+    }
+
+    #[test]
+    fn replace_password_hash_lets_only_one_of_two_changes_win() {
+        let conn = open_in_memory(MIGRATIONS).unwrap();
+        create_first_with_password(&conn, "alice", "old").unwrap();
+        let id = id_of(&conn, "alice");
+        assert!(replace_password_hash(&conn, id, "old", "first").unwrap());
+        assert!(!replace_password_hash(&conn, id, "old", "second").unwrap());
+        assert_eq!(hash_of(&conn, "alice").as_deref(), Some("first"));
+    }
+
+    #[test]
+    fn replace_password_hash_refuses_a_passwordless_user() {
+        let conn = open_in_memory(MIGRATIONS).unwrap();
+        let (user, _) = find_or_create_passwordless(&conn, "alice").unwrap();
+        for verified_hash in ["", "old"] {
+            assert!(!replace_password_hash(&conn, user.id, verified_hash, "new").unwrap());
+        }
+        assert_eq!(hash_of(&conn, "alice"), None);
+    }
+
+    #[test]
+    fn replace_password_hash_refuses_an_unknown_user() {
+        let conn = open_in_memory(MIGRATIONS).unwrap();
+        create_first_with_password(&conn, "alice", "old").unwrap();
+        let unknown = id_of(&conn, "alice") + 100;
+        assert!(!replace_password_hash(&conn, unknown, "old", "new").unwrap());
+        assert_eq!(hash_of(&conn, "alice").as_deref(), Some("old"));
+    }
+
+    #[test]
+    fn replace_password_hash_leaves_other_users_alone() {
+        let conn = open_in_memory(MIGRATIONS).unwrap();
+        create_first_with_password(&conn, "alice", "same").unwrap();
+        conn.execute(
+            "INSERT INTO users (username, password_hash) VALUES ('bob', 'same')",
+            [],
+        )
+        .unwrap();
+        let alice = id_of(&conn, "alice");
+        assert!(replace_password_hash(&conn, alice, "same", "new").unwrap());
+        assert_eq!(hash_of(&conn, "bob").as_deref(), Some("same"));
     }
 }

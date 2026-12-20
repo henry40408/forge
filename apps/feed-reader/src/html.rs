@@ -5,9 +5,14 @@ const APP_NAME: &str = "feed-reader";
 const NAV_LINKS: &[(&str, &str)] = &[("/", "首頁"), ("/subscriptions", "管理訂閱")];
 
 pub fn page(title: &str, current: &str, can_log_out: bool, body: &str) -> Html<String> {
+    let links: Vec<(&str, &str)> = NAV_LINKS
+        .iter()
+        .copied()
+        .chain(auth::account_link(can_log_out))
+        .collect();
     let header = ui::header(&Header {
         app: APP_NAME,
-        links: NAV_LINKS,
+        links: &links,
         current,
         logout: auth::logout_form(can_log_out),
     });
@@ -57,6 +62,31 @@ mod tests {
         assert!(html.contains(
             r#"<header><a href="/">feed-reader</a><nav aria-label="主要"><a href="/">首頁</a><a href="/subscriptions">管理訂閱</a></nav></header>"#
         ));
+    }
+
+    #[test]
+    fn page_with_logout_links_the_account_between_the_app_links_and_logout() {
+        let html = checked_page("/", true);
+        let subscriptions = html.find(r#"<a href="/subscriptions">"#).unwrap();
+        let account = html.find(r#"<a href="/account">帳號</a>"#).unwrap();
+        let logout = html
+            .find(r#"<form method="post" action="/logout">"#)
+            .unwrap();
+        assert!(subscriptions < account && account < logout);
+    }
+
+    #[test]
+    fn page_without_logout_has_no_account_link() {
+        let html = checked_page("/", false);
+        assert!(!html.contains("/account"));
+    }
+
+    #[test]
+    fn page_marks_the_account_link_as_current() {
+        let html = page("帳號", "/account", true, "").0;
+        ui::assert_contract(&html);
+        assert!(html.contains(r#"<a href="/account" aria-current="page">帳號</a>"#));
+        assert_eq!(html.matches("aria-current").count(), 1);
     }
 
     #[test]
