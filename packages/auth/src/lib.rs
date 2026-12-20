@@ -4,6 +4,7 @@ mod forward_auth;
 mod identity;
 mod pages;
 mod password;
+mod password_policy;
 mod routes;
 mod sessions;
 mod setup_code;

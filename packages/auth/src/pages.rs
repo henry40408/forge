@@ -18,20 +18,30 @@ fn labeled_input(label: &str, attributes: &str) -> String {
     format!("<label>{label}<input {attributes}></label>")
 }
 
-pub fn setup_page(error: Option<&str>) -> Html<String> {
+fn value_attribute(value: &str) -> String {
+    if value.is_empty() {
+        return String::new();
+    }
+    format!(r#" value="{}""#, escape(value))
+}
+
+pub fn setup_page(error: Option<&str>, username: &str) -> Html<String> {
     let title = "建立第一個使用者";
     let fields = [
         labeled_input(
             "使用者名稱",
-            r#"type="text" name="username" autocomplete="username" required"#,
+            &format!(
+                r#"type="text" name="username" autocomplete="username" required{}"#,
+                value_attribute(username)
+            ),
         ),
         labeled_input(
             "密碼",
-            r#"type="password" name="password" autocomplete="new-password" required"#,
+            r#"type="password" name="password" autocomplete="new-password" required minlength="8""#,
         ),
         labeled_input(
             "確認密碼",
-            r#"type="password" name="password_confirmation" autocomplete="new-password" required"#,
+            r#"type="password" name="password_confirmation" autocomplete="new-password" required minlength="8""#,
         ),
         labeled_input(
             "Setup code",
@@ -77,7 +87,7 @@ mod tests {
 
     #[test]
     fn setup_page_contains_all_input_names() {
-        let html = rendered(setup_page(None));
+        let html = rendered(setup_page(None, ""));
         for name in [
             "username",
             "password",
@@ -91,9 +101,41 @@ mod tests {
         }
     }
 
+    fn input_tag<'a>(html: &'a str, name: &str) -> &'a str {
+        let marker = format!(r#"name="{name}""#);
+        let name_at = html.find(&marker).expect("input is missing");
+        let start = html[..name_at].rfind("<input ").unwrap();
+        let end = name_at + html[name_at..].find('>').unwrap();
+        &html[start..=end]
+    }
+
+    #[test]
+    fn setup_page_requires_eight_characters_in_both_password_fields() {
+        let html = rendered(setup_page(None, ""));
+        for name in ["password", "password_confirmation"] {
+            let input = input_tag(&html, name);
+            assert!(input.contains(r#"type="password""#), "{name}");
+            assert!(input.contains(r#"autocomplete="new-password""#), "{name}");
+            assert!(input.contains(r#"minlength="8""#), "{name}");
+            assert!(!input.contains("maxlength"), "{name}");
+        }
+    }
+
+    #[test]
+    fn setup_page_without_a_username_has_no_value_on_the_username_field() {
+        let html = rendered(setup_page(None, ""));
+        assert!(!input_tag(&html, "username").contains("value="));
+    }
+
+    #[test]
+    fn setup_page_keeps_the_given_username() {
+        let html = rendered(setup_page(Some("bad"), "alice"));
+        assert!(input_tag(&html, "username").contains(r#"value="alice""#));
+    }
+
     #[test]
     fn setup_page_with_an_error_shows_it_as_an_alert() {
-        let html = rendered(setup_page(Some("<b>bad</b>")));
+        let html = rendered(setup_page(Some("<b>bad</b>"), ""));
         assert!(html.contains(r#"<p role="alert">&lt;b&gt;bad&lt;/b&gt;</p>"#));
     }
 
