@@ -35,6 +35,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0002_home.sql"),
     include_str!("../migrations/0003_per_user_feeds.sql"),
     include_str!("../migrations/0004_levels.sql"),
+    auth::MIGRATIONS[1],
 ];
 
 #[tokio::main]
@@ -62,7 +63,7 @@ fn build_state(
     fetcher: Fetcher,
 ) -> Result<AppState, String> {
     let db = Arc::new(Mutex::new(conn));
-    let auth = Auth::new(Arc::clone(&db), trusted_proxies)
+    let auth = Auth::new(Arc::clone(&db), trusted_proxies, html::page)
         .map_err(|error| format!("cannot count users: {error}"))?;
     let worker = worker::spawn(WorkerContext {
         db: Arc::clone(&db),
@@ -109,7 +110,7 @@ mod tests {
     fn router_trusting(trusted: Vec<IpAddr>) -> Router {
         let conn = db_migrate::open_in_memory(MIGRATIONS).unwrap();
         let db = Arc::new(Mutex::new(conn));
-        let auth = Auth::new(Arc::clone(&db), trusted).unwrap();
+        let auth = Auth::new(Arc::clone(&db), trusted, html::page).unwrap();
         let (worker, _receiver) = worker::channel();
         routes::router(AppState::new(
             auth,
@@ -162,12 +163,12 @@ mod tests {
     }
 
     #[test]
-    fn migrations_end_at_version_five_with_read_marks_and_no_flat_list_index() {
+    fn migrations_end_at_version_six_with_read_marks_and_no_flat_list_index() {
         let conn = db_migrate::open_in_memory(MIGRATIONS).unwrap();
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 5);
+        assert_eq!(version, 6);
         let read_marks: i64 = conn
             .query_row(
                 "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'read_articles'",
@@ -434,6 +435,36 @@ mod tests {
         assert!(conn.last_insert_rowid() > 40);
     }
 
+    #[test]
+    fn migrations_end_with_the_second_auth_migration() {
+        assert_eq!(MIGRATIONS.len(), 6);
+        assert_eq!(MIGRATIONS[5], auth::MIGRATIONS[1]);
+    }
+
+    #[test]
+    fn migrating_from_version_five_keeps_sessions_and_gives_each_a_public_id() {
+        let mut conn = db_migrate::open_in_memory(&MIGRATIONS[..5]).unwrap();
+        let setup = [
+            INSERT_USER,
+            "INSERT INTO sessions (token, user_id, created_at, last_seen_at) VALUES ('first', 1, 10, 20), ('second', 1, 11, 21)",
+        ];
+        conn.execute_batch(&setup.join(";")).unwrap();
+        db_migrate::migrate(&mut conn, MIGRATIONS).unwrap();
+
+        assert_eq!(count_rows(&conn, "SELECT count(*) FROM sessions"), 2);
+        let kept: (i64, i64, String) = conn
+            .query_row(
+                "SELECT created_at, last_seen_at, device FROM sessions WHERE token = 'second'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(kept, (11, 21, String::new()));
+        let distinct =
+            "SELECT count(DISTINCT public_id) FROM sessions WHERE length(public_id) = 32";
+        assert_eq!(count_rows(&conn, distinct), 2);
+    }
+
     const WEEK_START_SQL: &str =
         "unixepoch('now', 'localtime', '-6 days', 'weekday 1', 'start of day', 'utc')";
 
@@ -464,7 +495,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 5);
+        assert_eq!(version, 6);
         for (table, expected) in [
             ("feeds", 2),
             ("articles", 2),

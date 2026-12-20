@@ -170,7 +170,7 @@ mod tests {
 
         fn trusting(trusted_proxies: Vec<IpAddr>) -> Self {
             let db = Arc::new(Mutex::new(open()));
-            let auth = Auth::new(Arc::clone(&db), trusted_proxies).unwrap();
+            let auth = Auth::new(Arc::clone(&db), trusted_proxies, crate::html::page).unwrap();
             let (worker, _receiver) = worker::channel();
             let state = AppState::new(auth, Arc::clone(&db), Fetcher::without_discovery(), worker);
             Harness {
@@ -187,9 +187,10 @@ mod tests {
             let conn = self.conn();
             let user = add_user(&conn, username);
             let token = format!("token-{username}");
+            let public_id = format!("public-{username}");
             conn.execute(
-                "INSERT INTO sessions (token, user_id, created_at, last_seen_at) VALUES (?1, ?2, ?3, ?3)",
-                rusqlite::params![token, user, now()],
+                "INSERT INTO sessions (token, public_id, user_id, created_at, last_seen_at) VALUES (?1, ?2, ?3, ?4, ?4)",
+                rusqlite::params![token, public_id, user, now()],
             )
             .unwrap();
             (user, format!("__Host-session={token}"))

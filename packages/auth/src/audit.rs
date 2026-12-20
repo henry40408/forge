@@ -75,6 +75,25 @@ pub(crate) enum Event {
         user: String,
         peer: IpAddr,
     },
+    PasswordChanged {
+        user: String,
+        sessions_ended: usize,
+        peer: IpAddr,
+    },
+    PasswordChangeFailed {
+        user: String,
+        peer: IpAddr,
+    },
+    PasswordChangeThrottled {
+        user: String,
+        retry_after: u64,
+        peer: IpAddr,
+    },
+    SessionsEnded {
+        user: String,
+        count: usize,
+        peer: IpAddr,
+    },
 }
 
 impl Event {
@@ -96,6 +115,10 @@ impl Event {
             Self::AccessDenied { .. } => "access_denied",
             Self::SetupCompleted { .. } => "setup_completed",
             Self::ForwardAuthUserCreated { .. } => "forward_auth_user_created",
+            Self::PasswordChanged { .. } => "password_changed",
+            Self::PasswordChangeFailed { .. } => "password_change_failed",
+            Self::PasswordChangeThrottled { .. } => "password_change_throttled",
+            Self::SessionsEnded { .. } => "sessions_ended",
         }
     }
 
@@ -104,7 +127,8 @@ impl Event {
             Self::LoginSucceeded { user, peer }
             | Self::Logout { user, peer }
             | Self::SetupCompleted { user, peer }
-            | Self::ForwardAuthUserCreated { user, peer } => {
+            | Self::ForwardAuthUserCreated { user, peer }
+            | Self::PasswordChangeFailed { user, peer } => {
                 format!("user={} peer={peer}", quoted(user))
             }
             Self::LoginFailed { user, known, peer } => {
@@ -119,6 +143,25 @@ impl Event {
                 "user={} known={known} retry_after={retry_after} peer={peer}",
                 optional_user(user)
             ),
+            Self::PasswordChanged {
+                user,
+                sessions_ended,
+                peer,
+            } => format!(
+                "user={} sessions_ended={sessions_ended} peer={peer}",
+                quoted(user)
+            ),
+            Self::PasswordChangeThrottled {
+                user,
+                retry_after,
+                peer,
+            } => format!(
+                "user={} retry_after={retry_after} peer={peer}",
+                quoted(user)
+            ),
+            Self::SessionsEnded { user, count, peer } => {
+                format!("user={} count={count} peer={peer}", quoted(user))
+            }
             Self::AccessDenied {
                 reason,
                 method,
@@ -303,6 +346,120 @@ mod tests {
             line(&user_created("alice")),
             r#"auth event=forward_auth_user_created user="alice" peer=192.0.2.7"#
         );
+    }
+
+    #[test]
+    fn password_changed_line_counts_the_ended_sessions() {
+        let event = Event::PasswordChanged {
+            user: "alice".to_owned(),
+            sessions_ended: 2,
+            peer: peer(),
+        };
+        assert_eq!(
+            line(&event),
+            r#"auth event=password_changed user="alice" sessions_ended=2 peer=192.0.2.7"#
+        );
+    }
+
+    #[test]
+    fn password_change_failed_line_names_the_user_and_the_peer() {
+        let event = Event::PasswordChangeFailed {
+            user: "alice".to_owned(),
+            peer: peer(),
+        };
+        assert_eq!(
+            line(&event),
+            r#"auth event=password_change_failed user="alice" peer=192.0.2.7"#
+        );
+    }
+
+    #[test]
+    fn password_change_throttled_line_carries_the_retry_after_seconds() {
+        let event = Event::PasswordChangeThrottled {
+            user: "alice".to_owned(),
+            retry_after: 4,
+            peer: peer(),
+        };
+        assert_eq!(
+            line(&event),
+            r#"auth event=password_change_throttled user="alice" retry_after=4 peer=192.0.2.7"#
+        );
+    }
+
+    #[test]
+    fn sessions_ended_line_counts_the_ended_sessions() {
+        let event = Event::SessionsEnded {
+            user: "alice".to_owned(),
+            count: 3,
+            peer: peer(),
+        };
+        assert_eq!(
+            line(&event),
+            r#"auth event=sessions_ended user="alice" count=3 peer=192.0.2.7"#
+        );
+    }
+
+    #[test]
+    fn account_event_users_are_quoted_and_cut_like_other_events() {
+        let hostile = format!("a\"b\n{}", "c".repeat(200));
+        let events = [
+            Event::PasswordChanged {
+                user: hostile.clone(),
+                sessions_ended: 0,
+                peer: peer(),
+            },
+            Event::PasswordChangeFailed {
+                user: hostile.clone(),
+                peer: peer(),
+            },
+            Event::PasswordChangeThrottled {
+                user: hostile.clone(),
+                retry_after: 1,
+                peer: peer(),
+            },
+            Event::SessionsEnded {
+                user: hostile,
+                count: 1,
+                peer: peer(),
+            },
+        ];
+        let expected_user = format!(r#"user="a\"b\n{}""#, "c".repeat(124));
+        for event in events {
+            let written = line(&event);
+            assert!(written.contains(&expected_user), "{written}");
+            assert!(!written.contains('\n'), "{written}");
+        }
+    }
+
+    #[test]
+    fn account_event_lines_have_no_token_password_or_public_id_field() {
+        let events = [
+            Event::PasswordChanged {
+                user: "alice".to_owned(),
+                sessions_ended: 1,
+                peer: peer(),
+            },
+            Event::PasswordChangeFailed {
+                user: "alice".to_owned(),
+                peer: peer(),
+            },
+            Event::PasswordChangeThrottled {
+                user: "alice".to_owned(),
+                retry_after: 1,
+                peer: peer(),
+            },
+            Event::SessionsEnded {
+                user: "alice".to_owned(),
+                count: 1,
+                peer: peer(),
+            },
+        ];
+        for event in events {
+            let written = line(&event);
+            for forbidden in ["token", "password=", "public_id"] {
+                assert!(!written.contains(forbidden), "{written}");
+            }
+        }
     }
 
     #[test]

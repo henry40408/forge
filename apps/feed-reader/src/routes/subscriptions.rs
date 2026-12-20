@@ -542,7 +542,7 @@ pub(super) mod test_support {
             let conn = db_migrate::open_in_memory(crate::MIGRATIONS).unwrap();
             let db = Arc::new(Mutex::new(conn));
             let proxy = PROXY.parse::<SocketAddr>().unwrap().ip();
-            let auth = Auth::new(Arc::clone(&db), vec![proxy]).unwrap();
+            let auth = Auth::new(Arc::clone(&db), vec![proxy], crate::html::page).unwrap();
             let (worker, wakes) = worker::channel();
             let state = AppState::new(auth, db, fetcher, worker);
             let router = routes::router(state.clone());

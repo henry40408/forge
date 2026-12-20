@@ -465,6 +465,27 @@ fn group_pressed_state_swaps_text_and_background() {
     }
 }
 
+#[test]
+fn list_keeps_a_gap_after_its_last_rule() {
+    assert!(styles(".list", "margin-bottom", "var(--space-5)"));
+    let all = rules();
+    let shared = all
+        .iter()
+        .position(|rule| selects(rule, ".list") && selects(rule, ".stack"))
+        .expect("no rule shares .list and .stack");
+    let own = all
+        .iter()
+        .position(|rule| {
+            only_selects(rule, ".list")
+                && rule
+                    .declarations
+                    .iter()
+                    .any(|declaration| declaration.property == "margin-bottom")
+        })
+        .expect("no rule gives .list a margin-bottom");
+    assert!(shared < own, "the .list margin must come after margin: 0");
+}
+
 const POPOVER: &str = "[popover]";
 const POPOVER_TOGGLE: &str = "button[popovertarget]";
 const GUTTER_FALLBACK: &str = ", var(--gutter))";

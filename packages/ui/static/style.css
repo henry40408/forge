@@ -250,6 +250,10 @@ span:has(> .icon:first-child) > :not(.icon) {
   list-style: none;
 }
 
+.list {
+  margin-bottom: var(--space-5);
+}
+
 .list > li {
   display: flex;
   flex-wrap: wrap;
