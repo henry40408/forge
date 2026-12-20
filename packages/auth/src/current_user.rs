@@ -1,16 +1,18 @@
+use crate::Viewer;
 use crate::audit::{Event, Reason};
-use crate::forward_auth::{self, Denial};
-use crate::identity::forward_auth_username;
+use crate::forward_auth::{self, Denial, DeniedRequest};
 use crate::routes::{Auth, ServerError, current_identity, signed_out_destination};
 use axum::extract::{ConnectInfo, FromRef, FromRequestParts};
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Redirect, Response};
 use std::net::SocketAddr;
 
+pub(crate) const SET_PASSWORD_PATH: &str = "/account/set-password";
+
 pub struct CurrentUser {
     pub id: i64,
     pub username: String,
-    pub can_log_out: bool,
+    pub viewer: Viewer,
 }
 
 impl<S> FromRequestParts<S> for CurrentUser
@@ -33,12 +35,25 @@ fn lookup(auth: &Auth, parts: &Parts, peer: SocketAddr) -> Result<CurrentUser, R
     else {
         return Err(signed_out_response(auth, parts, peer));
     };
+    if identity.needs_password_change() {
+        return Err(password_change_redirect(auth, parts, peer));
+    }
     let user = identity.user();
     Ok(CurrentUser {
         id: user.id,
         username: user.username.clone(),
-        can_log_out: identity.can_log_out(),
+        viewer: identity.viewer(),
     })
+}
+
+pub(crate) fn password_change_redirect(auth: &Auth, parts: &Parts, peer: SocketAddr) -> Response {
+    auth.audit().record(Event::access_denied(
+        Reason::PasswordChangeRequired,
+        &parts.method,
+        parts.uri.path(),
+        peer.ip(),
+    ));
+    Redirect::to(SET_PASSWORD_PATH).into_response()
 }
 
 pub(crate) fn signed_out_response(auth: &Auth, parts: &Parts, peer: SocketAddr) -> Response {
@@ -49,10 +64,16 @@ pub(crate) fn signed_out_response(auth: &Auth, parts: &Parts, peer: SocketAddr) 
 }
 
 fn forward_auth_rejection(auth: &Auth, parts: &Parts, peer: SocketAddr) -> Response {
-    let cause = forward_auth_username(&parts.headers, peer.ip(), auth.trusted_proxies())
-        .err()
-        .unwrap_or(Denial::MissingRemoteUser);
-    forward_auth::reject(cause, peer.ip(), &parts.method, parts.uri.path())
+    let cause = match forward_auth::denial(auth, &parts.headers, peer.ip()) {
+        Ok(cause) => cause.unwrap_or(Denial::MissingRemoteUser),
+        Err(error) => return database_error(error),
+    };
+    let denied = DeniedRequest {
+        peer: peer.ip(),
+        method: &parts.method,
+        path: parts.uri.path(),
+    };
+    forward_auth::reject(auth, cause, &denied)
 }
 
 fn signed_out_redirect(auth: &Auth, parts: &Parts, peer: SocketAddr) -> Response {

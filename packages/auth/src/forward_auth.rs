@@ -1,8 +1,11 @@
-use crate::audit::{Audit, Event, Reason};
+use crate::account::account_response;
+use crate::audit::{Event, Reason};
 use crate::identity::forward_auth_username;
+use crate::pages::account_disabled_page;
 use crate::routes::{Auth, ServerError};
+use crate::users;
 use axum::extract::{ConnectInfo, Request, State};
-use axum::http::{Method, StatusCode};
+use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use std::net::{IpAddr, SocketAddr};
@@ -11,11 +14,47 @@ use std::net::{IpAddr, SocketAddr};
 pub(crate) enum Denial {
     UntrustedPeer,
     MissingRemoteUser,
+    DisabledUser,
+    UsernameCaseConflict,
 }
 
-pub(crate) fn reject(cause: Denial, peer: IpAddr, method: &Method, path: &str) -> Response {
-    let event = Event::access_denied(Reason::from(cause), method, path, peer);
-    Audit::stderr().record(event);
+pub(crate) fn denial(
+    auth: &Auth,
+    headers: &HeaderMap,
+    peer: IpAddr,
+) -> rusqlite::Result<Option<Denial>> {
+    let username = match forward_auth_username(headers, peer, auth.trusted_proxies()) {
+        Ok(username) => username,
+        Err(cause) => return Ok(Some(cause)),
+    };
+    let conn = auth.lock_db();
+    match users::find_by_username(&conn, &username)? {
+        Some(user) if user.is_disabled() => Ok(Some(Denial::DisabledUser)),
+        Some(_) => Ok(None),
+        None if users::name_has_case_variant(&conn, &username)? => {
+            Ok(Some(Denial::UsernameCaseConflict))
+        }
+        None => Ok(None),
+    }
+}
+
+pub(crate) struct DeniedRequest<'a> {
+    pub peer: IpAddr,
+    pub method: &'a Method,
+    pub path: &'a str,
+}
+
+pub(crate) fn reject(auth: &Auth, cause: Denial, request: &DeniedRequest) -> Response {
+    let reason = Reason::from(cause);
+    auth.audit().record(Event::access_denied(
+        reason,
+        request.method,
+        request.path,
+        request.peer,
+    ));
+    if cause == Denial::DisabledUser {
+        return account_response(StatusCode::FORBIDDEN, account_disabled_page());
+    }
     StatusCode::FORBIDDEN.into_response()
 }
 
@@ -31,9 +70,16 @@ pub(crate) async fn gate(State(auth): State<Auth>, request: Request, next: Next)
         forge_log::log!("missing peer address");
         return ServerError.into_response();
     };
-    let username = forward_auth_username(request.headers(), peer.ip(), auth.trusted_proxies());
-    if let Err(cause) = username {
-        return reject(cause, peer.ip(), request.method(), request.uri().path());
+    match denial(&auth, request.headers(), peer.ip()) {
+        Ok(None) => next.run(request).await,
+        Ok(Some(cause)) => {
+            let denied = DeniedRequest {
+                peer: peer.ip(),
+                method: request.method(),
+                path: request.uri().path(),
+            };
+            reject(&auth, cause, &denied)
+        }
+        Err(error) => ServerError::from(error).into_response(),
     }
-    next.run(request).await
 }

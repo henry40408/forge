@@ -1,4 +1,6 @@
+use crate::Viewer;
 use crate::audit::{Audit, Event};
+use crate::authz;
 use crate::forward_auth::Denial;
 use crate::{cookies, sessions, users};
 use axum::http::{HeaderMap, HeaderName};
@@ -24,6 +26,14 @@ impl Identity {
     pub fn can_log_out(&self) -> bool {
         matches!(self, Self::Session { .. })
     }
+
+    pub fn needs_password_change(&self) -> bool {
+        matches!(self, Self::Session { user, .. } if user.must_change_password)
+    }
+
+    pub fn viewer(&self) -> Viewer {
+        authz::viewer_of(self.user(), self.can_log_out())
+    }
 }
 
 pub struct Lookup<'a> {
@@ -43,7 +53,7 @@ pub fn resolve(lookup: &Lookup) -> rusqlite::Result<Option<Identity>> {
     let Ok(username) = username else {
         return Ok(None);
     };
-    forward_auth_identity(lookup, &username).map(Some)
+    forward_auth_identity(lookup, &username)
 }
 
 pub fn clear_setup_code(setup_code: &Mutex<Option<String>>) {
@@ -78,15 +88,20 @@ fn remote_user(headers: &HeaderMap) -> Option<String> {
     Some(username.to_owned())
 }
 
-fn forward_auth_identity(lookup: &Lookup, username: &str) -> rusqlite::Result<Identity> {
-    let (user, created) = users::find_or_create_passwordless(lookup.conn, username)?;
+fn forward_auth_identity(lookup: &Lookup, username: &str) -> rusqlite::Result<Option<Identity>> {
+    let Some((user, created)) = users::find_or_create_passwordless(lookup.conn, username)? else {
+        return Ok(None);
+    };
+    if user.is_disabled() {
+        return Ok(None);
+    }
     if created {
         lookup.audit.record(Event::ForwardAuthUserCreated {
             user: user.username.clone(),
             peer: lookup.peer,
         });
     }
-    Ok(Identity::ForwardAuth(user))
+    Ok(Some(Identity::ForwardAuth(user)))
 }
 
 pub fn session_identity(
@@ -237,7 +252,9 @@ mod tests {
     }
 
     fn cookie_headers_for(conn: &Connection, username: &str) -> HeaderMap {
-        let (user, _) = users::find_or_create_passwordless(conn, username).unwrap();
+        let (user, _) = users::find_or_create_passwordless(conn, username)
+            .unwrap()
+            .unwrap();
         conn.execute(
             "UPDATE users SET password_hash = 'hash' WHERE id = ?1",
             [user.id],
@@ -310,11 +327,7 @@ mod tests {
 
     #[test]
     fn identity_user_and_logout_availability() {
-        let user = users::User {
-            id: 1,
-            username: "alice".to_owned(),
-            password_hash: None,
-        };
+        let user = plain_user();
         let forward_auth = Identity::ForwardAuth(user.clone());
         let session = Identity::Session {
             user: user.clone(),
@@ -324,5 +337,133 @@ mod tests {
         assert_eq!(session.user(), &user);
         assert!(!forward_auth.can_log_out());
         assert!(session.can_log_out());
+    }
+
+    fn plain_user() -> users::User {
+        users::User {
+            id: 1,
+            username: "alice".to_owned(),
+            password_hash: None,
+            is_admin: false,
+            must_change_password: false,
+            temp_password_expires_at: None,
+            disabled_at: None,
+        }
+    }
+
+    fn forced_to_change() -> users::User {
+        users::User {
+            must_change_password: true,
+            ..plain_user()
+        }
+    }
+
+    fn session_of(user: users::User) -> Identity {
+        Identity::Session {
+            user,
+            token: "token".to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_session_needs_a_password_change_only_while_the_user_must_change_it() {
+        assert!(session_of(forced_to_change()).needs_password_change());
+        assert!(!session_of(plain_user()).needs_password_change());
+    }
+
+    #[test]
+    fn a_forward_auth_identity_never_needs_a_password_change() {
+        assert!(!Identity::ForwardAuth(forced_to_change()).needs_password_change());
+        assert!(!Identity::ForwardAuth(plain_user()).needs_password_change());
+    }
+
+    fn open_db_with_alice_and_bob() -> Connection {
+        let conn = open_db();
+        users::find_or_create_passwordless(&conn, "alice").unwrap();
+        users::find_or_create_passwordless(&conn, "bob").unwrap();
+        conn
+    }
+
+    fn disable(conn: &Connection, username: &str) {
+        conn.execute(
+            "UPDATE users SET disabled_at = ?2 WHERE username = ?1",
+            rusqlite::params![username, NOW],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn forward_auth_mode_resolves_no_identity_for_a_disabled_user() {
+        let conn = open_db_with_alice_and_bob();
+        disable(&conn, "bob");
+        let trusted = [ip(TRUSTED)];
+        let bob = headers_with(&[b"bob"]);
+        assert!(resolve_for(&conn, &bob, TRUSTED, &trusted).is_none());
+        let alice = headers_with(&[b"alice"]);
+        assert!(resolve_for(&conn, &alice, TRUSTED, &trusted).is_some());
+    }
+
+    #[test]
+    fn forward_auth_mode_resolves_a_user_again_once_the_user_is_enabled() {
+        let conn = open_db_with_alice_and_bob();
+        disable(&conn, "bob");
+        conn.execute(
+            "UPDATE users SET disabled_at = NULL WHERE username = 'bob'",
+            [],
+        )
+        .unwrap();
+        let bob = headers_with(&[b"bob"]);
+        let identity = resolve_for(&conn, &bob, TRUSTED, &[ip(TRUSTED)]).unwrap();
+        assert_eq!(identity.user().username, "bob");
+    }
+
+    #[test]
+    fn forward_auth_mode_resolves_no_identity_and_adds_no_user_for_a_case_variant() {
+        let conn = open_db_with_alice_and_bob();
+        let trusted = [ip(TRUSTED)];
+        for variant in ["Bob", "BOB"] {
+            let headers = headers_with(&[variant.as_bytes()]);
+            assert!(resolve_for(&conn, &headers, TRUSTED, &trusted).is_none());
+        }
+        assert_eq!(users::count(&conn).unwrap(), 2);
+    }
+
+    #[test]
+    fn forward_auth_mode_resolves_no_identity_for_a_case_variant_of_a_disabled_user() {
+        let conn = open_db_with_alice_and_bob();
+        disable(&conn, "bob");
+        let headers = headers_with(&[b"Bob"]);
+        assert!(resolve_for(&conn, &headers, TRUSTED, &[ip(TRUSTED)]).is_none());
+        assert_eq!(users::count(&conn).unwrap(), 2);
+    }
+
+    #[test]
+    fn forward_auth_mode_creates_a_user_whose_name_only_differs_in_non_ascii_case() {
+        let conn = open_db();
+        users::find_or_create_passwordless(&conn, "émile").unwrap();
+        let headers = headers_with(&["Émile".as_bytes()]);
+        let identity = resolve_for(&conn, &headers, TRUSTED, &[ip(TRUSTED)]).unwrap();
+        assert_eq!(identity.user().username, "Émile");
+        assert_eq!(users::count(&conn).unwrap(), 2);
+    }
+
+    #[test]
+    fn password_mode_resolves_no_identity_for_the_cookie_of_a_disabled_user() {
+        let conn = open_db();
+        cookie_headers_for(&conn, "alice");
+        let headers = cookie_headers_for(&conn, "bob");
+        assert!(resolve_for(&conn, &headers, OTHER, &[]).is_some());
+        disable(&conn, "bob");
+        assert!(resolve_for(&conn, &headers, OTHER, &[]).is_none());
+    }
+
+    #[test]
+    fn password_mode_resolves_a_session_user_who_must_change_the_password_as_needing_it() {
+        let conn = open_db();
+        let headers = cookie_headers_for(&conn, "alice");
+        conn.execute("UPDATE users SET must_change_password = 1", [])
+            .unwrap();
+        let identity = resolve_for(&conn, &headers, OTHER, &[]).unwrap();
+        assert!(identity.needs_password_change());
     }
 }

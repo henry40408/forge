@@ -113,7 +113,7 @@ fn render_manage(
     messages: &Messages,
 ) -> Result<Html<String>, ServerError> {
     let rows = load_rows(&state.lock_db(), current.id)?;
-    Ok(manage_page(current.can_log_out, &rows, messages))
+    Ok(manage_page(current.viewer, &rows, messages))
 }
 
 fn rejected(
@@ -443,7 +443,7 @@ async fn confirm_unsubscribe(
     let rows = load_rows(&state.lock_db(), current.id)?;
     let found = rows.iter().find(|row| row.subscription.feed_id == feed_id);
     match found {
-        Some(row) => Ok(unsubscribe_page(current.can_log_out, row).into_response()),
+        Some(row) => Ok(unsubscribe_page(current.viewer, row).into_response()),
         None => Ok(StatusCode::NOT_FOUND.into_response()),
     }
 }

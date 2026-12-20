@@ -1,5 +1,6 @@
 use crate::html::{self, feed_display_name, site_icon};
 use crate::store::articles::ArticleSummary;
+use auth::Viewer;
 use axum::response::Html;
 use ui::{escape, icon_label, time_element};
 use url::Url;
@@ -26,7 +27,7 @@ pub struct Detail {
     pub original_url: Option<Url>,
 }
 
-pub fn article_page(can_log_out: bool, detail: &Detail) -> Html<String> {
+pub fn article_page(viewer: Viewer, detail: &Detail) -> Html<String> {
     let title = display_title(&detail.row.summary.title);
     let body = format!(
         r#"<article data-remember-position><h1>{}</h1><p class="meta">{}</p>{}{}</article>"#,
@@ -35,7 +36,7 @@ pub fn article_page(can_log_out: bool, detail: &Detail) -> Html<String> {
         detail.body,
         original_link(detail.original_url.as_ref()),
     );
-    html::page(title, "", can_log_out, &body)
+    html::page(title, "", viewer, &body)
 }
 
 pub fn article_item(item: &ItemView) -> String {
@@ -89,6 +90,11 @@ fn display_title(title: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SIGNED_IN: Viewer = Viewer {
+        can_log_out: true,
+        is_admin: false,
+    };
     use crate::sanitize::sanitize_article;
 
     fn summary(title: &str, url: Option<&str>) -> ArticleSummary {
@@ -111,7 +117,7 @@ mod tests {
     }
 
     fn render(detail: &Detail) -> String {
-        let html = article_page(true, detail).0;
+        let html = article_page(SIGNED_IN, detail).0;
         ui::assert_contract(&html);
         html
     }

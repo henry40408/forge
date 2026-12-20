@@ -1,4 +1,4 @@
-use crate::PAGE_CSP;
+use crate::{PAGE_CSP, logout_form};
 use axum::http::header::CONTENT_SECURITY_POLICY;
 use axum::response::{Html, IntoResponse, Response};
 use ui::{bare_page, escape};
@@ -52,6 +52,37 @@ pub fn setup_page(error: Option<&str>, username: &str) -> Html<String> {
     let body = format!(
         r#"<h1>{title}</h1>{errors}<form method="post" action="/setup">{fields}<button type="submit">建立</button></form>"#,
         errors = error_paragraph(error),
+    );
+    bare_page(title, &body)
+}
+
+pub(crate) fn account_disabled_page() -> Html<String> {
+    let title = "帳號已停用";
+    let body = format!(
+        r#"<h1>{title}</h1><p>你的帳號已被 admin 停用，不能使用這個 app。</p><p class="meta">需要恢復時，請聯絡 admin。</p>"#
+    );
+    bare_page(title, &body)
+}
+
+pub fn set_password_page(error: Option<&str>) -> Html<String> {
+    let title = "設定新密碼";
+    let fields = [
+        labeled_input(
+            "新密碼",
+            r#"type="password" name="new_password" autocomplete="new-password" required minlength="8" aria-describedby="password-help""#,
+        ),
+        r#"<p class="meta" id="password-help">至少 8 個字元，不能包含使用者名稱，不能是常見密碼，也不能和臨時密碼相同。</p>"#
+            .to_owned(),
+        labeled_input(
+            "確認新密碼",
+            r#"type="password" name="new_password_confirmation" autocomplete="new-password" required minlength="8""#,
+        ),
+    ]
+    .concat();
+    let body = format!(
+        r#"<h1>{title}</h1>{errors}<p>你是用臨時密碼登入的。請先設定自己的密碼，才能繼續使用。</p><form method="post" action="/account/set-password">{fields}<button type="submit">設定密碼</button></form>{logout}"#,
+        errors = error_paragraph(error),
+        logout = logout_form(true),
     );
     bare_page(title, &body)
 }
@@ -201,5 +232,52 @@ mod tests {
     #[test]
     fn error_paragraph_is_empty_without_error() {
         assert_eq!(error_paragraph(None), "");
+    }
+
+    fn expected_set_password_page(alert: &str) -> String {
+        let body = format!(
+            r#"<h1>設定新密碼</h1>{alert}<p>你是用臨時密碼登入的。請先設定自己的密碼，才能繼續使用。</p><form method="post" action="/account/set-password"><label>新密碼<input type="password" name="new_password" autocomplete="new-password" required minlength="8" aria-describedby="password-help"></label><p class="meta" id="password-help">至少 8 個字元，不能包含使用者名稱，不能是常見密碼，也不能和臨時密碼相同。</p><label>確認新密碼<input type="password" name="new_password_confirmation" autocomplete="new-password" required minlength="8"></label><button type="submit">設定密碼</button></form><form method="post" action="/logout"><button type="submit">登出</button></form>"#
+        );
+        bare_page("設定新密碼", &body).0
+    }
+
+    #[test]
+    fn set_password_page_asks_twice_for_a_new_password_and_offers_logout() {
+        let html = rendered(set_password_page(None));
+        assert_eq!(html, expected_set_password_page(""));
+    }
+
+    #[test]
+    fn set_password_page_is_a_bare_page_without_navigation() {
+        let html = rendered(set_password_page(None));
+        assert!(!html.contains("<header>"));
+        assert!(!html.contains("<nav"));
+    }
+
+    #[test]
+    fn set_password_page_with_an_error_shows_it_as_an_alert_after_the_heading() {
+        let html = rendered(set_password_page(Some("新密碼不能和臨時密碼相同")));
+        let alert = r#"<p role="alert">新密碼不能和臨時密碼相同</p>"#;
+        assert_eq!(html, expected_set_password_page(alert));
+    }
+
+    #[test]
+    fn set_password_page_escapes_its_error() {
+        let html = rendered(set_password_page(Some("<b>bad</b>")));
+        assert!(html.contains(r#"<p role="alert">&lt;b&gt;bad&lt;/b&gt;</p>"#));
+    }
+
+    #[test]
+    fn set_password_page_never_fills_a_password_field() {
+        let html = rendered(set_password_page(Some("bad")));
+        for name in ["new_password", "new_password_confirmation"] {
+            assert!(!input_tag(&html, name).contains("value="), "{name}");
+        }
+    }
+
+    #[test]
+    fn set_password_page_names_the_logout_form_of_the_shared_helper() {
+        let html = rendered(set_password_page(None));
+        assert!(html.contains(crate::logout_form(true)));
     }
 }

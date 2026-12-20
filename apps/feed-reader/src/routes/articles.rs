@@ -32,7 +32,7 @@ async fn index(
     State(state): State<AppState>,
 ) -> Result<Html<String>, StatusCode> {
     let view = load_home(&state.db, current.id, now()).map_err(internal)?;
-    Ok(home_page(current.can_log_out, &view))
+    Ok(home_page(current.viewer, &view))
 }
 
 async fn show(
@@ -45,7 +45,7 @@ async fn show(
     let article =
         load_article(&state, current.id, article_id, mark_read)?.ok_or(StatusCode::NOT_FOUND)?;
     let detail = into_detail(article);
-    Ok(pages::article_page(current.can_log_out, &detail))
+    Ok(pages::article_page(current.viewer, &detail))
 }
 
 fn is_reading(request: &Parts) -> bool {

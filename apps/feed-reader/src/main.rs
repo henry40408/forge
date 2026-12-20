@@ -36,6 +36,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0003_per_user_feeds.sql"),
     include_str!("../migrations/0004_levels.sql"),
     auth::MIGRATIONS[1],
+    auth::MIGRATIONS[2],
 ];
 
 #[tokio::main]
@@ -163,12 +164,12 @@ mod tests {
     }
 
     #[test]
-    fn migrations_end_at_version_six_with_read_marks_and_no_flat_list_index() {
+    fn migrations_end_at_version_seven_with_read_marks_and_no_flat_list_index() {
         let conn = db_migrate::open_in_memory(MIGRATIONS).unwrap();
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
         let read_marks: i64 = conn
             .query_row(
                 "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'read_articles'",
@@ -436,9 +437,10 @@ mod tests {
     }
 
     #[test]
-    fn migrations_end_with_the_second_auth_migration() {
-        assert_eq!(MIGRATIONS.len(), 6);
+    fn migrations_end_with_the_third_auth_migration() {
+        assert_eq!(MIGRATIONS.len(), 7);
         assert_eq!(MIGRATIONS[5], auth::MIGRATIONS[1]);
+        assert_eq!(MIGRATIONS[6], auth::MIGRATIONS[2]);
     }
 
     #[test]
@@ -463,6 +465,38 @@ mod tests {
         let distinct =
             "SELECT count(DISTINCT public_id) FROM sessions WHERE length(public_id) = 32";
         assert_eq!(count_rows(&conn, distinct), 2);
+    }
+
+    #[test]
+    fn migrating_from_version_six_makes_the_oldest_user_the_only_admin_and_keeps_the_rest() {
+        let mut conn = db_migrate::open_in_memory(&MIGRATIONS[..6]).unwrap();
+        let setup = [
+            "INSERT INTO users (id, username, password_hash) VALUES (4, 'alice', 'hash-a'), (2, 'bob', NULL), (7, 'carol', 'hash-c')",
+            "INSERT INTO sessions (token, public_id, user_id, created_at, last_seen_at) VALUES ('first', 'public-1', 4, 10, 20), ('second', 'public-2', 2, 11, 21)",
+            "INSERT INTO feeds (id, user_id, url, title, site_url) VALUES (1, 4, 'https://example.com/feed', 'Example', 'https://example.com')",
+        ];
+        conn.execute_batch(&setup.join(";")).unwrap();
+        db_migrate::migrate(&mut conn, MIGRATIONS).unwrap();
+
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 7);
+        let admins: Vec<String> = conn
+            .prepare("SELECT username FROM users WHERE is_admin = 1")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(admins, ["bob"]);
+        let flagged = "SELECT count(*) FROM users WHERE disabled_at IS NOT NULL OR must_change_password <> 0 OR temp_password_expires_at IS NOT NULL";
+        assert_eq!(count_rows(&conn, flagged), 0);
+        assert_eq!(count_rows(&conn, "SELECT count(*) FROM users"), 3);
+        assert_eq!(count_rows(&conn, "SELECT count(*) FROM sessions"), 2);
+        assert_eq!(count_rows(&conn, "SELECT count(*) FROM feeds"), 1);
+        let mut violations = conn.prepare("PRAGMA foreign_key_check").unwrap();
+        assert!(!violations.exists([]).unwrap());
     }
 
     const WEEK_START_SQL: &str =
@@ -495,7 +529,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
         for (table, expected) in [
             ("feeds", 2),
             ("articles", 2),
@@ -689,5 +723,284 @@ mod tests {
         let with_header = request_from(TRUSTED_PEER, "GET", &stylesheet);
         let served = send(behind_proxy_router(), with_header).await;
         assert_eq!(served.status(), StatusCode::OK);
+    }
+
+    const SESSION_PREFIX: &str = "__Host-session=";
+    const SET_PASSWORD: &str = "/account/set-password";
+    const FORM: &str = "application/x-www-form-urlencoded";
+
+    const APP_ROUTES: &[(&str, &str)] = &[
+        ("GET", "/"),
+        ("GET", "/articles/1"),
+        ("GET", "/sites/1"),
+        ("GET", "/subscriptions"),
+        ("GET", "/subscriptions/export"),
+        ("GET", "/subscriptions/1/delete"),
+        ("GET", "/favicons/1"),
+        ("GET", "/images/1/1"),
+        ("POST", "/subscriptions"),
+        ("POST", "/subscriptions/import"),
+        ("POST", "/subscriptions/1/delete"),
+        ("POST", "/subscriptions/1/level"),
+    ];
+    const ACCOUNT_ROUTES: &[(&str, &str)] = &[
+        ("GET", "/account"),
+        ("POST", "/account/password"),
+        ("POST", "/account/sessions/abc/logout"),
+        ("POST", "/account/sessions/logout-others"),
+    ];
+    const ADMIN_ROUTES: &[(&str, &str)] = &[
+        ("GET", "/account/users"),
+        ("GET", "/account/users/new"),
+        ("GET", "/account/users/1"),
+        ("POST", "/account/users"),
+        ("POST", "/account/users/1/password"),
+        ("POST", "/account/users/1/promote"),
+        ("POST", "/account/users/1/demote"),
+        ("POST", "/account/users/1/disable"),
+        ("POST", "/account/users/1/enable"),
+    ];
+
+    struct Sweep {
+        router: Router,
+        db: Arc<Mutex<Connection>>,
+    }
+
+    impl Sweep {
+        fn password() -> Self {
+            Self::trusting(Vec::new())
+        }
+
+        fn behind_proxy() -> Self {
+            let trusted = TRUSTED_PEER.parse::<SocketAddr>().unwrap().ip();
+            Self::trusting(vec![trusted])
+        }
+
+        fn trusting(trusted: Vec<IpAddr>) -> Self {
+            let conn = db_migrate::open_in_memory(MIGRATIONS).unwrap();
+            let db = Arc::new(Mutex::new(conn));
+            let auth = Auth::new(Arc::clone(&db), trusted, html::page).unwrap();
+            let (worker, _receiver) = worker::channel();
+            let state = AppState::new(auth, Arc::clone(&db), Fetcher::without_discovery(), worker);
+            Self {
+                router: routes::router(state),
+                db,
+            }
+        }
+
+        fn execute(&self, sql: &str) {
+            let conn = self.db.lock().unwrap();
+            conn.execute_batch(sql).unwrap();
+        }
+
+        fn add_session(&self, token: &str, user_id: i64) {
+            self.execute(&format!(
+                "INSERT INTO sessions (token, public_id, user_id, created_at, last_seen_at) VALUES ('{token}', 'public-{token}', {user_id}, unixepoch(), unixepoch())"
+            ));
+        }
+
+        fn count_users(&self) -> i64 {
+            let conn = self.db.lock().unwrap();
+            count_rows(&conn, "SELECT count(*) FROM users")
+        }
+
+        async fn answer(&self, builder: Builder) -> Response {
+            send(self.router.clone(), builder).await
+        }
+    }
+
+    fn sweep_request(method: &str, uri: &str) -> Builder {
+        let peer = OTHER_PEER.parse::<SocketAddr>().unwrap();
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", FORM)
+            .header("sec-fetch-site", "same-origin")
+            .extension(ConnectInfo(peer))
+    }
+
+    fn with_session(builder: Builder, token: &str) -> Builder {
+        builder.header("cookie", format!("{SESSION_PREFIX}{token}"))
+    }
+
+    fn proxied_as(builder: Builder, username: &str) -> Builder {
+        let proxy = TRUSTED_PEER.parse::<SocketAddr>().unwrap();
+        builder
+            .extension(ConnectInfo(proxy))
+            .header("remote-user", username)
+    }
+
+    fn location_of(response: &Response) -> Option<String> {
+        let location = response.headers().get(LOCATION)?;
+        Some(location.to_str().unwrap().to_owned())
+    }
+
+    fn routes_of(sets: &[&[(&'static str, &'static str)]]) -> Vec<(&'static str, &'static str)> {
+        sets.iter().flat_map(|set| set.iter().copied()).collect()
+    }
+
+    fn assert_set_password_redirect(response: &Response, context: &str) {
+        assert_eq!(response.status(), StatusCode::SEE_OTHER, "{context}");
+        assert_eq!(
+            location_of(response).as_deref(),
+            Some(SET_PASSWORD),
+            "{context}"
+        );
+    }
+
+    const FORCED_CHANGE_USERS: &str = "INSERT INTO users (id, username, password_hash, is_admin, must_change_password) VALUES (1, 'alice', 'hash-a', 1, 1), (2, 'bob', 'hash-b', 0, 1)";
+
+    fn app_with_forced_change_sessions() -> Sweep {
+        let app = Sweep::password();
+        app.execute(FORCED_CHANGE_USERS);
+        app.add_session("alice-token", 1);
+        app.add_session("bob-token", 2);
+        app
+    }
+
+    async fn assert_every_route_asks_for_a_new_password(routes: &[(&str, &str)]) {
+        let app = app_with_forced_change_sessions();
+        for token in ["alice-token", "bob-token"] {
+            for (method, uri) in routes {
+                let request = with_session(sweep_request(method, uri), token);
+                let response = app.answer(request).await;
+                assert_set_password_redirect(&response, &format!("{token} {method} {uri}"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn must_change_session_is_sent_to_set_password_on_every_route() {
+        let routes = routes_of(&[APP_ROUTES, ACCOUNT_ROUTES]);
+        assert_every_route_asks_for_a_new_password(&routes).await;
+    }
+
+    #[tokio::test]
+    async fn must_change_session_is_sent_to_set_password_on_every_admin_route() {
+        assert_every_route_asks_for_a_new_password(ADMIN_ROUTES).await;
+    }
+
+    #[tokio::test]
+    async fn must_change_session_never_gets_an_unknown_route_served() {
+        let app = app_with_forced_change_sessions();
+        let request = with_session(sweep_request("GET", "/nope"), "bob-token");
+        let response = app.answer(request).await;
+        let sent_on = response.status() == StatusCode::SEE_OTHER
+            && location_of(&response).as_deref() == Some(SET_PASSWORD);
+        assert!(sent_on || response.status() == StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn must_change_session_still_reaches_set_password_logout_and_the_stylesheet() {
+        let app = app_with_forced_change_sessions();
+        let form = with_session(sweep_request("GET", SET_PASSWORD), "bob-token");
+        assert_eq!(app.answer(form).await.status(), StatusCode::OK);
+        let stylesheet = with_session(sweep_request("GET", &ui::style_href()), "bob-token");
+        assert_eq!(app.answer(stylesheet).await.status(), StatusCode::OK);
+        let logout = with_session(sweep_request("POST", "/logout"), "bob-token");
+        let response = app.answer(logout).await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(location_of(&response).as_deref(), Some("/login"));
+    }
+
+    const ENABLED_AND_DISABLED_USERS: &str = "INSERT INTO users (id, username, password_hash, is_admin) VALUES (1, 'alice', 'hash-a', 1), (2, 'bob', 'hash-b', 0)";
+
+    fn signed_out_answer(response: &Response) -> (StatusCode, Option<String>) {
+        (response.status(), location_of(response))
+    }
+
+    #[tokio::test]
+    async fn disabled_users_old_cookie_is_signed_out_on_every_route() {
+        let app = Sweep::password();
+        app.execute(ENABLED_AND_DISABLED_USERS);
+        app.add_session("bob-token", 2);
+        let before = app
+            .answer(with_session(sweep_request("GET", "/"), "bob-token"))
+            .await;
+        assert_eq!(before.status(), StatusCode::OK);
+        app.execute("UPDATE users SET disabled_at = unixepoch() WHERE id = 2");
+
+        let signed_in_routes = routes_of(&[
+            APP_ROUTES,
+            ACCOUNT_ROUTES,
+            &[("GET", SET_PASSWORD), ("POST", SET_PASSWORD)],
+        ]);
+        for (method, uri) in &signed_in_routes {
+            let cookie = with_session(sweep_request(method, uri), "bob-token");
+            let response = app.answer(cookie).await;
+            assert_eq!(response.status(), StatusCode::SEE_OTHER, "{method} {uri}");
+            assert_eq!(
+                location_of(&response).as_deref(),
+                Some("/login"),
+                "{method} {uri}"
+            );
+        }
+        let every_other_route =
+            routes_of(&[ADMIN_ROUTES, &[("POST", "/logout"), ("GET", "/nope")]]);
+        for (method, uri) in &every_other_route {
+            let cookie = with_session(sweep_request(method, uri), "bob-token");
+            let visitor = sweep_request(method, uri);
+            let as_disabled = signed_out_answer(&app.answer(cookie).await);
+            let as_visitor = signed_out_answer(&app.answer(visitor).await);
+            assert_eq!(as_disabled, as_visitor, "{method} {uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn disabled_users_old_cookie_never_opens_a_page() {
+        let app = Sweep::password();
+        app.execute(ENABLED_AND_DISABLED_USERS);
+        app.add_session("bob-token", 2);
+        app.execute("UPDATE users SET disabled_at = unixepoch() WHERE id = 2");
+        let every_page = routes_of(&[APP_ROUTES, ACCOUNT_ROUTES, ADMIN_ROUTES]);
+        for (method, uri) in &every_page {
+            let request = with_session(sweep_request(method, uri), "bob-token");
+            let response = app.answer(request).await;
+            assert_ne!(response.status(), StatusCode::OK, "{method} {uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn disabled_forward_auth_user_gets_403_on_every_route() {
+        let app = Sweep::behind_proxy();
+        app.execute(
+            "INSERT INTO users (id, username, is_admin) VALUES (1, 'alice', 1), (2, 'bob', 0)",
+        );
+        app.execute("UPDATE users SET disabled_at = unixepoch() WHERE id = 2");
+        let enabled = proxied_as(sweep_request("GET", "/"), "alice");
+        assert_eq!(app.answer(enabled).await.status(), StatusCode::OK);
+
+        let every_route = routes_of(&[
+            APP_ROUTES,
+            ACCOUNT_ROUTES,
+            ADMIN_ROUTES,
+            &[("GET", "/ui/style.css"), ("GET", "/nope")],
+        ]);
+        for (method, uri) in &every_route {
+            let request = proxied_as(sweep_request(method, uri), "bob");
+            let response = app.answer(request).await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method} {uri}");
+            let policy = response.headers().get("content-security-policy");
+            assert_eq!(policy.unwrap(), ui::PAGE_CSP, "{method} {uri}");
+            assert!(
+                body_text(response).await.contains("帳號已停用"),
+                "{method} {uri}"
+            );
+        }
+        assert_eq!(app.count_users(), 2);
+    }
+
+    #[tokio::test]
+    async fn forward_auth_name_that_differs_only_in_case_gets_an_empty_403_on_every_route() {
+        let app = Sweep::behind_proxy();
+        app.execute("INSERT INTO users (id, username, is_admin) VALUES (1, 'alice', 1)");
+        let every_route = routes_of(&[APP_ROUTES, ACCOUNT_ROUTES, ADMIN_ROUTES]);
+        for (method, uri) in &every_route {
+            let request = proxied_as(sweep_request(method, uri), "Alice");
+            let response = app.answer(request).await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method} {uri}");
+            assert!(body_text(response).await.is_empty(), "{method} {uri}");
+        }
+        assert_eq!(app.count_users(), 1);
     }
 }
