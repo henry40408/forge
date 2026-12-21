@@ -49,6 +49,11 @@ const ALLOWED_LITERALS: &[Allowed] = &[
         literal: "48rem",
     },
     Allowed {
+        selector: "",
+        property: "@media",
+        literal: "64rem",
+    },
+    Allowed {
         selector: ".visually-hidden",
         property: "width",
         literal: "1px",
@@ -469,10 +474,7 @@ fn group_pressed_state_swaps_text_and_background() {
 fn list_keeps_a_gap_after_its_last_rule() {
     assert!(styles(".list", "margin-bottom", "var(--space-5)"));
     let all = rules();
-    let shared = all
-        .iter()
-        .position(|rule| selects(rule, ".list") && selects(rule, ".stack"))
-        .expect("no rule shares .list and .stack");
+    let shared = shared_list_position(&all);
     let own = all
         .iter()
         .position(|rule| {
@@ -484,6 +486,242 @@ fn list_keeps_a_gap_after_its_last_rule() {
         })
         .expect("no rule gives .list a margin-bottom");
     assert!(shared < own, "the .list margin must come after margin: 0");
+}
+
+const MEDIUM_QUERY: &str = "@media (min-width: 48rem)";
+const WIDE_QUERY: &str = "@media (min-width: 64rem)";
+const FIRST_LINK: &str = ".list > li > a:first-child";
+const CELLS: &str = ".cells";
+const CELLS_FORM: &str = ".cells > li > form";
+const CELLS_BUTTON: &str = ".cells .group > button";
+const REM_PIXELS: f64 = 16.0;
+const MINIMUM_TARGET_PIXELS: f64 = 24.0;
+
+fn in_query(rule: &Rule, query: &str) -> bool {
+    rule.media.as_deref() == Some(query)
+}
+
+fn declares(rule: &Rule, property: &str, value: &str) -> bool {
+    rule.declarations
+        .iter()
+        .any(|declaration| declaration.property == property && declaration.value == value)
+}
+
+fn declared_in(selector: &str, media: Option<&str>, property: &str, value: &str) -> bool {
+    rules().iter().any(|rule| {
+        only_selects(rule, selector)
+            && rule.media.as_deref() == media
+            && declares(rule, property, value)
+    })
+}
+
+fn position_in(rules: &[Rule], selector: &str, media: Option<&str>) -> usize {
+    rules
+        .iter()
+        .position(|rule| only_selects(rule, selector) && rule.media.as_deref() == media)
+        .unwrap_or_else(|| panic!("no rule only selects {selector} in {media:?}"))
+}
+
+fn shared_list_position(rules: &[Rule]) -> usize {
+    rules
+        .iter()
+        .position(|rule| selects(rule, ".list") && selects(rule, ".stack"))
+        .expect("no rule shares .list and .stack")
+}
+
+fn is_cells_rule(rule: &Rule) -> bool {
+    rule.selectors
+        .iter()
+        .any(|selector| selector.starts_with(CELLS))
+}
+
+fn cells_rules() -> Vec<Rule> {
+    rules().into_iter().filter(is_cells_rule).collect()
+}
+
+fn root_token(name: &str) -> String {
+    rules()
+        .iter()
+        .filter(|rule| is_root(rule) && rule.media.is_none())
+        .flat_map(|rule| &rule.declarations)
+        .find(|declaration| declaration.property == name)
+        .map(|declaration| declaration.value.clone())
+        .unwrap_or_else(|| panic!("{name} is not declared"))
+}
+
+fn root_token_number(name: &str, unit: &str) -> f64 {
+    let value = root_token(name);
+    value
+        .strip_suffix(unit)
+        .and_then(|number| number.parse().ok())
+        .unwrap_or_else(|| panic!("{name}: {value} is not a number in {unit:?}"))
+}
+
+#[test]
+fn grid_fills_the_page_with_tiles_that_never_exceed_it() {
+    assert!(styles(
+        ".grid",
+        "grid-template-columns",
+        "var(--tile-columns)"
+    ));
+    assert!(styles(".grid", "max-width", "none"));
+    assert!(styles(".grid", "gap", "var(--space-5) var(--space-6)"));
+    let columns = root_token("--tile-columns");
+    assert_eq!(columns, "repeat(auto-fill, minmax(min(24rem, 100%), 1fr))");
+}
+
+#[test]
+fn grid_follows_the_shared_list_rule_and_the_stack_rule_it_overrides() {
+    let all = rules();
+    let grid = position_in(&all, ".grid", None);
+    assert!(shared_list_position(&all) < grid, "max-width must be reset");
+    assert!(
+        position_in(&all, ".stack", None) < grid,
+        "gap must be reset"
+    );
+}
+
+#[test]
+fn stack_spaces_its_items_with_a_gap_and_has_no_sibling_margin() {
+    assert!(styles(".stack", "display", "grid"));
+    assert!(styles(".stack", "gap", "var(--space-6)"));
+    assert!(styles(".stack > li > :last-child", "margin-bottom", "0"));
+    for rule in rules() {
+        let spaced_by_sibling = rule
+            .selectors
+            .iter()
+            .any(|selector| selector.contains(".stack") && selector.contains('+'));
+        assert!(!spaced_by_sibling, "{:?}", rule.selectors);
+    }
+}
+
+#[test]
+fn list_title_link_takes_the_free_width_only_from_the_medium_query() {
+    let found: Vec<Rule> = rules()
+        .into_iter()
+        .filter(|rule| selects(rule, FIRST_LINK))
+        .collect();
+    assert!(!found.is_empty());
+    for rule in &found {
+        assert!(in_query(rule, MEDIUM_QUERY), "{:?}", rule.media);
+        assert!(declares(rule, "flex", "1 1 0"));
+    }
+}
+
+#[test]
+fn cells_rules_follow_the_list_rules_of_equal_weight() {
+    let all = rules();
+    let list_rules = [
+        shared_list_position(&all),
+        position_in(&all, ".list > li", None),
+        position_in(&all, ".list > li > div", None),
+    ];
+    let last_list_rule = list_rules.into_iter().max().unwrap();
+    let cells: Vec<usize> = (0..all.len())
+        .filter(|&index| is_cells_rule(&all[index]))
+        .collect();
+    assert!(!cells.is_empty());
+    for index in cells {
+        assert!(last_list_rule < index, "{:?}", all[index].selectors);
+    }
+}
+
+#[test]
+fn cells_form_fills_its_row_below_the_wide_query_and_sizes_itself_above_it() {
+    assert!(declared_in(CELLS_FORM, None, "flex-basis", "100%"));
+    assert!(declared_in(
+        CELLS_FORM,
+        Some(WIDE_QUERY),
+        "flex-basis",
+        "auto"
+    ));
+    let all = rules();
+    let narrow = position_in(&all, CELLS_FORM, None);
+    let wide = position_in(&all, CELLS_FORM, Some(WIDE_QUERY));
+    assert!(narrow < wide, "the wide rule must come last");
+}
+
+#[test]
+fn cells_change_only_the_form_outside_the_wide_query() {
+    for rule in cells_rules()
+        .iter()
+        .filter(|rule| !in_query(rule, WIDE_QUERY))
+    {
+        assert!(only_selects(rule, CELLS_FORM), "{:?}", rule.selectors);
+    }
+}
+
+#[test]
+fn cells_place_their_parts_side_by_side_in_the_wide_query() {
+    let wide = Some(WIDE_QUERY);
+    assert!(declared_in(CELLS, wide, "max-width", "none"));
+    assert!(declared_in(".cells > li", wide, "flex-wrap", "nowrap"));
+    assert!(declared_in(".cells > li > div", wide, "flex", "1 1 0"));
+    assert!(declared_in(CELLS_FORM, wide, "margin", "0"));
+    assert!(declared_in(".cells .group", wide, "margin", "0"));
+}
+
+#[test]
+fn compact_buttons_set_only_the_properties_their_height_is_computed_from() {
+    let compact: Vec<Rule> = cells_rules()
+        .into_iter()
+        .filter(|rule| selects(rule, CELLS_BUTTON))
+        .collect();
+    assert!(!compact.is_empty());
+    for rule in &compact {
+        let properties: Vec<&str> = rule
+            .declarations
+            .iter()
+            .map(|declaration| declaration.property.as_str())
+            .collect();
+        assert_eq!(properties, ["min-height", "padding", "font-size"]);
+    }
+}
+
+#[test]
+fn cells_never_set_colors_so_the_pressed_state_stays_with_group() {
+    for rule in cells_rules() {
+        for declaration in &rule.declarations {
+            let (property, value) = (&declaration.property, &declaration.value);
+            assert!(
+                !property.contains("color")
+                    && !property.starts_with("background")
+                    && !value.contains("--color-"),
+                "{:?} {property}: {value}",
+                rule.selectors
+            );
+        }
+    }
+}
+
+#[test]
+fn compact_buttons_are_at_least_the_minimum_target_size_computed_from_tokens() {
+    let wide = Some(WIDE_QUERY);
+    assert!(declared_in(
+        CELLS_BUTTON,
+        wide,
+        "font-size",
+        "var(--text-sm)"
+    ));
+    assert!(declared_in(
+        CELLS_BUTTON,
+        wide,
+        "padding",
+        "0 var(--space-2)"
+    ));
+    assert!(declared_in(CELLS_BUTTON, wide, "min-height", "0"));
+    assert!(styles("body", "line-height", "var(--leading-body)"));
+    assert!(styles("button", "font", "inherit"));
+    assert!(styles(
+        "button",
+        "border",
+        "var(--rule-strong) solid var(--color-text)"
+    ));
+    let text = root_token_number("--text-sm", "rem") * REM_PIXELS;
+    let line = text * root_token_number("--leading-body", "");
+    let borders = 2.0 * root_token_number("--rule-strong", "px");
+    let height = line + borders;
+    assert!(height >= MINIMUM_TARGET_PIXELS, "{height}px");
 }
 
 const POPOVER: &str = "[popover]";

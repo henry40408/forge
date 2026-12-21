@@ -21,5 +21,7 @@ pub const CLASSES: &[&str] = &[
     "muted",
     "stack",
     "split",
+    "grid",
+    "cells",
     "visually-hidden",
 ];
