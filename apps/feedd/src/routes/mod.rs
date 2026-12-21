@@ -112,7 +112,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn feed_reader_pages_allow_only_self_scripts() {
+    async fn feedd_pages_allow_only_self_scripts() {
         let response = send(html_router(), get_request("/")).await;
         let csp = response.headers()[CONTENT_SECURITY_POLICY]
             .to_str()

@@ -19,7 +19,7 @@ pub struct HomeView {
 }
 
 pub fn home_page(viewer: Viewer, view: &HomeView) -> Html<String> {
-    html::page("feed-reader", "/", viewer, &home_body(view))
+    html::page("feedd", "/", viewer, &home_body(view))
 }
 
 fn home_body(view: &HomeView) -> String {

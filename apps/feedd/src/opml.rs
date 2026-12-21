@@ -157,7 +157,7 @@ pub fn write_opml(entries: &[OpmlEntry]) -> std::io::Result<String> {
 fn write_head(writer: &mut Writer<Vec<u8>>) -> std::io::Result<()> {
     writer.write_event(Event::Start(BytesStart::new("head")))?;
     writer.write_event(Event::Start(BytesStart::new("title")))?;
-    writer.write_event(Event::Text(BytesText::new("feed-reader")))?;
+    writer.write_event(Event::Text(BytesText::new("feedd")))?;
     writer.write_event(Event::End(BytesEnd::new("title")))?;
     writer.write_event(Event::End(BytesEnd::new("head")))
 }

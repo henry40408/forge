@@ -75,7 +75,7 @@ mod tests {
 
     fn header_with(current: &str, logout: &str) -> String {
         header(&Header {
-            app: "feed-reader",
+            app: "feedd",
             links: LINKS,
             current,
             logout,
@@ -116,7 +116,7 @@ mod tests {
     #[test]
     fn header_names_the_app_in_a_link_home_and_links_in_a_labelled_nav() {
         let html = header_with("/", "");
-        assert!(html.starts_with(r#"<header><a href="/">feed-reader</a>"#));
+        assert!(html.starts_with(r#"<header><a href="/">feedd</a>"#));
         assert!(html.contains(r#"<nav aria-label="主要">"#));
         assert!(html.contains(r#"<a href="/subscriptions">管理訂閱</a>"#));
         assert!(html.ends_with("</nav></header>"));
@@ -125,7 +125,7 @@ mod tests {
     #[test]
     fn app_name_link_comes_before_the_home_link_and_is_never_marked_current() {
         let html = header_with("/", "");
-        let app_name = html.find(r#"<a href="/">feed-reader</a>"#).unwrap();
+        let app_name = html.find(r#"<a href="/">feedd</a>"#).unwrap();
         let home = html
             .find(r#"<a href="/" aria-current="page">首頁</a>"#)
             .unwrap();
