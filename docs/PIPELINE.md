@@ -27,6 +27,7 @@
    - Return to Implement when findings exist. After 2 failed rounds, stop and ask the owner.
 5. Deliver (Medium)
    - Report the result to the owner.
+   - Propose edits to this file or PRINCIPLES.md that would have made the round faster, as a diff, with the evidence: rounds, failures, rework.
 
 ## Review
 
