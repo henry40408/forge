@@ -13,10 +13,11 @@
    - Stop and ask the owner when no story matches.
 2. Design (High)
    - Write the design.
-   - List every open question; the owner answers them before review.
+   - List every open question with a recommended answer; review starts at once and assumes the recommendations.
    - Back the design's claims with checks reviewers can run.
    - Separate High models review it adversarially against the user stories and principles.
-   - Frontend work includes an interactive mockup. Stop until the owner approves it.
+   - Frontend work includes an interactive mockup.
+   - After review, stop once: the owner answers the questions, approves any mockup, and commits any docs changes.
 3. Implement (Medium)
    - Split the design into tasks.
    - Low subagents implement and test each task.
@@ -25,6 +26,7 @@
 4. Review (High)
    - Separate High models review the result adversarially against the design, user stories, and principles.
    - Return to Implement when findings exist. After 2 failed rounds, stop and ask the owner.
+   - Fixes that only touch tests skip the next round when breaking the rule makes them fail.
 5. Deliver (Medium)
    - Report the result to the owner.
    - Propose edits to this file or PRINCIPLES.md that would have made the round faster, as a diff, with the evidence: rounds, failures, rework.
