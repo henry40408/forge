@@ -13,7 +13,7 @@ const MAX_REDIRECTS: u32 = 5;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const FEED_TIMEOUT: Duration = Duration::from_secs(20);
 const IMAGE_TIMEOUT: Duration = Duration::from_secs(10);
-const USER_AGENT: &str = "feed-reader";
+const USER_AGENT: &str = "feedd";
 const IMAGE_ACCEPT: &str = "image/avif,image/webp,image/png,image/svg+xml,image/*;q=0.8";
 pub const FEED_LIMIT: u64 = 10 * 1024 * 1024;
 pub const HOMEPAGE_LIMIT: u64 = 256 * 1024;
@@ -468,7 +468,7 @@ mod tests {
         let requests = server.requests();
         assert_eq!(requests.len(), 4);
         for request in requests {
-            assert_eq!(request.header("User-Agent"), Some("feed-reader"));
+            assert_eq!(request.header("User-Agent"), Some("feedd"));
             assert_eq!(request.header("Referer"), None);
             assert_eq!(request.header("Cookie"), None);
         }

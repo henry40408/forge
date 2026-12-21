@@ -1,7 +1,7 @@
 use std::net::{IpAddr, SocketAddr};
 
 const DEFAULT_ADDR: &str = "127.0.0.1:8080";
-const DEFAULT_DATABASE_PATH: &str = "feed-reader.sqlite3";
+const DEFAULT_DATABASE_PATH: &str = "feedd.sqlite3";
 
 #[derive(Debug, PartialEq)]
 pub struct Config {
@@ -12,9 +12,9 @@ pub struct Config {
 
 pub fn from_env() -> Result<Config, String> {
     parse(
-        std::env::var("FEED_READER_ADDR").ok(),
-        std::env::var("FEED_READER_DATABASE").ok(),
-        std::env::var("FEED_READER_TRUSTED_PROXIES").ok(),
+        std::env::var("FEEDD_ADDR").ok(),
+        std::env::var("FEEDD_DATABASE").ok(),
+        std::env::var("FEEDD_TRUSTED_PROXIES").ok(),
     )
 }
 
@@ -34,7 +34,7 @@ fn parse_addr(value: Option<String>) -> Result<SocketAddr, String> {
     let value = value.unwrap_or_else(|| DEFAULT_ADDR.to_owned());
     value
         .parse()
-        .map_err(|_| format!("invalid FEED_READER_ADDR: {value}"))
+        .map_err(|_| format!("invalid FEEDD_ADDR: {value}"))
 }
 
 fn parse_trusted_proxies(value: &str) -> Result<Vec<IpAddr>, String> {
@@ -50,7 +50,7 @@ fn parse_trusted_proxy(entry: &str) -> Result<IpAddr, String> {
     entry
         .parse::<IpAddr>()
         .map(|ip| ip.to_canonical())
-        .map_err(|_| format!("invalid FEED_READER_TRUSTED_PROXIES entry: {entry}"))
+        .map_err(|_| format!("invalid FEEDD_TRUSTED_PROXIES entry: {entry}"))
 }
 
 #[cfg(test)]
@@ -65,7 +65,7 @@ mod tests {
             config,
             Config {
                 addr: "127.0.0.1:8080".parse().unwrap(),
-                database_path: "feed-reader.sqlite3".to_owned(),
+                database_path: "feedd.sqlite3".to_owned(),
                 trusted_proxies: Vec::new(),
             }
         );
@@ -75,18 +75,18 @@ mod tests {
     fn custom_addr_and_database_path() {
         let config = parse(
             Some("0.0.0.0:8080".to_owned()),
-            Some("/var/lib/feed-reader.db".to_owned()),
+            Some("/var/lib/feedd.db".to_owned()),
             None,
         )
         .unwrap();
         assert_eq!(config.addr, "0.0.0.0:8080".parse().unwrap());
-        assert_eq!(config.database_path, "/var/lib/feed-reader.db");
+        assert_eq!(config.database_path, "/var/lib/feedd.db");
     }
 
     #[test]
     fn invalid_addr_is_rejected() {
         let error = parse(Some("not-an-address".to_owned()), None, None).unwrap_err();
-        assert_eq!(error, "invalid FEED_READER_ADDR: not-an-address");
+        assert_eq!(error, "invalid FEEDD_ADDR: not-an-address");
     }
 
     #[test]
@@ -113,6 +113,6 @@ mod tests {
     #[test]
     fn invalid_proxy_entry_is_rejected() {
         let error = parse(None, None, Some("10.0.0.1,nope".to_owned())).unwrap_err();
-        assert_eq!(error, "invalid FEED_READER_TRUSTED_PROXIES entry: nope");
+        assert_eq!(error, "invalid FEEDD_TRUSTED_PROXIES entry: nope");
     }
 }

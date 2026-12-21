@@ -2,7 +2,7 @@ use auth::Viewer;
 use axum::response::Html;
 use ui::Header;
 
-const APP_NAME: &str = "feed-reader";
+const APP_NAME: &str = "feedd";
 const NAV_LINKS: &[(&str, &str)] = &[("/", "首頁"), ("/subscriptions", "管理訂閱")];
 
 pub fn page(title: &str, current: &str, viewer: Viewer, body: &str) -> Html<String> {
@@ -47,7 +47,7 @@ mod tests {
     }
 
     fn checked_page(current: &str, can_log_out: bool) -> String {
-        let html = page("feed-reader", current, viewer(can_log_out), "").0;
+        let html = page("feedd", current, viewer(can_log_out), "").0;
         ui::assert_contract(&html);
         html
     }
@@ -68,7 +68,7 @@ mod tests {
     fn header_names_the_app_and_links_home_and_subscriptions() {
         let html = checked_page("", false);
         assert!(html.contains(
-            r#"<header><a href="/">feed-reader</a><nav aria-label="主要"><a href="/">首頁</a><a href="/subscriptions">管理訂閱</a></nav></header>"#
+            r#"<header><a href="/">feedd</a><nav aria-label="主要"><a href="/">首頁</a><a href="/subscriptions">管理訂閱</a></nav></header>"#
         ));
     }
 
@@ -89,7 +89,7 @@ mod tests {
             can_log_out: true,
             is_admin: true,
         };
-        let html = page("feed-reader", "/", admin, "").0;
+        let html = page("feedd", "/", admin, "").0;
         ui::assert_contract(&html);
         let positions: Vec<usize> = [
             r#"<a href="/" aria-current="page">首頁</a>"#,
@@ -110,7 +110,7 @@ mod tests {
             can_log_out: false,
             is_admin: true,
         };
-        let html = page("feed-reader", "/", admin, "").0;
+        let html = page("feedd", "/", admin, "").0;
         ui::assert_contract(&html);
         assert!(html.contains(r#"<a href="/account/users">使用者</a>"#));
         assert!(!html.contains(r#"<a href="/account">"#));
