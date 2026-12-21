@@ -37,13 +37,12 @@ fn home_body(view: &HomeView) -> String {
 
 fn group_section(group: &Group) -> String {
     let sites: String = group.sites.iter().map(site_entry).collect();
-    let list = format!(r#"<ul class="stack">{sites}</ul>"#);
-    let content = match group.level {
-        Level::Weekly => format!("<div>{WEEKLY_NOTE}{list}</div>"),
-        Level::Now | Level::Saved => list,
+    let note = match group.level {
+        Level::Weekly => WEEKLY_NOTE,
+        Level::Now | Level::Saved => "",
     };
     format!(
-        r#"<section class="split"><h2>{}</h2>{content}</section>"#,
+        r#"<section><h2>{}</h2>{note}<ul class="stack grid">{sites}</ul></section>"#,
         group.level.label(),
     )
 }
@@ -158,7 +157,7 @@ mod tests {
             vec![post(1, 3, "first", false)],
         );
         assert!(html.contains(
-            r#"<section class="split"><h2>立刻顯示</h2><ul class="stack"><li><h3><a href="/sites/3"><span><span class="icon" aria-hidden="true">小</span><span>小明的技術筆記</span></span></a></h3><ul class="list"><li><a href="/articles/1">first</a> <span class="meta"><time datetime="2023-11-14T22:13:21Z">2023-11-14 22:13 UTC</time></span></li></ul></li></ul></section>"#
+            r#"<section><h2>立刻顯示</h2><ul class="stack grid"><li><h3><a href="/sites/3"><span><span class="icon" aria-hidden="true">小</span><span>小明的技術筆記</span></span></a></h3><ul class="list"><li><a href="/articles/1">first</a> <span class="meta"><time datetime="2023-11-14T22:13:21Z">2023-11-14 22:13 UTC</time></span></li></ul></li></ul></section>"#
         ));
     }
 
@@ -195,15 +194,14 @@ mod tests {
     }
 
     #[test]
-    fn the_weekly_group_explains_the_release_and_keeps_two_grid_items() {
+    fn the_weekly_group_explains_the_release_between_its_heading_and_its_grid() {
         let html = render(vec![site(3, "Feed", Level::Weekly)], Vec::new());
         assert!(html.contains(
-            r#"<section class="split"><h2>每週顯示</h2><div><p class="meta">每週一 00:00 顯示上一週抓到的新文章。</p><ul class="stack"><li>"#
+            r#"<section><h2>每週顯示</h2><p class="meta">每週一 00:00 顯示上一週抓到的新文章。</p><ul class="stack grid"><li>"#
         ));
-        assert!(html.contains("</li></ul></div></section>"));
+        assert!(html.contains("</li></ul></section>"));
         let prompt = render(vec![site(3, "Feed", Level::Now)], Vec::new());
         assert!(!prompt.contains("每週一 00:00"));
-        assert!(!prompt.contains("<div>"));
     }
 
     #[test]

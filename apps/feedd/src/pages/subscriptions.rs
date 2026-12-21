@@ -88,26 +88,35 @@ fn subscription_list(rows: &[SubscriptionRow]) -> String {
         return "<p>還沒有任何訂閱。</p>".to_owned();
     }
     let items: String = rows.iter().map(list_item).collect();
-    format!(r#"<ul class="list">{items}</ul>"#)
+    format!(r#"<ul class="list cells">{items}</ul>"#)
 }
 
 fn list_item(row: &SubscriptionRow) -> String {
     let subscription = &row.subscription;
-    let label = row_label(row);
-    let feed_url = escape(&subscription.feed_url);
-    let status = status(subscription);
-    let updated = updated_at(subscription.updated_at);
-    let level = level_block(subscription);
     let feed_id = subscription.feed_id;
+    let name = name_cell(row);
+    let state = state_cell(subscription);
+    let form = level_form(subscription);
     format!(
-        r#"<li id="feed-{feed_id}"><div><a href="/sites/{feed_id}">{label}</a></div><div class="meta">{feed_url}</div><div class="meta">{status} · 最後更新：{updated}</div><div><a href="/subscriptions/{feed_id}/delete">取消訂閱</a></div>{level}</li>"#
+        r#"<li id="feed-{feed_id}">{name}{state}<a href="/subscriptions/{feed_id}/delete">取消訂閱</a>{form}</li>"#
     )
 }
 
-fn level_block(subscription: &Subscription) -> String {
-    let line = level_line(subscription);
-    let form = level_form(subscription);
-    format!("<div>{line}{form}</div>")
+fn name_cell(row: &SubscriptionRow) -> String {
+    let subscription = &row.subscription;
+    let label = row_label(row);
+    let feed_url = escape(&subscription.feed_url);
+    format!(
+        r#"<div><a href="/sites/{}">{label}</a><div class="meta">{feed_url}</div></div>"#,
+        subscription.feed_id
+    )
+}
+
+fn state_cell(subscription: &Subscription) -> String {
+    let status = status(subscription);
+    let updated = updated_at(subscription.updated_at);
+    let level = level_line(subscription);
+    format!(r#"<div class="meta"><div>{status} · 最後更新：{updated}</div>{level}</div>"#)
 }
 
 fn level_line(subscription: &Subscription) -> String {
@@ -117,7 +126,7 @@ fn level_line(subscription: &Subscription) -> String {
         "自動決定"
     };
     format!(
-        r#"<p class="meta">層級：{}（{decided_by}）</p>"#,
+        "<div>層級：{}（{decided_by}）</div>",
         subscription.level.label()
     )
 }
@@ -268,7 +277,7 @@ mod tests {
     fn list_item_links_the_name_to_the_site_page_and_can_be_targeted() {
         let html = render(&[row(7, "ok", None)], &Messages::default());
         assert!(html.contains(
-            r#"<li id="feed-7"><div><a href="/sites/7"><span><span class="icon" aria-hidden="true">T</span><span>Title 7</span></span></a></div>"#
+            r#"<li id="feed-7"><div><a href="/sites/7"><span><span class="icon" aria-hidden="true">T</span><span>Title 7</span></span></a><div class="meta">https://feed7.example/rss</div></div>"#
         ));
         assert!(!html.contains("https://site7.example/"));
     }
@@ -285,7 +294,9 @@ mod tests {
         for (level, is_manual, line) in cases {
             let html = render(&[leveled_row(2, level, is_manual)], &Messages::default());
             assert!(
-                html.contains(&format!(r#"<p class="meta">{line}</p>"#)),
+                html.contains(&format!(
+                    r#"<div class="meta"><div>正常 · 最後更新：—</div><div>{line}</div></div>"#
+                )),
                 "{line}"
             );
             assert_eq!(html.matches("層級：").count(), 2, "{line}");
@@ -312,13 +323,13 @@ mod tests {
         })
         .collect();
         let expected = format!(
-            r#"<div><a href="/subscriptions/2/delete">取消訂閱</a></div><div><p class="meta">層級：每週顯示（自動決定）</p><form method="post" action="/subscriptions/2/level"><fieldset class="group"><legend class="visually-hidden">層級：Title 2</legend>{buttons}</fieldset></form></div></li>"#
+            r#"<div class="meta"><div>正常 · 最後更新：—</div><div>層級：每週顯示（自動決定）</div></div><a href="/subscriptions/2/delete">取消訂閱</a><form method="post" action="/subscriptions/2/level"><fieldset class="group"><legend class="visually-hidden">層級：Title 2</legend>{buttons}</fieldset></form></li>"#
         );
         assert!(html.contains(&expected), "{html}");
     }
 
     #[test]
-    fn delete_link_comes_before_the_level_block_which_ends_the_row() {
+    fn delete_link_comes_before_the_level_form_which_ends_the_row() {
         let html = render(
             &[leveled_row(2, Level::Weekly, false)],
             &Messages::default(),
@@ -329,9 +340,9 @@ mod tests {
         let delete = row
             .find(r#"<a href="/subscriptions/2/delete">取消訂閱</a>"#)
             .expect("delete link");
-        let level = row.find("層級：").expect("level line");
-        assert!(delete < level, "{row}");
-        assert!(row.ends_with("</form></div></li>"), "{row}");
+        let form = row.find("<form").expect("level form");
+        assert!(delete < form, "{row}");
+        assert!(row.ends_with("</form></li>"), "{row}");
     }
 
     #[test]
@@ -359,8 +370,9 @@ mod tests {
             row(3, "pending", None),
         ];
         let html = render(&rows, &Messages::default());
+        assert!(html.contains(r#"<ul class="list cells"><li id="feed-1">"#));
         assert_eq!(html.matches(r#"<fieldset class="group">"#).count(), 3);
-        assert_eq!(html.matches(r#"<p class="meta">層級："#).count(), 3);
+        assert_eq!(html.matches(r#"<div>層級："#).count(), 3);
         for feed_id in 1..=3 {
             assert!(html.contains(&format!(r#"action="/subscriptions/{feed_id}/level""#)));
         }
@@ -450,7 +462,7 @@ mod tests {
     fn empty_list_shows_guidance() {
         let html = render(&[], &Messages::default());
         assert!(html.contains("<p>還沒有任何訂閱。</p>"));
-        assert!(!html.contains(r#"<ul class="list">"#));
+        assert!(!html.contains(r#"class="list cells""#));
     }
 
     #[test]

@@ -736,7 +736,7 @@ mod tests {
         harness.add_post_fetched_at(held, "this-week", now());
         let body = text(harness.get_with_cookie("/", &cookie).await).await;
         assert!(body.contains(
-            "<h2>每週顯示</h2><div><p class=\"meta\">每週一 00:00 顯示上一週抓到的新文章。</p>"
+            "<h2>每週顯示</h2><p class=\"meta\">每週一 00:00 顯示上一週抓到的新文章。</p>"
         ));
         assert!(!body.contains("this-week"));
         assert!(body.contains(
