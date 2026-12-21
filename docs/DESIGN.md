@@ -10,7 +10,7 @@
 
 - System fonts only; two weights; five sizes plus a smaller icon letter
 - Flush left, ragged right; nothing centered or justified
-- One column; on wide screens `.split` puts the heading beside the content, `.grid` flows blocks into columns, and `.cells` puts each list row on one line
+- One column; on wide screens `.split` puts the heading beside the content, `.grid` flows blocks into columns, and `.cells` places the parts of each list row side by side
 - No horizontal page scroll from 320px
 - Black, white, and grays plus Swiss flag red `#da291c`
 - Red marks only the top bar, alerts, errors, and focus
