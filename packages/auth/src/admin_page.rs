@@ -459,7 +459,7 @@ pub(crate) fn user_page(view: &UserView) -> Html<String> {
         .map(|action| user_section(view, *action, &name))
         .collect();
     let body = format!(
-        r#"<h1>{name}</h1>{status}{meta}{note}{sections}<p>{back}</p>"#,
+        r#"<h1>{name}</h1>{status}{meta}<p>{back}</p>{note}{sections}"#,
         status = status_paragraph(
             view.status
                 .map(|done| done.message(&name, view.page.reauth))
@@ -814,7 +814,7 @@ mod tests {
             format!(r#"<p role="status">{text}</p>"#)
         });
         let sections = sections.concat();
-        format!(r#"<h1>{name}</h1>{status}<p class="meta">{meta}</p>{sections}{BACK}"#)
+        format!(r#"<h1>{name}</h1>{status}<p class="meta">{meta}</p>{BACK}{sections}"#)
     }
 
     fn assert_user_page(case: &UserCase, expected: &Expected) {
