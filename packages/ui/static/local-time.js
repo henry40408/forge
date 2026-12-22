@@ -9,6 +9,10 @@
     if (Number.isNaN(date.getTime())) {
       return;
     }
+    if (element.hasAttribute("data-relative")) {
+      element.title = formatLocal(date);
+      return;
+    }
     element.textContent = formatLocal(date);
   };
 

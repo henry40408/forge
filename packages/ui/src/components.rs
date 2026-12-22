@@ -1,6 +1,10 @@
 use crate::shell::escape;
 use forge_log::{utc_clock, utc_date, utc_timestamp};
 
+const MINUTE: i64 = 60;
+const HOUR: i64 = 60 * MINUTE;
+const DAY: i64 = 24 * HOUR;
+
 pub fn image_icon(src: &str) -> String {
     format!(
         r#"<img class="icon" src="{}" alt="" width="16" height="16">"#,
@@ -22,6 +26,25 @@ pub fn time_element(unix: i64) -> String {
         utc_timestamp(unix),
         format_time(unix),
     )
+}
+
+pub fn relative_time_element(published_at: i64, now: i64) -> String {
+    format!(
+        r#"<time datetime="{}" title="{} UTC" data-relative>{}</time>"#,
+        utc_timestamp(published_at),
+        format_time(published_at),
+        format_age(now.saturating_sub(published_at)),
+    )
+}
+
+fn format_age(seconds: i64) -> String {
+    if seconds < HOUR {
+        return format!("{} 分鐘前", (seconds / MINUTE).max(1));
+    }
+    if seconds < DAY {
+        return format!("{} 小時前", seconds / HOUR);
+    }
+    format!("{} 天前", seconds / DAY)
 }
 
 fn format_time(unix: i64) -> String {
@@ -99,5 +122,56 @@ mod tests {
             time_element(-1),
             r#"<time datetime="1969-12-31T23:59:59Z">1969-12-31 23:59 UTC</time>"#
         );
+    }
+
+    const NOW: i64 = 1_700_000_000;
+
+    fn assert_age(seconds: i64, expected: &str) {
+        let html = relative_time_element(NOW - seconds, NOW);
+        assert!(
+            html.ends_with(&format!(" data-relative>{expected}</time>")),
+            "{seconds}: {html}"
+        );
+    }
+
+    #[test]
+    fn relative_time_element_keeps_the_instant_in_datetime_and_title() {
+        assert_eq!(
+            relative_time_element(NOW, NOW + 3 * HOUR),
+            r#"<time datetime="2023-11-14T22:13:20Z" title="2023-11-14 22:13 UTC" data-relative>3 小時前</time>"#
+        );
+    }
+
+    #[test]
+    fn relative_time_under_an_hour_counts_minutes_from_one() {
+        assert_age(0, "1 分鐘前");
+        assert_age(59, "1 分鐘前");
+        assert_age(60, "1 分鐘前");
+        assert_age(119, "1 分鐘前");
+        assert_age(120, "2 分鐘前");
+        assert_age(59 * MINUTE, "59 分鐘前");
+        assert_age(HOUR - 1, "59 分鐘前");
+    }
+
+    #[test]
+    fn relative_time_under_a_day_counts_whole_hours() {
+        assert_age(60 * MINUTE, "1 小時前");
+        assert_age(23 * HOUR + 59 * MINUTE, "23 小時前");
+        assert_age(DAY - 1, "23 小時前");
+    }
+
+    #[test]
+    fn relative_time_from_a_day_counts_whole_days() {
+        assert_age(24 * HOUR, "1 天前");
+        assert_age(2 * DAY - 1, "1 天前");
+        assert_age(14 * DAY, "14 天前");
+    }
+
+    #[test]
+    fn relative_time_of_a_future_instant_is_one_minute_ago() {
+        assert_age(-1, "1 分鐘前");
+        assert_age(-30 * DAY, "1 分鐘前");
+        let html = relative_time_element(i64::MAX, i64::MIN);
+        assert!(html.ends_with(">1 分鐘前</time>"), "{html}");
     }
 }

@@ -1,83 +1,72 @@
+use crate::excerpt::excerpt;
 use crate::html::{self, feed_display_name, site_icon};
-use crate::level::{Group, GroupedSite, Level};
-use crate::pages::articles::{ItemView, article_item};
-use crate::store::articles::LatestPost;
+use crate::pages::articles::{READ_MARKER, display_title};
+use crate::store::home::Card;
 use auth::Viewer;
 use axum::response::Html;
-use ui::icon_label;
+use ui::{escape, relative_time_element};
 
-const NO_POSTS: &str = r#"<p class="meta">還沒有文章</p>"#;
-const HELD_POSTS: &str = r#"<p class="meta">下週一顯示新文章</p>"#;
-const WEEKLY_NOTE: &str = r#"<p class="meta">每週一 00:00 顯示上一週抓到的新文章。</p>"#;
-const NO_SUBSCRIPTIONS: &str = r#"<p>還沒有任何訂閱。到<a href="/subscriptions">管理訂閱</a>貼上 feed 網址，或匯入 OPML 檔。</p>"#;
-const ALL_SAVED: &str =
-    r#"<p>所有訂閱都設為只收藏。到<a href="/subscriptions">管理訂閱</a>變更層級。</p>"#;
+const INTRO: &str = r#"<p class="meta">每 10 分鐘換一批，各網站輪流出現，最多 30 篇。讀過的文章 10 到 20 分鐘後移出。其他文章從<a href="/subscriptions">管理訂閱</a>點進網站看。</p>"#;
+const NOTHING_DUE: &str = r#"<p data-refresh-on-return>目前沒有要顯示的文章。剛訂閱的網站，抓取完成後就會出現。其他文章從<a href="/subscriptions">管理訂閱</a>點進網站看。</p>"#;
+const NO_SUBSCRIPTIONS: &str = r#"<p data-refresh-on-return>還沒有任何訂閱。到<a href="/subscriptions">管理訂閱</a>貼上 feed 網址，或匯入 OPML 檔。</p>"#;
+const ALL_SAVED: &str = r#"<p data-refresh-on-return>所有訂閱都設為只收藏。到<a href="/subscriptions">管理訂閱</a>變更層級。</p>"#;
 
-pub struct HomeView {
-    pub groups: Vec<Group>,
-    pub has_saved: bool,
+pub enum HomeView {
+    Cards(Vec<Card>),
+    NothingDue,
+    NoSubscriptions,
+    AllSaved,
 }
 
-pub fn home_page(viewer: Viewer, view: &HomeView) -> Html<String> {
-    html::page("feedd", "/", viewer, &home_body(view))
+pub fn home_page(viewer: Viewer, view: &HomeView, now: i64) -> Html<String> {
+    let body = format!("<h1>首頁</h1>{}", home_body(view, now));
+    html::page("feedd", "/", viewer, &body)
 }
 
-fn home_body(view: &HomeView) -> String {
-    if view.groups.is_empty() {
-        let empty = if view.has_saved {
-            ALL_SAVED
-        } else {
-            NO_SUBSCRIPTIONS
-        };
-        return format!("<h1>首頁</h1>{empty}");
+fn home_body(view: &HomeView, now: i64) -> String {
+    match view {
+        HomeView::Cards(cards) => card_list(cards, now),
+        HomeView::NothingDue => NOTHING_DUE.to_owned(),
+        HomeView::NoSubscriptions => NO_SUBSCRIPTIONS.to_owned(),
+        HomeView::AllSaved => ALL_SAVED.to_owned(),
     }
-    let sections: String = view.groups.iter().map(group_section).collect();
-    format!("<h1>首頁</h1>{sections}")
 }
 
-fn group_section(group: &Group) -> String {
-    let sites: String = group.sites.iter().map(site_entry).collect();
-    let note = match group.level {
-        Level::Weekly => WEEKLY_NOTE,
-        Level::Now | Level::Saved => "",
+fn card_list(cards: &[Card], now: i64) -> String {
+    let items: String = cards.iter().map(|card| card_item(card, now)).collect();
+    format!(r#"{INTRO}<ul class="cards" data-refresh-on-return>{items}</ul>"#)
+}
+
+fn card_item(card: &Card, now: i64) -> String {
+    let (class, marker) = if card.is_read {
+        (r#" class="muted""#, READ_MARKER)
+    } else {
+        ("", "")
     };
     format!(
-        r#"<section><h2>{}</h2>{note}<ul class="stack grid">{sites}</ul></section>"#,
-        group.level.label(),
+        r#"<li{class}><h2><a href="/articles/{}">{}{marker}</a></h2>{}{}</li>"#,
+        card.article_id,
+        escape(display_title(&card.title)),
+        card_meta(card, now),
+        card_excerpt(card),
     )
 }
 
-fn site_entry(entry: &GroupedSite) -> String {
-    let site = &entry.site;
-    let name = feed_display_name(&site.title, &site.url);
-    let icon = site_icon(site.id, site.icon_version, &name);
+fn card_meta(card: &Card, now: i64) -> String {
+    let name = feed_display_name(&card.feed_title, &card.feed_url);
     format!(
-        r#"<li><h3><a href="/sites/{}">{}</a></h3>{}</li>"#,
-        site.id,
-        icon_label(&icon, &name),
-        post_list(entry),
+        r#"<p class="meta">{}<a href="/sites/{}">{}</a>{}</p>"#,
+        site_icon(card.feed_id, card.icon_version, &name),
+        card.feed_id,
+        escape(&name),
+        relative_time_element(card.published_at, now),
     )
 }
 
-fn post_list(entry: &GroupedSite) -> String {
-    if entry.posts.is_empty() {
-        return empty_note(entry.site.has_held).to_owned();
-    }
-    let items: String = entry.posts.iter().map(post_item).collect();
-    format!(r#"<ul class="list">{items}</ul>"#)
-}
-
-fn empty_note(has_held: bool) -> &'static str {
-    if has_held { HELD_POSTS } else { NO_POSTS }
-}
-
-fn post_item(post: &LatestPost) -> String {
-    article_item(&ItemView {
-        id: post.id,
-        title: &post.title,
-        published_at: post.published_at,
-        is_read: post.is_read,
-    })
+fn card_excerpt(card: &Card) -> String {
+    excerpt(&card.content, &card.title)
+        .map(|text| format!("<p>{}</p>", escape(&text)))
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -88,192 +77,90 @@ mod tests {
         can_log_out: true,
         is_admin: false,
     };
-    use crate::level::{self, Level};
-    use crate::store::sites::HomeSite;
+    const NOW: i64 = 1_700_000_000;
 
-    fn site(id: i64, title: &str, level: Level) -> HomeSite {
-        HomeSite {
-            id,
-            title: title.into(),
-            url: format!("https://example.com/{id}.xml"),
-            level,
+    fn card(article_id: i64, title: &str, is_read: bool) -> Card {
+        Card {
+            article_id,
+            feed_id: 3,
+            feed_title: "Feed".into(),
+            feed_url: "https://example.com/3.xml".into(),
             icon_version: None,
-            has_held: false,
-        }
-    }
-
-    fn held(mut site: HomeSite) -> HomeSite {
-        site.has_held = true;
-        site
-    }
-
-    fn post(id: i64, feed_id: i64, title: &str, is_read: bool) -> LatestPost {
-        LatestPost {
-            id,
-            feed_id,
             title: title.into(),
-            published_at: 1_700_000_000 + id,
+            published_at: NOW - 3 * 3600,
+            content: String::new(),
             is_read,
         }
     }
 
-    fn render_view(view: &HomeView) -> String {
-        let html = home_page(SIGNED_IN, view).0;
+    fn render(view: &HomeView) -> String {
+        let html = home_page(SIGNED_IN, view, NOW).0;
         ui::assert_contract(&html);
         html
     }
 
-    fn render(sites: Vec<HomeSite>, posts: Vec<LatestPost>) -> String {
-        render_view(&HomeView {
-            groups: level::group(sites, posts),
-            has_saved: false,
-        })
-    }
-
-    fn position(html: &str, needle: &str) -> usize {
-        html.find(needle)
-            .unwrap_or_else(|| panic!("missing {needle}"))
+    fn render_cards(cards: Vec<Card>) -> String {
+        render(&HomeView::Cards(cards))
     }
 
     #[test]
     fn home_marks_the_home_link_as_current() {
-        let html = render(Vec::new(), Vec::new());
+        let html = render(&HomeView::NoSubscriptions);
         assert!(html.contains(r#"<a href="/" aria-current="page">首頁</a>"#));
         assert_eq!(html.matches("aria-current").count(), 1);
     }
 
     #[test]
     fn home_without_sites_points_to_subscriptions() {
-        let html = render(Vec::new(), Vec::new());
+        let html = render(&HomeView::NoSubscriptions);
         assert!(html.contains("<h1>首頁</h1>"));
         assert!(html.contains(r#"<a href="/subscriptions">管理訂閱</a>貼上 feed 網址"#));
         assert!(!html.contains(r#"class="split""#));
     }
 
     #[test]
-    fn site_entry_has_linked_icon_and_name_then_its_posts() {
-        let html = render(
-            vec![site(3, "小明的技術筆記", Level::Now)],
-            vec![post(1, 3, "first", false)],
-        );
+    fn a_card_has_a_linked_title_then_icon_linked_name_and_time() {
+        let html = render_cards(vec![card(1, "first", false)]);
         assert!(html.contains(
-            r#"<section><h2>立刻顯示</h2><ul class="stack grid"><li><h3><a href="/sites/3"><span><span class="icon" aria-hidden="true">小</span><span>小明的技術筆記</span></span></a></h3><ul class="list"><li><a href="/articles/1">first</a> <span class="meta"><time datetime="2023-11-14T22:13:21Z">2023-11-14 22:13 UTC</time></span></li></ul></li></ul></section>"#
+            r#"<ul class="cards" data-refresh-on-return><li><h2><a href="/articles/1">first</a></h2><p class="meta"><span class="icon" aria-hidden="true">F</span><a href="/sites/3">Feed</a><time datetime="2023-11-14T19:13:20Z" title="2023-11-14 19:13 UTC" data-relative>3 小時前</time></p></li></ul>"#
         ));
     }
 
     #[test]
-    fn site_with_a_stored_favicon_shows_it() {
-        let mut with_icon = site(3, "Feed", Level::Now);
+    fn a_card_with_a_stored_favicon_shows_it() {
+        let mut with_icon = card(1, "first", false);
         with_icon.icon_version = Some(7);
-        let html = render(vec![with_icon], Vec::new());
-        assert!(
-            html.contains(
-                r#"<h3><a href="/sites/3"><span><img class="icon" src="/favicons/3?v=7""#
-            )
-        );
-    }
-
-    #[test]
-    fn site_without_posts_says_so_and_has_no_list() {
-        let html = render(vec![site(3, "Feed", Level::Now)], Vec::new());
-        assert!(html.contains(
-            r#"<h3><a href="/sites/3"><span><span class="icon" aria-hidden="true">F</span><span>Feed</span></span></a></h3><p class="meta">還沒有文章</p></li>"#
-        ));
-        assert!(!html.contains(r#"<ul class="list">"#));
-    }
-
-    #[test]
-    fn group_headings_follow_level_order_and_skip_empty_groups() {
-        let sites = vec![site(1, "a", Level::Weekly), site(2, "b", Level::Now)];
-        let html = render(sites, Vec::new());
-        assert!(position(&html, "立刻顯示") < position(&html, "每週顯示"));
-        assert!(!html.contains("只收藏"));
-        assert_eq!(html.matches("<section").count(), 2);
-        let only_now = render(vec![site(2, "b", Level::Now)], Vec::new());
-        assert!(!only_now.contains("每週顯示"));
-    }
-
-    #[test]
-    fn the_weekly_group_explains_the_release_between_its_heading_and_its_grid() {
-        let html = render(vec![site(3, "Feed", Level::Weekly)], Vec::new());
-        assert!(html.contains(
-            r#"<section><h2>每週顯示</h2><p class="meta">每週一 00:00 顯示上一週抓到的新文章。</p><ul class="stack grid"><li>"#
-        ));
-        assert!(html.contains("</li></ul></section>"));
-        let prompt = render(vec![site(3, "Feed", Level::Now)], Vec::new());
-        assert!(!prompt.contains("每週一 00:00"));
-    }
-
-    #[test]
-    fn a_site_with_only_held_articles_says_when_they_come() {
-        let html = render(vec![held(site(3, "Feed", Level::Weekly))], Vec::new());
-        assert!(html.contains(r#"</h3><p class="meta">下週一顯示新文章</p></li>"#));
-        assert!(!html.contains("還沒有文章"));
-    }
-
-    #[test]
-    fn a_site_with_shown_articles_does_not_mention_held_ones() {
-        let html = render(
-            vec![held(site(3, "Feed", Level::Weekly))],
-            vec![post(1, 3, "released", false)],
-        );
-        assert!(html.contains("released"));
-        assert!(!html.contains("下週一顯示新文章"));
-    }
-
-    #[test]
-    fn a_site_without_any_article_is_not_promised_one() {
-        let html = render(vec![site(3, "Feed", Level::Weekly)], Vec::new());
-        assert!(html.contains(r#"</h3><p class="meta">還沒有文章</p></li>"#));
-        assert!(!html.contains("下週一顯示新文章"));
+        let html = render_cards(vec![with_icon]);
+        assert!(html.contains(r#"<p class="meta"><img class="icon" src="/favicons/3?v=7""#));
     }
 
     #[test]
     fn when_every_subscription_is_saved_the_home_says_so() {
-        let view = HomeView {
-            groups: Vec::new(),
-            has_saved: true,
-        };
-        let html = render_view(&view);
+        let html = render(&HomeView::AllSaved);
         assert!(html.contains(
-            r#"<h1>首頁</h1><p>所有訂閱都設為只收藏。到<a href="/subscriptions">管理訂閱</a>變更層級。</p>"#
+            r#"<h1>首頁</h1><p data-refresh-on-return>所有訂閱都設為只收藏。到<a href="/subscriptions">管理訂閱</a>變更層級。</p>"#
         ));
         assert!(!html.contains("還沒有任何訂閱"));
         assert!(!html.contains(r#"class="split""#));
     }
 
     #[test]
-    fn saved_sites_do_not_replace_the_groups_that_are_shown() {
-        let view = HomeView {
-            groups: level::group(vec![site(2, "b", Level::Now)], Vec::new()),
-            has_saved: true,
-        };
-        let html = render_view(&view);
-        assert!(html.contains("<h2>立刻顯示</h2>"));
-        assert!(!html.contains("所有訂閱都設為只收藏"));
-    }
-
-    #[test]
-    fn only_read_posts_are_muted_and_marked_read_for_screen_readers() {
-        let html = render(
-            vec![site(3, "Feed", Level::Now)],
-            vec![post(2, 3, "unread", false), post(1, 3, "seen", true)],
-        );
-        assert!(html.contains(r#"<li><a href="/articles/2">unread</a>"#));
+    fn only_read_cards_are_muted_and_marked_read_for_screen_readers() {
+        let html = render_cards(vec![card(2, "unread", false), card(1, "seen", true)]);
+        assert!(html.contains(r#"<li><h2><a href="/articles/2">unread</a>"#));
         assert!(html.contains(
-            r#"<li class="muted"><a href="/articles/1">seen<span class="visually-hidden">（已讀）</span></a>"#
+            r#"<li class="muted"><h2><a href="/articles/1">seen<span class="visually-hidden">（已讀）</span></a>"#
         ));
         assert_eq!(html.matches(r#"class="muted""#).count(), 1);
         assert_eq!(html.matches("（已讀）").count(), 1);
     }
 
     #[test]
-    fn site_names_and_post_titles_are_escaped_and_blank_titles_get_a_placeholder() {
-        let html = render(
-            vec![site(3, "<b>site</b>", Level::Now)],
-            vec![post(2, 3, "<i>post</i>", false), post(1, 3, "  ", false)],
-        );
-        assert!(html.contains("<span>&lt;b&gt;site&lt;/b&gt;</span></span></a></h3>"));
+    fn site_names_and_titles_are_escaped_and_blank_titles_get_a_placeholder() {
+        let mut hostile = card(2, "<i>post</i>", false);
+        hostile.feed_title = "<b>site</b>".into();
+        let html = render_cards(vec![hostile, card(1, "  ", false)]);
+        assert!(html.contains(r#"<a href="/sites/3">&lt;b&gt;site&lt;/b&gt;</a>"#));
         assert!(html.contains("&lt;i&gt;post&lt;/i&gt;"));
         assert!(html.contains("（無標題）"));
         assert!(!html.contains("<b>site</b>"));
@@ -282,27 +169,88 @@ mod tests {
 
     #[test]
     fn untitled_site_is_named_by_its_feed_url() {
-        let html = render(vec![site(3, "  ", Level::Now)], Vec::new());
-        assert!(html.contains("<span>https://example.com/3.xml</span></span></a></h3>"));
+        let mut untitled = card(1, "first", false);
+        untitled.feed_title = "  ".into();
+        let html = render_cards(vec![untitled]);
+        assert!(html.contains(r#"<a href="/sites/3">https://example.com/3.xml</a>"#));
     }
 
     #[test]
     fn ampersands_in_a_site_named_by_its_url_are_escaped_exactly_once() {
-        let mut ampersand = site(3, "  ", Level::Now);
-        ampersand.url = "https://example.com/feed?a=1&b=2".into();
-        let html = render(vec![ampersand], Vec::new());
-        assert!(html.contains("<span>https://example.com/feed?a=1&amp;b=2</span></span></a></h3>"));
+        let mut ampersand = card(1, "first", false);
+        ampersand.feed_title = "  ".into();
+        ampersand.feed_url = "https://example.com/feed?a=1&b=2".into();
+        let html = render_cards(vec![ampersand]);
+        assert!(html.contains(r#"<a href="/sites/3">https://example.com/feed?a=1&amp;b=2</a>"#));
         assert!(!html.contains("&amp;amp;"));
     }
 
     #[test]
-    fn home_shows_no_counts() {
-        let html = render(
-            vec![site(3, "Feed", Level::Now)],
-            vec![post(2, 3, "unread", false), post(1, 3, "seen", true)],
-        );
+    fn home_shows_no_unread_counts() {
+        let html = render_cards(vec![card(2, "unread", false), card(1, "seen", true)]);
         assert!(!html.contains("未讀"));
-        assert!(!html.contains("篇"));
+        assert_eq!(html.matches("篇").count(), 1);
         assert!(!html.contains('('));
+    }
+
+    const LONG_TEXT: &str =
+        "This sentence is long enough to be shown as the excerpt of a card on home.";
+
+    fn card_with_content(article_id: i64, content: &str) -> Card {
+        let mut filled = card(article_id, "title", false);
+        filled.content = content.into();
+        filled
+    }
+
+    #[test]
+    fn the_excerpt_is_an_escaped_paragraph_after_the_meta_line() {
+        let content = format!("<p>&lt;script&gt;alert(1)&lt;/script&gt; &amp; {LONG_TEXT}</p>");
+        let html = render_cards(vec![card_with_content(1, &content)]);
+        assert!(html.contains(&format!(
+            "</time></p><p>&lt;script&gt;alert(1)&lt;/script&gt; &amp; {LONG_TEXT}</p></li>"
+        )));
+        assert!(!html.contains("<script>"));
+    }
+
+    #[test]
+    fn a_card_with_too_little_text_has_no_excerpt_paragraph() {
+        let html = render_cards(vec![card_with_content(1, "<p>Too short.</p>")]);
+        assert!(html.contains("</time></p></li>"));
+        assert!(!html.contains("Too short."));
+    }
+
+    #[test]
+    fn a_card_links_only_its_title_and_site_name() {
+        let content = format!(
+            r#"<p><a href="https://elsewhere.example/">{LONG_TEXT}</a> https://bare.example/</p>"#
+        );
+        let mut read = card_with_content(2, &content);
+        read.is_read = true;
+        let html = render_cards(vec![read, card_with_content(1, &content)]);
+        let list = &html[html.find(r#"<ul class="cards""#).unwrap()..];
+        let list = &list[..list.find("</ul>").unwrap()];
+        assert_eq!(list.matches("<a ").count(), 4);
+        for href in ["/articles/1", "/articles/2"] {
+            assert_eq!(
+                list.matches(&format!(r#"<h2><a href="{href}">"#)).count(),
+                1
+            );
+        }
+        assert_eq!(list.matches(r#"<a href="/sites/3">"#).count(), 2);
+        assert!(!list.contains("elsewhere.example"));
+    }
+
+    #[test]
+    fn each_empty_home_says_why_and_reloads_on_back() {
+        for (view, text) in [
+            (HomeView::NothingDue, "目前沒有要顯示的文章。"),
+            (HomeView::NoSubscriptions, "還沒有任何訂閱。"),
+            (HomeView::AllSaved, "所有訂閱都設為只收藏。"),
+        ] {
+            let html = render(&view);
+            let paragraph = format!("<p data-refresh-on-return>{text}");
+            assert!(html.contains(&paragraph), "{text}");
+            assert!(!html.contains(r#"class="cards""#), "{text}");
+        }
     }
 }

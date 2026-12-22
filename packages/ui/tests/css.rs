@@ -557,28 +557,179 @@ fn root_token_number(name: &str, unit: &str) -> f64 {
         .unwrap_or_else(|| panic!("{name}: {value} is not a number in {unit:?}"))
 }
 
-#[test]
-fn grid_fills_the_page_with_tiles_that_never_exceed_it() {
-    assert!(styles(
-        ".grid",
-        "grid-template-columns",
-        "var(--tile-columns)"
-    ));
-    assert!(styles(".grid", "max-width", "none"));
-    assert!(styles(".grid", "gap", "var(--space-5) var(--space-6)"));
-    let columns = root_token("--tile-columns");
-    assert_eq!(columns, "repeat(auto-fill, minmax(min(24rem, 100%), 1fr))");
+const CARD: &str = ".cards > li";
+const LATER_CARD: &str = ".cards > li:nth-child(n + 7)";
+const FIRST_CARD: &str = ".cards > li:nth-child(-n + 6)";
+const CARD_TITLE: &str = ".cards h2";
+const CARD_TEXT: &str = ".cards p:not(.meta)";
+
+fn assert_declared(selector: &str, media: Option<&str>, expected: &[(&str, &str)]) {
+    for (property, value) in expected {
+        assert!(
+            declared_in(selector, media, property, value),
+            "{selector} in {media:?} lacks {property}: {value}"
+        );
+    }
+}
+
+fn values_of(selector: &str, property: &str) -> Vec<(Option<String>, String)> {
+    rules()
+        .into_iter()
+        .filter(|rule| selects(rule, selector))
+        .flat_map(|rule| {
+            let media = rule.media;
+            rule.declarations
+                .into_iter()
+                .filter(|declaration| declaration.property == property)
+                .map(move |declaration| (media.clone(), declaration.value))
+        })
+        .collect()
 }
 
 #[test]
-fn grid_follows_the_shared_list_rule_and_the_stack_rule_it_overrides() {
-    let all = rules();
-    let grid = position_in(&all, ".grid", None);
-    assert!(shared_list_position(&all) < grid, "max-width must be reset");
-    assert!(
-        position_in(&all, ".stack", None) < grid,
-        "gap must be reset"
+fn cards_are_a_plain_list_with_a_hair_rule_over_each_card() {
+    assert_declared(
+        ".cards",
+        None,
+        &[
+            ("display", "grid"),
+            ("gap", "var(--space-6)"),
+            ("margin", "0"),
+            ("padding", "0"),
+            ("list-style", "none"),
+        ],
     );
+    assert_declared(
+        CARD,
+        None,
+        &[
+            ("min-width", "0"),
+            ("border-top", "var(--rule-hair) solid var(--color-rule)"),
+            ("overflow-wrap", "anywhere"),
+        ],
+    );
+}
+
+#[test]
+fn cards_use_twelve_columns_from_the_medium_query() {
+    assert_declared(
+        ".cards",
+        Some(MEDIUM_QUERY),
+        &[("grid-template-columns", "var(--card-columns)")],
+    );
+    assert_eq!(root_token("--card-columns"), "repeat(12, minmax(0, 1fr))");
+}
+
+#[test]
+fn cards_stay_in_a_single_column_on_narrow_screens() {
+    for (selector, property) in [
+        (".cards", "grid-template-columns"),
+        (CARD, "grid-column"),
+        (LATER_CARD, "grid-column"),
+    ] {
+        for (media, value) in values_of(selector, property) {
+            assert!(media.is_some(), "{selector} {property}: {value}");
+        }
+    }
+}
+
+#[test]
+fn cards_span_four_columns_and_three_after_the_sixth_when_wide() {
+    assert_declared(CARD, Some(MEDIUM_QUERY), &[("grid-column", "span 4")]);
+    assert_declared(LATER_CARD, Some(WIDE_QUERY), &[("grid-column", "span 3")]);
+    assert_declared(
+        ".cards",
+        Some(WIDE_QUERY),
+        &[("column-gap", "var(--space-5)")],
+    );
+    let all = rules();
+    let medium = position_in(&all, CARD, Some(MEDIUM_QUERY));
+    let wide = position_in(&all, LATER_CARD, Some(WIDE_QUERY));
+    assert!(medium < wide, "the wide span must come last");
+}
+
+#[test]
+fn the_first_six_cards_are_larger_under_a_strong_rule() {
+    let medium = Some(MEDIUM_QUERY);
+    assert_declared(
+        FIRST_CARD,
+        medium,
+        &[("border-top", "var(--rule-strong) solid var(--color-text)")],
+    );
+    let first_text = ".cards > li:nth-child(-n + 6) p:not(.meta)";
+    assert_declared(first_text, medium, &[("font-size", "var(--text-base)")]);
+    assert_declared(CARD_TEXT, None, &[("font-size", "var(--text-sm)")]);
+    assert_declared(CARD_TITLE, None, &[("font-size", "var(--text-lg)")]);
+    let later_title = ".cards > li:nth-child(n + 7) h2";
+    assert_declared(later_title, None, &[("font-size", "var(--text-base)")]);
+}
+
+#[test]
+fn card_titles_and_text_are_clamped_to_three_lines() {
+    for selector in [CARD_TITLE, CARD_TEXT] {
+        assert_declared(
+            selector,
+            None,
+            &[
+                ("display", "-webkit-box"),
+                ("-webkit-box-orient", "vertical"),
+                ("-webkit-line-clamp", "3"),
+                ("overflow", "hidden"),
+            ],
+        );
+    }
+}
+
+#[test]
+fn card_titles_and_text_drop_the_page_heading_and_paragraph_spacing() {
+    assert_declared(
+        CARD_TITLE,
+        None,
+        &[("margin", "0"), ("padding", "0"), ("border", "0")],
+    );
+    assert_declared(CARD_TEXT, None, &[("margin", "0"), ("max-width", "none")]);
+}
+
+#[test]
+fn the_focus_ring_of_a_card_title_is_drawn_on_the_clamping_heading() {
+    assert_declared(
+        ".cards h2:has(a:focus-visible) a",
+        None,
+        &[("outline", "none")],
+    );
+    assert_declared(
+        ".cards h2:has(a:focus-visible)",
+        None,
+        &[
+            ("outline", "var(--focus-width) solid var(--color-focus)"),
+            ("outline-offset", "var(--focus-offset)"),
+        ],
+    );
+}
+
+#[test]
+fn card_meta_is_one_line_that_shortens_only_the_site_name() {
+    assert_declared(".cards .meta", None, &[("display", "flex")]);
+    assert_declared(
+        ".cards .meta > a",
+        None,
+        &[
+            ("overflow", "hidden"),
+            ("text-overflow", "ellipsis"),
+            ("white-space", "nowrap"),
+        ],
+    );
+    assert_declared(".cards .meta > time", None, &[("flex", "none")]);
+    assert_declared(".cards .meta .icon", None, &[("flex", "none")]);
+}
+
+#[test]
+fn card_links_are_underlined_only_on_hover() {
+    for link in [".cards h2 a", ".cards .meta > a"] {
+        assert!(styles(link, "text-decoration", "none"), "{link}");
+        let hover = format!("{link}:hover");
+        assert!(styles(&hover, "text-decoration", "underline"), "{hover}");
+    }
 }
 
 #[test]

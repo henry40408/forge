@@ -1,9 +1,17 @@
 use crate::level::Level;
-use rusqlite::{Connection, params};
+use crate::store::home::is_less;
+use rusqlite::{Connection, named_params, params};
 
 const DELETE_FEED_SQL: &str = "DELETE FROM feeds WHERE id = ?2 AND user_id = ?1";
 
-const LIST_SQL: &str = "SELECT id, url, title, site_url, fetch_status, fetch_error, updated_at, level, level_is_manual FROM feeds WHERE user_id = ?1 ORDER BY CASE WHEN trim(title) = '' THEN url ELSE title END";
+const LIST_SQL: &str = concat!(
+    "SELECT f.id, f.url, f.title, f.site_url, f.fetch_status, f.fetch_error, f.updated_at, f.level, ",
+    is_less!(),
+    " FROM feeds f WHERE f.user_id = :user ORDER BY CASE WHEN trim(f.title) = '' THEN f.url ELSE f.title END"
+);
+
+const IS_SUBSCRIBED_SQL: &str =
+    "SELECT EXISTS (SELECT 1 FROM feeds WHERE user_id = ?1 AND url = ?2)";
 
 pub struct Subscription {
     pub feed_id: i64,
@@ -14,7 +22,7 @@ pub struct Subscription {
     pub fetch_error: Option<String>,
     pub updated_at: Option<i64>,
     pub level: Level,
-    pub level_is_manual: bool,
+    pub is_less: bool,
 }
 
 pub fn unsubscribe(conn: &Connection, user_id: i64, feed_id: i64) -> rusqlite::Result<bool> {
@@ -22,9 +30,20 @@ pub fn unsubscribe(conn: &Connection, user_id: i64, feed_id: i64) -> rusqlite::R
     Ok(removed > 0)
 }
 
-pub fn list_for_user(conn: &Connection, user_id: i64) -> rusqlite::Result<Vec<Subscription>> {
+pub fn is_subscribed(conn: &Connection, user_id: i64, feed_url: &str) -> rusqlite::Result<bool> {
+    conn.query_row(IS_SUBSCRIBED_SQL, params![user_id, feed_url], |row| {
+        row.get(0)
+    })
+}
+
+pub fn list_for_user(
+    conn: &Connection,
+    user_id: i64,
+    start: i64,
+) -> rusqlite::Result<Vec<Subscription>> {
     let mut statement = conn.prepare(LIST_SQL)?;
-    let rows = statement.query_map([user_id], |row| {
+    let params = named_params! { ":user": user_id, ":start": start };
+    let rows = statement.query_map(params, |row| {
         Ok(Subscription {
             feed_id: row.get(0)?,
             feed_url: row.get(1)?,
@@ -34,7 +53,7 @@ pub fn list_for_user(conn: &Connection, user_id: i64) -> rusqlite::Result<Vec<Su
             fetch_error: row.get(5)?,
             updated_at: row.get(6)?,
             level: row.get(7)?,
-            level_is_manual: row.get(8)?,
+            is_less: row.get(8)?,
         })
     })?;
     rows.collect()
@@ -103,8 +122,8 @@ mod tests {
         let alice = add_user(&conn, "alice");
         let bob = add_user(&conn, "bob");
         add_feed(&conn, alice, URL);
-        assert_eq!(list_for_user(&conn, alice).unwrap().len(), 1);
-        assert!(list_for_user(&conn, bob).unwrap().is_empty());
+        assert_eq!(list_for_user(&conn, alice, 0).unwrap().len(), 1);
+        assert!(list_for_user(&conn, bob, 0).unwrap().is_empty());
     }
 
     #[test]
@@ -114,7 +133,7 @@ mod tests {
         add_titled_feed(&conn, alice, "https://b.example/feed", "b-site");
         add_titled_feed(&conn, alice, "https://a.example/feed", "");
         add_titled_feed(&conn, alice, "https://c.example/feed", "c-site");
-        let names: Vec<String> = list_for_user(&conn, alice)
+        let names: Vec<String> = list_for_user(&conn, alice, 0)
             .unwrap()
             .iter()
             .map(|subscription| feed_display_name(&subscription.title, &subscription.feed_url))
@@ -131,8 +150,8 @@ mod tests {
         let bobs = add_feed(&conn, bob, URL);
         assert!(unsubscribe(&conn, alice, alices).unwrap());
         assert_eq!(count(&conn, "feeds"), 1);
-        assert!(list_for_user(&conn, alice).unwrap().is_empty());
-        let remaining = list_for_user(&conn, bob).unwrap();
+        assert!(list_for_user(&conn, alice, 0).unwrap().is_empty());
+        let remaining = list_for_user(&conn, bob, 0).unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].feed_id, bobs);
     }
@@ -238,5 +257,16 @@ mod tests {
         assert!(unsubscribe(&tx, alice, feed).unwrap());
         drop(tx);
         assert!(is_read(&conn, alice, article));
+    }
+
+    #[test]
+    fn a_url_is_subscribed_only_for_the_user_who_added_it() {
+        let conn = open();
+        let alice = add_user(&conn, "alice");
+        let bob = add_user(&conn, "bob");
+        add_feed(&conn, alice, "https://a.example/feed");
+        assert!(is_subscribed(&conn, alice, "https://a.example/feed").unwrap());
+        assert!(!is_subscribed(&conn, bob, "https://a.example/feed").unwrap());
+        assert!(!is_subscribed(&conn, alice, "https://b.example/feed").unwrap());
     }
 }

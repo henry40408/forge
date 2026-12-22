@@ -161,7 +161,12 @@ mod tests {
         assert!(html.contains(&link));
         assert!(html.contains(&local_time));
         assert!(html.contains(&reading_position));
-        assert_eq!(html.matches("<script").count(), 2);
+        let refresh_on_return = format!(
+            r#"<script src="{}" defer></script>"#,
+            ui::refresh_on_return_href()
+        );
+        assert!(html.contains(&refresh_on_return));
+        assert_eq!(html.matches("<script").count(), 3);
         assert!(!html.contains("<style"));
         assert!(!html.contains("style="));
         assert!(!html.contains("<script>"));

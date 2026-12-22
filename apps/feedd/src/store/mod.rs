@@ -1,6 +1,7 @@
 pub mod articles;
 pub mod favicons;
 pub mod feeds;
+pub mod home;
 pub mod levels;
 pub mod read_marks;
 pub mod sites;
@@ -30,7 +31,6 @@ pub mod test_support {
             etag: None,
             last_modified: None,
             title_from_opml: false,
-            level_week: 0,
         };
         feeds::insert_for_user(conn, user_id, &fields)
             .unwrap()

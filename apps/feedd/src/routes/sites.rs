@@ -144,7 +144,7 @@ mod tests {
         app.state
             .lock_db()
             .execute(
-                "UPDATE feeds SET level = ?2, level_is_manual = 1 WHERE id = ?1",
+                "UPDATE feeds SET level = ?2 WHERE id = ?1",
                 rusqlite::params![feed, level],
             )
             .unwrap();
@@ -155,13 +155,11 @@ mod tests {
         let app = App::new();
         let alice = app.add_user("alice");
         let feed = subscribed_feed(&app, alice);
-        set_level(&app, feed, "weekly");
-        add_article(&app, feed, "held-this-week", now());
+        add_article(&app, feed, "older-than-two-weeks", 10);
         let home = text(app.send(get("alice", "/")).await).await;
-        assert!(!home.contains("held-this-week"));
+        assert!(!home.contains("older-than-two-weeks"));
         let page = text(app.send(get("alice", &format!("/sites/{feed}"))).await).await;
-        assert!(page.contains("held-this-week"));
-        assert!(!page.contains("下週一顯示新文章"));
+        assert!(page.contains("older-than-two-weeks"));
     }
 
     #[tokio::test]
@@ -279,7 +277,7 @@ mod tests {
             r#"<a href="/subscriptions#feed-{feed}">管理訂閱</a></p>"#
         )));
         assert!(body.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
-        assert_eq!(body.matches("<script").count(), 2);
+        assert_eq!(body.matches("<script").count(), 3);
     }
 
     #[tokio::test]

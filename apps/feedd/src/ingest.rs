@@ -154,7 +154,6 @@ fn published_at(published: Option<i64>, now: i64) -> i64 {
 mod tests {
     use super::*;
     use crate::net::test_server::{TestServer, response};
-    use crate::store::levels;
     use crate::store::test_support::{add_feed, add_user, open};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -372,7 +371,6 @@ mod tests {
     }
 
     const DAY: i64 = 86_400;
-    const FIRST_FETCH: i64 = 1_667_400_000;
     const EMPTY_RSS: &str = r#"<?xml version="1.0"?><rss version="2.0"><channel><title>Empty</title><link>https://example.com/</link></channel></rss>"#;
     const RSS_WITH_THIRD: &str = r#"<?xml version="1.0"?><rss version="2.0"><channel><title>Example</title><link>https://example.com/</link><item><guid>a</guid><title>First</title><pubDate>Tue, 01 Nov 2022 10:00:00 +0000</pubDate></item><item><guid>b</guid><title>Second</title><pubDate>Wed, 02 Nov 2022 10:00:00 +0000</pubDate></item><item><guid>c</guid><title>Third</title><pubDate>Thu, 03 Nov 2022 10:00:00 +0000</pubDate></item></channel></rss>"#;
 
@@ -457,27 +455,6 @@ mod tests {
         assert_eq!(counting_since(&conn, id), None);
         save_at(&mut conn, id, &parsed(RSS), NOW + DAY);
         assert_eq!(counting_since(&conn, id), Some(NOW + DAY));
-    }
-
-    #[test]
-    fn the_backlog_of_the_first_fetch_is_not_counted_but_later_articles_are() {
-        let mut conn = open();
-        let id = subscribed(&conn);
-        let first_week = FIRST_FETCH + 2 * DAY;
-        let second_week = first_week + 7 * DAY;
-        save_at(&mut conn, id, &parsed(RSS), FIRST_FETCH);
-        levels::refresh_auto(&conn, first_week).unwrap();
-        assert_eq!(level_of(&conn, id), "now");
-        save_at(&mut conn, id, &parsed(RSS_WITH_THIRD), FIRST_FETCH + DAY);
-        levels::refresh_auto(&conn, second_week).unwrap();
-        assert_eq!(level_of(&conn, id), "weekly");
-    }
-
-    fn level_of(conn: &Connection, id: i64) -> String {
-        conn.query_row("SELECT level FROM feeds WHERE id = ?1", [id], |row| {
-            row.get(0)
-        })
-        .unwrap()
     }
 
     #[test]

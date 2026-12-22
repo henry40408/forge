@@ -1,4 +1,4 @@
-use crate::assets::{local_time_href, reading_position_href, style_href};
+use crate::assets::{local_time_href, reading_position_href, refresh_on_return_href, style_href};
 use axum::response::Html;
 
 pub struct Header<'a> {
@@ -21,8 +21,9 @@ pub fn page(title: &str, header: &str, body: &str) -> Html<String> {
     let style = style_href();
     let local_time = local_time_href();
     let reading_position = reading_position_href();
+    let refresh_on_return = refresh_on_return_href();
     Html(format!(
-        r#"<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>{title}</title><link rel="stylesheet" href="{style}"><script src="{local_time}" defer></script><script src="{reading_position}" defer></script></head><body>{header}<main>{body}</main></body></html>"#
+        r#"<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>{title}</title><link rel="stylesheet" href="{style}"><script src="{local_time}" defer></script><script src="{reading_position}" defer></script><script src="{refresh_on_return}" defer></script></head><body>{header}<main>{body}</main></body></html>"#
     ))
 }
 
@@ -91,11 +92,18 @@ mod tests {
             r#"<script src="{}" defer></script>"#,
             reading_position_href()
         );
+        let refresh_on_return = format!(
+            r#"<script src="{}" defer></script>"#,
+            refresh_on_return_href()
+        );
         assert!(html.contains(&link));
         assert!(html.contains(&local_time));
         assert!(html.contains(&reading_position));
-        assert_eq!(html.matches("<script").count(), 2);
-        assert!(html.contains(&format!("{link}{local_time}{reading_position}</head>")));
+        assert!(html.contains(&refresh_on_return));
+        assert_eq!(html.matches("<script").count(), 3);
+        assert!(html.contains(&format!(
+            "{link}{local_time}{reading_position}{refresh_on_return}</head>"
+        )));
         assert!(!html.contains("<style"));
         assert!(!html.contains("style="));
     }
