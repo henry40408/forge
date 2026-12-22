@@ -41,6 +41,7 @@
   --rule-strong: 2px;
   --bar: 0.5rem;
   --underline-offset: 0.2em;
+  --underline-offset-tight: 0.1em;
   --focus-width: 3px;
   --focus-offset: 2px;
   --control-height: 2.75rem;
@@ -332,6 +333,7 @@ span:has(> .icon:first-child) > :not(.icon) {
 
 .cards h2 a {
   text-decoration: none;
+  text-underline-offset: var(--underline-offset-tight);
 }
 
 .cards h2:has(a:focus-visible) a {
