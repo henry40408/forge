@@ -28,3 +28,6 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+[profile.dev.package.argon2]
+opt-level = 3
