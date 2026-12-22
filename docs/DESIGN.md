@@ -10,10 +10,11 @@
 
 - System fonts only; two weights; five sizes plus a smaller icon letter
 - Flush left, ragged right; nothing centered or justified
-- One column; on wide screens `.split` puts the heading beside the content, `.grid` flows blocks into columns, and `.cells` places the parts of each list row side by side
+- One column; on wide screens `.split` puts the heading beside the content, `.cards` places items side by side, the first ones larger, and `.cells` places the parts of each list row side by side
 - No horizontal page scroll from 320px
 - Black, white, and grays plus Swiss flag red `#da291c`
 - Red marks only the top bar, alerts, errors, and focus
+- A card has a rule on top and no box; its title and text are cut after a few lines; only the title and source are links
 - No shadows, gradients, rounded corners, or decorative images
 - Dark mode follows the system setting
 
@@ -28,7 +29,7 @@
 - Build pages with `ui::page` or `ui::bare_page`
 - The header shows the app name, linked to the app's home page
 - The nav starts with a link to the home page, even though the app name links there too
-- Semantic HTML first, then attributes, then classes: `meta`, `error`, `group`, `icon`, `list`, `muted`, `stack`, `split`, `grid`, `cells`, `visually-hidden`
+- Semantic HTML first, then attributes, then classes: `meta`, `error`, `group`, `icon`, `list`, `muted`, `stack`, `split`, `cards`, `cells`, `visually-hidden`
 - Content shown in place uses the native `popover` attribute
 - No CSS, JS, `<style>`, `style=`, or inline scripts in apps
 - Every page test calls `ui::assert_contract`
