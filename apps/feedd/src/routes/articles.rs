@@ -573,7 +573,7 @@ mod tests {
         harness.add_posts(harness.feed_of(user), "post", 5, recent());
         let body = text(harness.get_with_cookie("/", &cookie).await).await;
         assert!(!body.contains("未讀"));
-        assert_eq!(body.matches("篇").count(), 1);
+        assert!(!body.contains('篇'));
     }
 
     #[tokio::test]
