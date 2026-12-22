@@ -244,7 +244,7 @@ mod tests {
         let read = add_article(&app, feed, "read", 10);
         add_article(&app, bobs_feed, "unread", 20);
         add_article(&app, bobs_feed, "read", 10);
-        read_marks::mark(&app.state.lock_db(), alice, read).unwrap();
+        read_marks::mark(&app.state.lock_db(), alice, read, 1).unwrap();
         let uri = format!("/sites/{feed}");
         let for_alice = text(app.send(get("alice", &uri)).await).await;
         assert!(for_alice.contains(&format!(r#"<li><a href="/articles/{unread}">unread</a>"#)));

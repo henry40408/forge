@@ -255,7 +255,7 @@ mod tests {
         let bobs = add_feed(&conn, bob, URL);
         let alices_article = insert_article(&conn, alices, "a", 10);
         insert_article(&conn, bobs, "a", 10);
-        read_marks::mark(&conn, alice, alices_article).unwrap();
+        read_marks::mark(&conn, alice, alices_article, 1).unwrap();
         let flag = |user| latest_for_user(&conn, user, WEEK).unwrap()[0].is_read;
         assert!(flag(alice));
         assert!(!flag(bob));
@@ -409,7 +409,7 @@ mod tests {
         insert_article(&conn, alices, "b", 20);
         insert_article(&conn, bobs, "a", 10);
         insert_article(&conn, bobs, "b", 20);
-        read_marks::mark(&conn, alice, read_id).unwrap();
+        read_marks::mark(&conn, alice, read_id, 1).unwrap();
         let for_alice = list_for_feed(&conn, &feed_page(alice, alices, None, 50)).unwrap();
         let for_bob = list_for_feed(&conn, &feed_page(bob, bobs, None, 50)).unwrap();
         let flags =

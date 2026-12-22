@@ -93,7 +93,7 @@ mod tests {
 
     fn open_article(conn: &Connection, article: i64) {
         conn.execute(
-            "INSERT INTO read_articles (article_id) VALUES (?1)",
+            "INSERT INTO read_articles (article_id, read_at) VALUES (?1, 1)",
             [article],
         )
         .unwrap();

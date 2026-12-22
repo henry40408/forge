@@ -97,7 +97,7 @@ fn load_article(
         return Ok(None);
     };
     if mark_read && !article.is_read {
-        read_marks::mark(&conn, user_id, article_id).map_err(internal)?;
+        read_marks::mark(&conn, user_id, article_id, now()).map_err(internal)?;
     }
     let icon =
         favicons::find_for_user(&conn, user_id, article.summary.feed_id).map_err(internal)?;
@@ -821,6 +821,24 @@ mod tests {
             (harness.read_marks_of(alice), harness.read_marks_of(bob)),
             (1, 1)
         );
+    }
+
+    #[tokio::test]
+    async fn opening_an_article_records_the_current_time() {
+        let harness = Harness::new();
+        let (user, cookie) = harness.subscribed_user("alice");
+        let article =
+            harness.insert_article(harness.feed_of(user), "post", PUBLISHED_AT, "<p>x</p>");
+        let before = now();
+        harness
+            .get_with_cookie(&format!("/articles/{article}"), &cookie)
+            .await;
+        let after = now();
+        let read_at: i64 = harness
+            .conn()
+            .query_row("SELECT read_at FROM read_articles", [], |row| row.get(0))
+            .unwrap();
+        assert!((before..=after).contains(&read_at));
     }
 
     #[tokio::test]
