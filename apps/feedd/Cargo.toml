@@ -20,5 +20,6 @@ ui = { workspace = true }
 forge-log = { workspace = true }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 tower = { workspace = true, features = ["util"] }
 ui = { workspace = true, features = ["contract"] }

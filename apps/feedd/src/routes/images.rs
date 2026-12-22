@@ -552,6 +552,7 @@ mod tests {
         app.state.image_permits = Arc::new(Semaphore::new(1));
         let held = app.state.acquire_image_permit().await;
         assert!(held.is_some());
+        tokio::time::pause();
         app.router = router()
             .with_state(app.state.clone())
             .layer(MockConnectInfo(PROXY_PEER.parse::<SocketAddr>().unwrap()));
