@@ -49,7 +49,9 @@ async fn show(
     let mark_read = is_reading(&request);
     let article =
         load_article(&state, current.id, article_id, mark_read)?.ok_or(StatusCode::NOT_FOUND)?;
-    let detail = into_detail(article);
+    let detail = tokio::task::spawn_blocking(move || into_detail(article))
+        .await
+        .map_err(render_failed)?;
     Ok(pages::article_page(current.viewer, &detail))
 }
 
