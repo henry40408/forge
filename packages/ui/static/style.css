@@ -36,7 +36,7 @@
   --gutter: clamp(1rem, 4vw, 3rem);
   --label-column: minmax(0, 1fr);
   --content-column: minmax(0, 3fr);
-  --tile-columns: repeat(auto-fill, minmax(min(24rem, 100%), 1fr));
+  --card-columns: repeat(12, minmax(0, 1fr));
   --rule-hair: 1px;
   --rule-strong: 2px;
   --bar: 0.5rem;
@@ -303,11 +303,115 @@ span:has(> .icon:first-child) > :not(.icon) {
   margin: 0 0 var(--space-2);
 }
 
-.grid {
+.cards {
   display: grid;
-  grid-template-columns: var(--tile-columns);
-  gap: var(--space-5) var(--space-6);
+  gap: var(--space-6);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.cards > li {
+  min-width: 0;
+  padding-top: var(--space-3);
+  border-top: var(--rule-hair) solid var(--color-rule);
+  overflow-wrap: anywhere;
+}
+
+.cards h2 {
+  display: -webkit-box;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+  font-size: var(--text-lg);
+  text-wrap: balance;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+}
+
+.cards h2 a {
+  text-decoration: none;
+}
+
+.cards h2:has(a:focus-visible) a {
+  outline: none;
+}
+
+.cards h2:has(a:focus-visible) {
+  outline: var(--focus-width) solid var(--color-focus);
+  outline-offset: var(--focus-offset);
+}
+
+.cards .meta {
+  display: flex;
+  margin: var(--space-2) 0;
+  gap: var(--space-2);
+}
+
+.cards .meta > a {
+  overflow: hidden;
+  text-decoration: none;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cards .meta .icon {
+  flex: none;
+  margin: 0;
+  align-self: center;
+}
+
+.cards .meta > time {
+  flex: none;
+}
+
+.cards h2 a:hover,
+.cards .meta > a:hover {
+  text-decoration: underline;
+}
+
+.cards p:not(.meta) {
+  display: -webkit-box;
   max-width: none;
+  margin: 0;
+  overflow: hidden;
+  font-size: var(--text-sm);
+  text-wrap: pretty;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+}
+
+.cards > li:nth-child(n + 7) h2 {
+  font-size: var(--text-base);
+}
+
+@media (min-width: 48rem) {
+  .cards {
+    grid-template-columns: var(--card-columns);
+  }
+
+  .cards > li {
+    grid-column: span 4;
+  }
+
+  .cards > li:nth-child(-n + 6) {
+    border-top: var(--rule-strong) solid var(--color-text);
+  }
+
+  .cards > li:nth-child(-n + 6) p:not(.meta) {
+    font-size: var(--text-base);
+  }
+}
+
+@media (min-width: 64rem) {
+  .cards {
+    column-gap: var(--space-5);
+  }
+
+  .cards > li:nth-child(n + 7) {
+    grid-column: span 3;
+  }
 }
 
 .cells > li > form {

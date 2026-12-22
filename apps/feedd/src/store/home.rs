@@ -1,0 +1,449 @@
+use crate::rotation::{Candidate, Kept};
+use rusqlite::{Connection, Row, named_params, params};
+
+macro_rules! is_less {
+    () => {
+        "(f.level = 'less' OR (f.level = 'auto' AND coalesce(f.counting_since, :start) <= :start - 28 * 86400 AND NOT EXISTS (SELECT 1 FROM articles o JOIN read_articles r ON r.article_id = o.id WHERE o.feed_id = f.id AND o.published_at >= :start - 28 * 86400 AND r.read_at < :start)))"
+    };
+}
+
+pub(crate) use is_less;
+
+const CANDIDATES_SQL: &str = concat!(
+    "WITH sites AS MATERIALIZED (SELECT f.id, f.counting_since, f.level = 'now' AS is_now, ",
+    is_less!(),
+    " AS is_less FROM feeds f WHERE f.user_id = :user AND f.level <> 'saved') SELECT a.id, a.feed_id, s.is_now, s.is_less FROM sites s JOIN articles a ON a.id IN (SELECT x.id FROM articles x LEFT JOIN read_articles r ON r.article_id = x.id WHERE x.feed_id = s.id AND x.published_at >= :start - 14 * 86400 AND (x.fetched_at < :start OR x.fetched_at <= s.counting_since) AND (r.read_at IS NULL OR r.read_at >= :start) ORDER BY x.published_at DESC, x.id DESC LIMIT 30) ORDER BY a.feed_id, a.published_at DESC, a.id DESC"
+);
+
+const KEPT_SQL: &str = "SELECT a.id, a.feed_id FROM read_articles r JOIN articles a ON a.id = r.article_id JOIN feeds f ON f.id = a.feed_id WHERE f.user_id = :user AND f.level <> 'saved' AND r.read_at >= :start - 600 AND r.read_at < :start AND a.published_at >= :start - 14 * 86400 ORDER BY a.published_at DESC, a.id DESC LIMIT 30";
+
+const CARDS_SQL: &str = "SELECT a.id, a.feed_id, f.title, f.url, v.version, a.title, a.published_at, substr(a.content, 1, 65536), r.article_id IS NOT NULL FROM articles a CROSS JOIN feeds f ON f.id = a.feed_id LEFT JOIN favicons v ON v.feed_id = f.id LEFT JOIN read_articles r ON r.article_id = a.id WHERE f.user_id = ?1 AND a.id IN (SELECT value FROM json_each(?2)) ORDER BY a.published_at DESC, a.id DESC";
+
+const HAS_SHOWN_SITES_SQL: &str =
+    "SELECT EXISTS (SELECT 1 FROM feeds WHERE user_id = ?1 AND level <> 'saved')";
+
+pub struct Card {
+    pub article_id: i64,
+    pub feed_id: i64,
+    pub feed_title: String,
+    pub feed_url: String,
+    pub icon_version: Option<i64>,
+    pub title: String,
+    pub published_at: i64,
+    pub content: String,
+    pub is_read: bool,
+}
+
+pub fn candidates(conn: &Connection, user_id: i64, start: i64) -> rusqlite::Result<Vec<Candidate>> {
+    let mut statement = conn.prepare(CANDIDATES_SQL)?;
+    let params = named_params! { ":user": user_id, ":start": start };
+    let rows = statement.query_map(params, |row| {
+        Ok(Candidate {
+            article_id: row.get(0)?,
+            feed_id: row.get(1)?,
+            is_now: row.get(2)?,
+            is_less: row.get(3)?,
+        })
+    })?;
+    rows.collect()
+}
+
+pub fn kept(conn: &Connection, user_id: i64, start: i64) -> rusqlite::Result<Vec<Kept>> {
+    let mut statement = conn.prepare(KEPT_SQL)?;
+    let params = named_params! { ":user": user_id, ":start": start };
+    let rows = statement.query_map(params, |row| {
+        Ok(Kept {
+            article_id: row.get(0)?,
+            feed_id: row.get(1)?,
+        })
+    })?;
+    rows.collect()
+}
+
+pub fn cards(conn: &Connection, user_id: i64, ids: &[i64]) -> rusqlite::Result<Vec<Card>> {
+    let mut statement = conn.prepare(CARDS_SQL)?;
+    let rows = statement.query_map(params![user_id, json_array(ids)], card_from_row)?;
+    rows.collect()
+}
+
+pub fn has_shown_sites(conn: &Connection, user_id: i64) -> rusqlite::Result<bool> {
+    conn.query_row(HAS_SHOWN_SITES_SQL, [user_id], |row| row.get(0))
+}
+
+fn json_array(ids: &[i64]) -> String {
+    let ids: Vec<String> = ids.iter().map(i64::to_string).collect();
+    format!("[{}]", ids.join(","))
+}
+
+fn card_from_row(row: &Row) -> rusqlite::Result<Card> {
+    Ok(Card {
+        article_id: row.get(0)?,
+        feed_id: row.get(1)?,
+        feed_title: row.get(2)?,
+        feed_url: row.get(3)?,
+        icon_version: row.get(4)?,
+        title: row.get(5)?,
+        published_at: row.get(6)?,
+        content: row.get(7)?,
+        is_read: row.get(8)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::articles::{NewArticle, insert_new};
+    use crate::store::favicons::{self, Icon};
+    use crate::store::read_marks;
+    use crate::store::test_support::{add_feed, add_user, open};
+
+    const START: i64 = 1_700_000_400;
+    const URL: &str = "https://example.com/feed.xml";
+    const OTHER_URL: &str = "https://other.example/feed.xml";
+
+    fn add_article(conn: &Connection, feed: i64, key: &str) -> i64 {
+        let article = NewArticle {
+            dedup_key: key,
+            title: key,
+            url: None,
+            published_at: START - 100,
+            fetched_at: START - 100,
+            content: "",
+        };
+        insert_new(conn, feed, &article).unwrap();
+        conn.last_insert_rowid()
+    }
+
+    fn candidate_ids(conn: &Connection, user: i64) -> Vec<i64> {
+        candidates(conn, user, START)
+            .unwrap()
+            .iter()
+            .map(|candidate| candidate.article_id)
+            .collect()
+    }
+
+    #[test]
+    fn candidates_and_cards_are_only_the_users_own() {
+        let conn = open();
+        let alice = add_user(&conn, "alice");
+        let bob = add_user(&conn, "bob");
+        let alices = add_article(&conn, add_feed(&conn, alice, URL), "public");
+        let bobs = add_article(&conn, add_feed(&conn, bob, URL), "secret");
+        assert_eq!(candidate_ids(&conn, alice), [alices]);
+        assert_eq!(candidate_ids(&conn, bob), [bobs]);
+        let shown = cards(&conn, alice, &[alices, bobs]).unwrap();
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].article_id, alices);
+    }
+
+    #[test]
+    fn candidates_of_a_site_are_newest_first_with_ties_by_id() {
+        let conn = open();
+        let user = add_user(&conn, "alice");
+        let feed = add_feed(&conn, user, URL);
+        let ids: Vec<i64> = ["a", "b", "c"]
+            .iter()
+            .map(|key| add_article(&conn, feed, key))
+            .collect();
+        assert_eq!(candidate_ids(&conn, user), [ids[2], ids[1], ids[0]]);
+    }
+
+    #[test]
+    fn saved_feeds_give_no_candidates() {
+        let conn = open();
+        let user = add_user(&conn, "alice");
+        let shown = add_article(&conn, add_feed(&conn, user, URL), "shown");
+        let saved = add_feed(&conn, user, OTHER_URL);
+        add_article(&conn, saved, "saved");
+        conn.execute("UPDATE feeds SET level = 'saved' WHERE id = ?1", [saved])
+            .unwrap();
+        assert_eq!(candidate_ids(&conn, user), [shown]);
+    }
+
+    #[test]
+    fn cards_carry_the_favicon_version_and_the_users_read_mark() {
+        let conn = open();
+        let alice = add_user(&conn, "alice");
+        let bob = add_user(&conn, "bob");
+        let alices_feed = add_feed(&conn, alice, URL);
+        let alices = add_article(&conn, alices_feed, "a");
+        let bobs = add_article(&conn, add_feed(&conn, bob, URL), "a");
+        let icon = Icon {
+            content_type: "image/png",
+            body: &[1],
+        };
+        favicons::store(&conn, alices_feed, icon, 9).unwrap();
+        read_marks::mark(&conn, alice, alices, 1).unwrap();
+        let card = &cards(&conn, alice, &[alices]).unwrap()[0];
+        assert_eq!(card.icon_version, Some(9));
+        assert!(card.is_read);
+        assert!(!cards(&conn, bob, &[bobs]).unwrap()[0].is_read);
+    }
+
+    #[test]
+    fn candidates_use_the_feed_index() {
+        let conn = open();
+        let mut statement = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {CANDIDATES_SQL}"))
+            .unwrap();
+        let details: Vec<String> = statement
+            .query_map(named_params! { ":user": 1, ":start": START }, |row| {
+                row.get(3)
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let plan = details.join("\n");
+        assert!(plan.contains("articles_by_feed_published"), "{plan}");
+    }
+
+    const DAY: i64 = 86_400;
+    const SHOWN_WINDOW: i64 = 14 * DAY;
+    const AUTO_WINDOW: i64 = 28 * DAY;
+    const AROUND: [i64; 3] = [-1, 0, 1];
+
+    fn add_dated(conn: &Connection, feed: i64, published_at: i64, fetched_at: i64) -> i64 {
+        let key = format!("{published_at}-{fetched_at}");
+        let article = NewArticle {
+            dedup_key: &key,
+            title: &key,
+            url: None,
+            published_at,
+            fetched_at,
+            content: "",
+        };
+        insert_new(conn, feed, &article).unwrap();
+        conn.last_insert_rowid()
+    }
+
+    fn set_counting_since(conn: &Connection, feed: i64, since: Option<i64>) {
+        conn.execute(
+            "UPDATE feeds SET counting_since = ?2 WHERE id = ?1",
+            params![feed, since],
+        )
+        .unwrap();
+    }
+
+    fn set_level(conn: &Connection, feed: i64, level: &str) {
+        conn.execute(
+            "UPDATE feeds SET level = ?2 WHERE id = ?1",
+            params![feed, level],
+        )
+        .unwrap();
+    }
+
+    fn lone_site(level: &str, since: Option<i64>) -> (Connection, i64, i64) {
+        let conn = open();
+        let user = add_user(&conn, "alice");
+        let feed = add_feed(&conn, user, URL);
+        set_level(&conn, feed, level);
+        set_counting_since(&conn, feed, since);
+        add_dated(&conn, feed, START - 100, START - 100);
+        (conn, user, feed)
+    }
+
+    fn kept_ids(conn: &Connection, user: i64) -> Vec<i64> {
+        kept(conn, user, START)
+            .unwrap()
+            .iter()
+            .map(|kept| kept.article_id)
+            .collect()
+    }
+
+    fn only_is_less(conn: &Connection, user: i64) -> bool {
+        let found = candidates(conn, user, START).unwrap();
+        assert_eq!(found.len(), 1);
+        found[0].is_less
+    }
+
+    #[test]
+    fn candidates_were_published_within_14_days_of_the_batch() {
+        for (offset, shown) in AROUND.into_iter().zip([false, true, true]) {
+            let conn = open();
+            let user = add_user(&conn, "alice");
+            let feed = add_feed(&conn, user, URL);
+            add_dated(&conn, feed, START - SHOWN_WINDOW + offset, START - 100);
+            assert_eq!(candidate_ids(&conn, user).len() == 1, shown, "{offset}");
+        }
+    }
+
+    #[test]
+    fn candidates_were_fetched_before_the_batch_started() {
+        for (offset, shown) in AROUND.into_iter().zip([true, false, false]) {
+            let conn = open();
+            let user = add_user(&conn, "alice");
+            let feed = add_feed(&conn, user, URL);
+            set_counting_since(&conn, feed, Some(START - DAY));
+            add_dated(&conn, feed, START - 100, START + offset);
+            assert_eq!(candidate_ids(&conn, user).len() == 1, shown, "{offset}");
+        }
+    }
+
+    #[test]
+    fn the_first_fetch_of_a_site_shows_at_once_but_a_later_one_waits() {
+        let first_fetch = START + 100;
+        for (offset, shown) in AROUND.into_iter().zip([true, true, false]) {
+            let conn = open();
+            let user = add_user(&conn, "alice");
+            let feed = add_feed(&conn, user, URL);
+            set_counting_since(&conn, feed, Some(first_fetch));
+            add_dated(&conn, feed, START - 100, first_fetch + offset);
+            assert_eq!(candidate_ids(&conn, user).len() == 1, shown, "{offset}");
+        }
+    }
+
+    #[test]
+    fn an_article_read_before_the_batch_is_no_longer_a_candidate() {
+        for (offset, shown) in AROUND.into_iter().zip([false, true, true]) {
+            let (conn, user, _) = lone_site("normal", None);
+            let article = candidate_ids(&conn, user)[0];
+            read_marks::mark(&conn, user, article, START + offset).unwrap();
+            assert_eq!(candidate_ids(&conn, user).len() == 1, shown, "{offset}");
+        }
+    }
+
+    #[test]
+    fn reading_and_fetching_during_a_batch_change_neither_candidates_nor_is_less() {
+        let (conn, user, feed) = lone_site("auto", Some(START - AUTO_WINDOW - DAY));
+        let before = candidate_ids(&conn, user);
+        assert!(only_is_less(&conn, user));
+        read_marks::mark(&conn, user, before[0], START + 1).unwrap();
+        add_dated(&conn, feed, START - 50, START + 1);
+        assert_eq!(candidate_ids(&conn, user), before);
+        assert!(only_is_less(&conn, user));
+    }
+
+    #[test]
+    fn an_automatic_site_turns_less_from_28_days_after_it_started_counting() {
+        for (offset, less) in AROUND.into_iter().zip([true, true, false]) {
+            let (conn, user, _) = lone_site("auto", Some(START - AUTO_WINDOW + offset));
+            assert_eq!(only_is_less(&conn, user), less, "{offset}");
+        }
+    }
+
+    #[test]
+    fn a_site_that_never_started_counting_is_not_less() {
+        let (conn, user, _) = lone_site("auto", None);
+        assert!(!only_is_less(&conn, user));
+    }
+
+    #[test]
+    fn only_opening_an_article_published_in_the_last_28_days_keeps_a_site_normal() {
+        for (offset, less) in AROUND.into_iter().zip([true, false, false]) {
+            let (conn, user, feed) = lone_site("auto", Some(START - 2 * AUTO_WINDOW));
+            let opened = add_dated(&conn, feed, START - AUTO_WINDOW + offset, START - DAY);
+            read_marks::mark(&conn, user, opened, START - DAY).unwrap();
+            assert_eq!(only_is_less(&conn, user), less, "{offset}");
+        }
+    }
+
+    #[test]
+    fn opening_an_article_changes_is_less_only_from_the_next_batch() {
+        for (offset, less) in AROUND.into_iter().zip([false, true, true]) {
+            let (conn, user, feed) = lone_site("auto", Some(START - 2 * AUTO_WINDOW));
+            let opened = add_dated(&conn, feed, START - SHOWN_WINDOW - DAY, START - DAY);
+            read_marks::mark(&conn, user, opened, START + offset).unwrap();
+            assert_eq!(only_is_less(&conn, user), less, "{offset}");
+        }
+    }
+
+    #[test]
+    fn a_chosen_level_decides_whether_a_site_is_less_or_immediate() {
+        for (level, expected) in [
+            ("now", (true, false)),
+            ("normal", (false, false)),
+            ("less", (false, true)),
+        ] {
+            let (conn, user, _) = lone_site(level, Some(START - 2 * AUTO_WINDOW));
+            let found = candidates(&conn, user, START).unwrap();
+            assert_eq!((found[0].is_now, found[0].is_less), expected, "{level}");
+        }
+    }
+
+    #[test]
+    fn kept_articles_were_read_during_the_batch_before() {
+        for (read_at, stays) in [
+            (START - 601, false),
+            (START - 600, true),
+            (START - 599, true),
+            (START - 1, true),
+            (START, false),
+            (START + 1, false),
+            (0, false),
+        ] {
+            let (conn, user, _) = lone_site("normal", None);
+            let article = candidate_ids(&conn, user)[0];
+            read_marks::mark(&conn, user, article, read_at).unwrap();
+            assert_eq!(kept_ids(&conn, user).len() == 1, stays, "{read_at}");
+        }
+    }
+
+    #[test]
+    fn kept_articles_were_published_within_14_days_of_the_batch() {
+        for (offset, stays) in AROUND.into_iter().zip([false, true, true]) {
+            let conn = open();
+            let user = add_user(&conn, "alice");
+            let feed = add_feed(&conn, user, URL);
+            let article = add_dated(&conn, feed, START - SHOWN_WINDOW + offset, START - DAY);
+            read_marks::mark(&conn, user, article, START - 1).unwrap();
+            assert_eq!(kept_ids(&conn, user).len() == 1, stays, "{offset}");
+        }
+    }
+
+    #[test]
+    fn saved_sites_and_other_users_keep_nothing() {
+        let (conn, alice, feed) = lone_site("normal", None);
+        let bob = add_user(&conn, "bob");
+        let article = candidate_ids(&conn, alice)[0];
+        read_marks::mark(&conn, alice, article, START - 1).unwrap();
+        assert_eq!(kept_ids(&conn, alice), [article]);
+        assert!(kept_ids(&conn, bob).is_empty());
+        set_level(&conn, feed, "saved");
+        assert!(kept_ids(&conn, alice).is_empty());
+    }
+
+    #[test]
+    fn only_the_users_own_sites_that_are_not_saved_are_shown_sites() {
+        let conn = open();
+        let alice = add_user(&conn, "alice");
+        let bob = add_user(&conn, "bob");
+        add_feed(&conn, bob, URL);
+        assert!(!has_shown_sites(&conn, alice).unwrap());
+        let saved = add_feed(&conn, alice, URL);
+        set_level(&conn, saved, "saved");
+        assert!(!has_shown_sites(&conn, alice).unwrap());
+        add_feed(&conn, alice, OTHER_URL);
+        assert!(has_shown_sites(&conn, alice).unwrap());
+    }
+
+    #[test]
+    fn a_site_gives_its_30_newest_unread_articles() {
+        let conn = open();
+        let user = add_user(&conn, "alice");
+        let feed = add_feed(&conn, user, URL);
+        let newest_first: Vec<i64> = (0..35)
+            .map(|age| add_dated(&conn, feed, START - 100 - age, START - 100))
+            .collect();
+        assert_eq!(candidate_ids(&conn, user), newest_first[..30]);
+    }
+
+    #[test]
+    fn a_card_reads_only_the_first_65536_characters_of_content() {
+        let conn = open();
+        let user = add_user(&conn, "alice");
+        let feed = add_feed(&conn, user, URL);
+        let content = "字".repeat(65_535) + "尾多";
+        let article = NewArticle {
+            dedup_key: "long",
+            title: "long",
+            url: None,
+            published_at: START - 100,
+            fetched_at: START - 100,
+            content: &content,
+        };
+        insert_new(&conn, feed, &article).unwrap();
+        let shown = cards(&conn, user, &[conn.last_insert_rowid()]).unwrap();
+        assert_eq!(shown[0].content.chars().count(), 65_536);
+        assert!(shown[0].content.ends_with("字尾"));
+    }
+}

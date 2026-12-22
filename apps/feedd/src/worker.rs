@@ -3,7 +3,7 @@ use crate::ingest::{self, FeedToFetch, FetchOutcome, SaveOutcome};
 use crate::net::{Conditional, Fetcher};
 use crate::state::lock_db;
 use crate::store::favicons::{self, DueFavicon, Icon};
-use crate::store::{feeds, levels};
+use crate::store::feeds;
 use rusqlite::Connection;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -78,21 +78,9 @@ fn wait_until(next_full_pass: i64, now: i64) -> Duration {
 
 fn full_pass(context: &WorkerContext) -> i64 {
     let started = (context.clock)();
-    refresh_levels(&context.db, started);
     context.fetcher.refresh_nat64_prefixes();
     pass(context, feeds::all_feeds);
     started + FULL_PASS_INTERVAL_SECONDS
-}
-
-fn refresh_levels(db: &Mutex<Connection>, now: i64) {
-    if let Err(error) = decide_levels(&lock_db(db), now) {
-        forge_log::log!("worker: cannot refresh levels: {error}");
-    }
-}
-
-fn decide_levels(conn: &Connection, now: i64) -> rusqlite::Result<usize> {
-    let week_start = levels::week_start(conn, now)?;
-    levels::refresh_auto(conn, week_start)
 }
 
 fn pending_pass(context: &WorkerContext) {
@@ -160,7 +148,7 @@ fn process_group(
     clock: fn() -> i64,
 ) {
     match guarded(|| fetch(group)) {
-        Some(outcome) => save_group(db, group, &outcome, clock()),
+        Some(outcome) => save_group(db, group, &outcome, clock),
         None => {
             forge_log::log!("worker: panic while fetching {}", group.url);
             record_group_internal_error(db, group);
@@ -172,24 +160,34 @@ fn guarded<T>(work: impl FnOnce() -> T) -> Option<T> {
     catch_unwind(AssertUnwindSafe(work)).ok()
 }
 
-fn save_group(db: &Mutex<Connection>, group: &FetchGroup, outcome: &FetchOutcome, now: i64) {
+fn save_group(
+    db: &Mutex<Connection>,
+    group: &FetchGroup,
+    outcome: &FetchOutcome,
+    clock: fn() -> i64,
+) {
     for &feed_id in &group.copies {
-        let save = SaveOutcome {
+        let save_at = |now| SaveOutcome {
             feed_id,
             feed_url: &group.url,
             outcome,
             now,
         };
-        if let Err(error) = save_copy(db, &save) {
+        if let Err(error) = save_copy(db, clock, save_at) {
             forge_log::log!("worker: cannot save feed {feed_id}: {error}");
         }
     }
 }
 
-fn save_copy(db: &Mutex<Connection>, save: &SaveOutcome<'_>) -> rusqlite::Result<()> {
+fn save_copy<'a>(
+    db: &Mutex<Connection>,
+    clock: fn() -> i64,
+    save_at: impl FnOnce(i64) -> SaveOutcome<'a>,
+) -> rusqlite::Result<()> {
     let mut conn = lock_db(db);
+    let save = save_at(clock());
     let tx = conn.transaction()?;
-    ingest::save_outcome(&tx, save)?;
+    ingest::save_outcome(&tx, &save)?;
     tx.commit()
 }
 
@@ -299,7 +297,6 @@ mod tests {
     use super::*;
     use crate::image_type::ImageType;
     use crate::net::test_server::{RecordedRequest, Reply, TestServer, response};
-    use crate::store::articles::{NewArticle, insert_new};
     use crate::store::test_support::{add_feed, add_user, open};
     use rusqlite::params;
     use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
@@ -632,67 +629,6 @@ mod tests {
             clock: fixed_clock,
         };
         assert_eq!(full_pass(&context), START + HOUR);
-    }
-
-    fn add_unread_articles(db: &Db, feed: i64, published_at: i64) {
-        let conn = lock_db(db);
-        conn.execute(
-            "UPDATE feeds SET counting_since = ?2 WHERE id = ?1",
-            params![feed, published_at - DAY],
-        )
-        .unwrap();
-        for key in ["x", "y"] {
-            let article = NewArticle {
-                dedup_key: key,
-                title: key,
-                url: None,
-                published_at,
-                fetched_at: published_at,
-                content: "",
-            };
-            insert_new(&conn, feed, &article).unwrap();
-        }
-    }
-
-    fn level_of(db: &Db, feed: i64) -> String {
-        lock_db(db)
-            .query_row("SELECT level FROM feeds WHERE id = ?1", [feed], |row| {
-                row.get(0)
-            })
-            .unwrap()
-    }
-
-    #[test]
-    fn a_full_pass_decides_the_level_of_a_due_feed() {
-        let server = feed_server();
-        let db = database();
-        let feed = add_subscribed_feed(&db, &feed_path(&server, "/feed.xml"));
-        add_unread_articles(&db, feed, START - 10 * DAY);
-        full_pass(&context(&db, &server, fixed_clock));
-        assert_eq!(level_of(&db, feed), "weekly");
-        let week_start = lock_db(&db)
-            .query_row("SELECT level_week FROM feeds", [], |row| {
-                row.get::<_, i64>(0)
-            })
-            .unwrap();
-        assert!(week_start <= START && week_start > START - 8 * DAY);
-    }
-
-    #[test]
-    fn a_failed_level_decision_does_not_stop_the_fetch_pass() {
-        let server = feed_server();
-        let db = database();
-        let feed = add_subscribed_feed(&db, &feed_path(&server, "/feed.xml"));
-        add_unread_articles(&db, feed, START - 10 * DAY);
-        lock_db(&db)
-            .execute_batch(
-                "CREATE TRIGGER refuse_decisions BEFORE UPDATE OF level_week ON feeds BEGIN SELECT RAISE(ABORT, 'refused'); END",
-            )
-            .unwrap();
-        full_pass(&context(&db, &server, fixed_clock));
-        assert_eq!(level_of(&db, feed), "now");
-        assert!(is_ok(&db, feed));
-        assert_eq!(count(&server, "/feed.xml"), 1);
     }
 
     #[test]
@@ -1120,5 +1056,59 @@ mod tests {
         };
         assert!(save_favicon(&db, feeds[0], Some(&found), START).is_ok());
         assert_eq!(favicon_rows(&db, feeds[0]), 0);
+    }
+
+    const BATCH_BOUNDARY: i64 = 1_700_000_400;
+    const LOCK_WAIT: Duration = Duration::from_millis(30);
+
+    fn parsed_rss() -> FetchOutcome {
+        ingest::parse_body(RSS.as_bytes(), &Url::parse(FEED_URL).unwrap(), None, None)
+    }
+
+    #[test]
+    fn a_save_reads_the_clock_only_once_it_holds_the_lock() {
+        static TIME: AtomicI64 = AtomicI64::new(BATCH_BOUNDARY - 1);
+        static FETCHED: AtomicBool = AtomicBool::new(false);
+        fn clock() -> i64 {
+            TIME.load(Ordering::SeqCst)
+        }
+        let db = database();
+        add_subscribed_feed(&db, FEED_URL);
+        let group = single_group(feeds::all_feeds(&lock_db(&db)).unwrap());
+        let held = lock_db(&db);
+        let saver = {
+            let db = Arc::clone(&db);
+            thread::spawn(move || {
+                let fetch = |_: &FetchGroup| {
+                    FETCHED.store(true, Ordering::SeqCst);
+                    parsed_rss()
+                };
+                process_group(&db, &group, &fetch, clock);
+            })
+        };
+        wait_for(|| FETCHED.load(Ordering::SeqCst));
+        thread::sleep(LOCK_WAIT);
+        TIME.store(BATCH_BOUNDARY, Ordering::SeqCst);
+        drop(held);
+        saver.join().unwrap();
+        let sql = format!("SELECT count(*) FROM articles WHERE fetched_at = {BATCH_BOUNDARY}");
+        assert_eq!(scalar(&db, &sql), 2);
+    }
+
+    #[test]
+    fn each_subscription_of_a_group_is_saved_with_its_own_time() {
+        static TIME: AtomicI64 = AtomicI64::new(START);
+        fn clock() -> i64 {
+            TIME.fetch_add(1, Ordering::SeqCst)
+        }
+        let db = shared_database();
+        let (alice, bob) = add_copies(&db, FEED_URL);
+        let group = single_group(feeds::all_feeds(&lock_db(&db)).unwrap());
+        process_group(&db, &group, &|_: &FetchGroup| parsed_rss(), clock);
+        let fetched_at = |feed: i64| {
+            let sql = format!("SELECT max(fetched_at) FROM articles WHERE feed_id = {feed}");
+            scalar(&db, &sql)
+        };
+        assert_eq!([fetched_at(alice), fetched_at(bob)], [START, START + 1]);
     }
 }

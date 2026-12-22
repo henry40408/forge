@@ -1,5 +1,6 @@
 mod config;
 mod discover;
+mod excerpt;
 mod favicon;
 mod feed;
 mod footnotes;
@@ -11,6 +12,7 @@ mod level;
 mod net;
 mod opml;
 mod pages;
+mod rotation;
 mod routes;
 mod sanitize;
 mod state;
@@ -38,6 +40,7 @@ const MIGRATIONS: &[&str] = &[
     auth::MIGRATIONS[1],
     auth::MIGRATIONS[2],
     include_str!("../migrations/0005_read_times.sql"),
+    include_str!("../migrations/0006_five_levels.sql"),
 ];
 
 #[tokio::main]
@@ -165,12 +168,12 @@ mod tests {
     }
 
     #[test]
-    fn migrations_end_at_version_eight_with_read_marks_and_no_flat_list_index() {
+    fn migrations_end_at_version_nine_with_read_marks_and_no_flat_list_index() {
         let conn = db_migrate::open_in_memory(MIGRATIONS).unwrap();
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 8);
+        assert_eq!(version, 9);
         let read_marks: i64 = conn
             .query_row(
                 "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'read_articles'",
@@ -190,18 +193,18 @@ mod tests {
     }
 
     #[test]
-    fn a_new_feed_is_automatic_at_now_and_not_counting_yet() {
+    fn a_new_feed_is_automatic_and_not_counting_yet() {
         let conn = db_migrate::open_in_memory(MIGRATIONS).unwrap();
         conn.execute_batch(&[INSERT_USER, INSERT_FEED].join(";"))
             .unwrap();
-        let stored: (String, i64, Option<i64>, Option<i64>) = conn
+        let stored: (String, Option<i64>) = conn
             .query_row(
-                "SELECT level, level_is_manual, level_week, counting_since FROM feeds WHERE id = 1",
+                "SELECT level, counting_since FROM feeds WHERE id = 1",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
-        assert_eq!(stored, ("now".to_owned(), 0, None, None));
+        assert_eq!(stored, ("auto".to_owned(), None));
     }
 
     #[test]
@@ -209,40 +212,12 @@ mod tests {
         let conn = db_migrate::open_in_memory(MIGRATIONS).unwrap();
         conn.execute_batch(&[INSERT_USER, INSERT_FEED].join(";"))
             .unwrap();
-        for value in ["now", "weekly", "saved"] {
-            let sql =
-                format!("UPDATE feeds SET level = '{value}', level_is_manual = 1 WHERE id = 1");
+        for value in ["auto", "now", "normal", "less", "saved"] {
+            let sql = format!("UPDATE feeds SET level = '{value}' WHERE id = 1");
             conn.execute(&sql, []).unwrap();
         }
-        let unknown = "UPDATE feeds SET level = 'daily', level_is_manual = 1 WHERE id = 1";
-        assert!(conn.execute(unknown, []).is_err());
-    }
-
-    #[test]
-    fn an_automatic_feed_is_never_saved() {
-        let conn = db_migrate::open_in_memory(MIGRATIONS).unwrap();
-        conn.execute_batch(&[INSERT_USER, INSERT_FEED].join(";"))
-            .unwrap();
-        let automatic = "UPDATE feeds SET level = 'saved' WHERE id = 1";
-        assert!(conn.execute(automatic, []).is_err());
-        conn.execute("UPDATE feeds SET level_is_manual = 1 WHERE id = 1", [])
-            .unwrap();
-        assert!(conn.execute(automatic, []).is_ok());
-        let back_to_auto = "UPDATE feeds SET level_is_manual = 0 WHERE id = 1";
-        assert!(conn.execute(back_to_auto, []).is_err());
-    }
-
-    #[test]
-    fn level_is_manual_accepts_only_zero_and_one() {
-        let conn = db_migrate::open_in_memory(MIGRATIONS).unwrap();
-        conn.execute_batch(&[INSERT_USER, INSERT_FEED].join(";"))
-            .unwrap();
-        for value in [0, 1] {
-            let sql = format!("UPDATE feeds SET level_is_manual = {value} WHERE id = 1");
-            conn.execute(&sql, []).unwrap();
-        }
-        for value in [2, -1] {
-            let sql = format!("UPDATE feeds SET level_is_manual = {value} WHERE id = 1");
+        for value in ["daily", "weekly"] {
+            let sql = format!("UPDATE feeds SET level = '{value}' WHERE id = 1");
             assert!(conn.execute(&sql, []).is_err(), "{value}");
         }
     }
@@ -439,7 +414,7 @@ mod tests {
 
     #[test]
     fn released_migrations_keep_their_positions() {
-        assert_eq!(MIGRATIONS.len(), 8);
+        assert_eq!(MIGRATIONS.len(), 9);
         assert_eq!(MIGRATIONS[5], auth::MIGRATIONS[1]);
         assert_eq!(MIGRATIONS[6], auth::MIGRATIONS[2]);
     }
@@ -482,7 +457,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 8);
+        assert_eq!(version, 9);
         let admins: Vec<String> = conn
             .prepare("SELECT username FROM users WHERE is_admin = 1")
             .unwrap()
@@ -524,9 +499,6 @@ mod tests {
         assert_eq!(count_rows(&conn, "SELECT count(*) FROM read_articles"), 0);
     }
 
-    const WEEK_START_SQL: &str =
-        "unixepoch('now', 'localtime', '-6 days', 'weekday 1', 'start of day', 'utc')";
-
     fn seed_version_four(conn: &Connection) {
         let setup = [
             INSERT_USER,
@@ -554,7 +526,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 8);
+        assert_eq!(version, 9);
         for (table, expected) in [
             ("feeds", 2),
             ("articles", 2),
@@ -604,26 +576,15 @@ mod tests {
     }
 
     #[test]
-    fn migrating_from_version_four_drops_frequency_and_starts_every_feed_automatic_at_now() {
+    fn migrating_from_version_four_drops_frequency_and_starts_every_feed_automatic() {
         let (conn, _) = migrated_from_version_four();
         for column in ["frequency", "frequency_day"] {
             let sql =
                 format!("SELECT count(*) FROM pragma_table_info('feeds') WHERE name = '{column}'");
             assert_eq!(count_rows(&conn, &sql), 0, "{column}");
         }
-        let started = "SELECT count(*) FROM feeds WHERE level = 'now' AND level_is_manual = 0";
+        let started = "SELECT count(*) FROM feeds WHERE level = 'auto'";
         assert_eq!(count_rows(&conn, started), 2);
-    }
-
-    #[test]
-    fn migrating_from_version_four_sets_the_current_week_so_no_decision_runs_before_next_monday() {
-        let (conn, (before, after)) = migrated_from_version_four();
-        let this_week = format!(
-            "SELECT count(*) FROM feeds WHERE level_week = {WEEK_START_SQL} AND level_week <= {after} AND level_week > {before} - 7 * 86400"
-        );
-        assert_eq!(count_rows(&conn, &this_week), 2);
-        let on_monday_midnight = "SELECT count(*) FROM feeds WHERE strftime('%w %H:%M:%S', level_week, 'unixepoch', 'localtime') = '1 00:00:00'";
-        assert_eq!(count_rows(&conn, on_monday_midnight), 2);
     }
 
     #[test]
@@ -1027,5 +988,84 @@ mod tests {
             assert!(body_text(response).await.is_empty(), "{method} {uri}");
         }
         assert_eq!(app.count_users(), 1);
+    }
+
+    fn seed_version_eight(conn: &Connection) {
+        let setup = [
+            INSERT_USER,
+            "INSERT INTO feeds (id, user_id, url, title, site_url, level, level_is_manual, level_week, counting_since) VALUES (1, 1, 'https://a.example/feed', 'A', 'https://a.example', 'now', 0, 100, 11), (2, 1, 'https://b.example/feed', 'B', 'https://b.example', 'weekly', 0, 100, 12), (3, 1, 'https://c.example/feed', 'C', 'https://c.example', 'now', 1, 100, 13), (4, 1, 'https://d.example/feed', 'D', 'https://d.example', 'weekly', 1, NULL, 14), (5, 1, 'https://e.example/feed', 'E', 'https://e.example', 'saved', 1, NULL, NULL)",
+            "INSERT INTO articles (id, feed_id, dedup_key, title, published_at, fetched_at, content) VALUES (40, 1, 'a', 'A', 1000, 1001, 'x'), (41, 5, 'b', 'B', 2000, 2001, 'y')",
+            "INSERT INTO read_articles (article_id, read_at) VALUES (40, 0), (41, 1234)",
+            "INSERT INTO favicons (feed_id, content_type, body, version) VALUES (1, 'image/png', x'00', 7)",
+        ];
+        conn.execute_batch(&setup.join(";")).unwrap();
+    }
+
+    fn migrated_from_version_eight() -> Connection {
+        let mut conn = db_migrate::open_in_memory(&MIGRATIONS[..8]).unwrap();
+        seed_version_eight(&conn);
+        db_migrate::migrate(&mut conn, MIGRATIONS).unwrap();
+        conn
+    }
+
+    fn texts(conn: &Connection, sql: &str) -> Vec<String> {
+        conn.prepare(sql)
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    #[test]
+    fn migrating_from_version_eight_keeps_chosen_levels_and_makes_the_rest_automatic() {
+        let conn = migrated_from_version_eight();
+        assert_eq!(count_rows(&conn, "PRAGMA user_version"), 9);
+        assert_eq!(
+            texts(&conn, "SELECT level FROM feeds ORDER BY id"),
+            ["auto", "auto", "now", "less", "saved"]
+        );
+        for column in ["level_is_manual", "level_week"] {
+            let sql =
+                format!("SELECT count(*) FROM pragma_table_info('feeds') WHERE name = '{column}'");
+            assert_eq!(count_rows(&conn, &sql), 0, "{column}");
+        }
+        let unknown = "UPDATE feeds SET level = 'weekly' WHERE id = 1";
+        assert!(conn.execute(unknown, []).is_err());
+    }
+
+    #[test]
+    fn migrating_from_version_eight_keeps_articles_read_times_favicons_and_foreign_keys() {
+        let conn = migrated_from_version_eight();
+        assert_eq!(
+            texts(
+                &conn,
+                "SELECT concat_ws(' ', id, feed_id, published_at, fetched_at, content) FROM articles ORDER BY id"
+            ),
+            ["40 1 1000 1001 x", "41 5 2000 2001 y"]
+        );
+        assert_eq!(
+            texts(
+                &conn,
+                "SELECT concat_ws(' ', article_id, read_at) FROM read_articles ORDER BY article_id"
+            ),
+            ["40 0", "41 1234"]
+        );
+        assert_eq!(
+            texts(
+                &conn,
+                "SELECT concat_ws(' ', id, coalesce(counting_since, 'never')) FROM feeds ORDER BY id"
+            ),
+            ["1 11", "2 12", "3 13", "4 14", "5 never"]
+        );
+        assert_eq!(
+            count_rows(&conn, "SELECT version FROM favicons WHERE feed_id = 1"),
+            7
+        );
+        let mut violations = conn.prepare("PRAGMA foreign_key_check").unwrap();
+        assert!(!violations.exists([]).unwrap());
+        conn.execute("DELETE FROM feeds WHERE id = 1", []).unwrap();
+        assert_eq!(count_rows(&conn, "SELECT count(*) FROM articles"), 1);
+        assert_eq!(count_rows(&conn, "SELECT count(*) FROM favicons"), 0);
     }
 }

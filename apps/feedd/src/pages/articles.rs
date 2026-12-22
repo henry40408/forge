@@ -7,7 +7,7 @@ use url::Url;
 
 const EMPTY_TITLE: &str = "（無標題）";
 pub const NO_ARTICLES: &str = "<p>還沒有文章。</p>";
-const READ_MARKER: &str = r#"<span class="visually-hidden">（已讀）</span>"#;
+pub const READ_MARKER: &str = r#"<span class="visually-hidden">（已讀）</span>"#;
 
 pub struct Row {
     pub summary: ArticleSummary,
@@ -80,7 +80,7 @@ fn original_link(url: Option<&Url>) -> String {
     .unwrap_or_default()
 }
 
-fn display_title(title: &str) -> &str {
+pub fn display_title(title: &str) -> &str {
     if title.trim().is_empty() {
         return EMPTY_TITLE;
     }
