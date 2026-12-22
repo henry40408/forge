@@ -34,3 +34,4 @@
 - No CSS, JS, `<style>`, `style=`, or inline scripts in apps
 - Every page test calls `ui::assert_contract`
 - `<article data-remember-position>` returns the reader to where they left off
+- `data-refresh-on-return` reloads the page when the browser restores it on Back
