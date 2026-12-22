@@ -691,6 +691,15 @@ fn card_titles_and_text_drop_the_page_heading_and_paragraph_spacing() {
 }
 
 #[test]
+fn the_underline_of_a_card_title_stays_inside_the_clamping_heading() {
+    assert_declared(
+        ".cards h2 a",
+        None,
+        &[("text-underline-offset", "var(--underline-offset-tight)")],
+    );
+}
+
+#[test]
 fn the_focus_ring_of_a_card_title_is_drawn_on_the_clamping_heading() {
     assert_declared(
         ".cards h2:has(a:focus-visible) a",
