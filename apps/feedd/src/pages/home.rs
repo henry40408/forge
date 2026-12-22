@@ -6,7 +6,7 @@ use auth::Viewer;
 use axum::response::Html;
 use ui::{escape, relative_time_element};
 
-const INTRO: &str = r#"<p class="meta">每 10 分鐘換一批，各網站輪流出現，最多 30 篇。讀過的文章 10 到 20 分鐘後移出。其他文章從<a href="/subscriptions">管理訂閱</a>點進網站看。</p>"#;
+const INTRO: &str = r#"<p class="meta">每 10 分鐘換一批，讀過的 10 到 20 分鐘後移出。其他文章在<a href="/subscriptions">管理訂閱</a>。</p>"#;
 const NOTHING_DUE: &str = r#"<p data-refresh-on-return>目前沒有要顯示的文章。剛訂閱的網站，抓取完成後就會出現。其他文章從<a href="/subscriptions">管理訂閱</a>點進網站看。</p>"#;
 const NO_SUBSCRIPTIONS: &str = r#"<p data-refresh-on-return>還沒有任何訂閱。到<a href="/subscriptions">管理訂閱</a>貼上 feed 網址，或匯入 OPML 檔。</p>"#;
 const ALL_SAVED: &str = r#"<p data-refresh-on-return>所有訂閱都設為只收藏。到<a href="/subscriptions">管理訂閱</a>變更層級。</p>"#;
@@ -189,7 +189,7 @@ mod tests {
     fn home_shows_no_unread_counts() {
         let html = render_cards(vec![card(2, "unread", false), card(1, "seen", true)]);
         assert!(!html.contains("未讀"));
-        assert_eq!(html.matches("篇").count(), 1);
+        assert!(!html.contains('篇'));
         assert!(!html.contains('('));
     }
 
