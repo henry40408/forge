@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::hash::{DefaultHasher, Hash, Hasher};
 
 pub const BATCH_SECONDS: i64 = 600;
 pub const HOME_SIZE: usize = 30;
@@ -19,22 +18,6 @@ pub struct Candidate {
     pub is_less: bool,
 }
 
-#[derive(Clone, Copy)]
-struct Slot {
-    day: i64,
-    batch: usize,
-}
-
-impl Slot {
-    fn at(start: i64) -> Self {
-        let batch = start % DAY_SECONDS / BATCH_SECONDS;
-        Slot {
-            day: start / DAY_SECONDS,
-            batch: usize::try_from(batch).unwrap_or_default(),
-        }
-    }
-}
-
 struct Site {
     feed_id: i64,
     is_now: bool,
@@ -49,21 +32,29 @@ pub fn batch_start(now: i64) -> i64 {
 pub fn choose(kept: &[Kept], candidates: &[Candidate], start: i64) -> Vec<i64> {
     let kept = &kept[..kept.len().min(HOME_SIZE)];
     let mut ids: Vec<i64> = kept.iter().map(|kept| kept.article_id).collect();
-    let order = ring_order(candidates, &ids, Slot::at(start));
+    let order = ring_order(candidates, &ids, start);
     let drawn = deal(&order, &turns_taken(kept));
     ids.extend(drawn.into_iter().take(HOME_SIZE - kept.len()));
     ids
 }
 
-fn ring_order(candidates: &[Candidate], kept_ids: &[i64], slot: Slot) -> Vec<Site> {
-    let (now, others): (Vec<Site>, Vec<Site>) = taking_part(candidates, kept_ids, slot.day)
+fn ring_order(candidates: &[Candidate], kept_ids: &[i64], start: i64) -> Vec<Site> {
+    let day = start / DAY_SECONDS;
+    let (now, others): (Vec<Site>, Vec<Site>) = taking_part(candidates, kept_ids, day)
         .into_iter()
         .partition(|site| site.is_now);
-    let mut order = turn(now, slot, NOW_SEATS);
+    let step = ring_step(start);
+    let mut order = turn(now, step, NOW_SEATS);
     order.truncate(NOW_SEATS);
     let other_seats = HOME_SIZE - order.len();
-    order.extend(turn(others, slot, other_seats));
+    order.extend(turn(others, step, other_seats));
     order
+}
+
+fn ring_step(start: i64) -> usize {
+    let day = start / DAY_SECONDS;
+    let batch = start % DAY_SECONDS / BATCH_SECONDS;
+    usize::try_from(day + batch).unwrap_or_default()
 }
 
 fn turns_taken(kept: &[Kept]) -> HashMap<i64, usize> {
@@ -102,20 +93,14 @@ fn site_of(candidate: &Candidate) -> Site {
     }
 }
 
-fn turn(mut ring: Vec<Site>, slot: Slot, seats: usize) -> Vec<Site> {
+fn turn(mut ring: Vec<Site>, step: usize, seats: usize) -> Vec<Site> {
     if ring.is_empty() {
         return ring;
     }
-    ring.sort_by_cached_key(|site| (ring_key(slot.day, site.feed_id), site.feed_id));
-    let first = slot.batch * seats % ring.len();
+    ring.sort_by_key(|site| site.feed_id);
+    let first = step * seats % ring.len();
     ring.rotate_left(first);
     ring
-}
-
-fn ring_key(day: i64, feed_id: i64) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    (day, feed_id).hash(&mut hasher);
-    hasher.finish()
 }
 
 fn deal(order: &[Site], taken: &HashMap<i64, usize>) -> Vec<i64> {
@@ -231,20 +216,25 @@ mod tests {
     }
 
     #[test]
-    fn every_day_shuffles_the_ring_again() {
-        let all = candidates(&[normal(100, 1)]);
-        let tomorrow = batch(0) + DAY_SECONDS;
-        assert_ne!(
-            feeds_of(&drawn(&all, batch(0))),
-            feeds_of(&drawn(&all, tomorrow))
-        );
+    fn sites_take_turns_in_feed_order_whatever_the_order_given() {
+        let mut all = candidates(&[normal(100, 1)]);
+        all.reverse();
+        let first: Vec<i64> = (1..=30).map(|feed| feed * 100).collect();
+        let second: Vec<i64> = (31..=60).map(|feed| feed * 100).collect();
+        assert_eq!(drawn(&all, batch(0)), first);
+        assert_eq!(drawn(&all, batch(1)), second);
     }
 
     #[test]
-    fn the_ring_is_not_in_feed_order() {
-        let all = candidates(&[normal(100, 1)]);
-        let in_order: HashSet<i64> = (1..=30).collect();
-        assert_ne!(feeds_of(&drawn(&all, batch(0))), in_order);
+    fn the_same_time_on_the_next_day_continues_with_the_next_sites() {
+        for count in [100, 144, 240] {
+            let all = candidates(&[normal(count, 1)]);
+            let days = (count + 29) / 30;
+            let seen: HashSet<i64> = (0..days)
+                .flat_map(|day| feeds_of(&drawn(&all, batch(50) + day * DAY_SECONDS)))
+                .collect();
+            assert_eq!(i64::try_from(seen.len()), Ok(count), "{count} sites");
+        }
     }
 
     #[test]
