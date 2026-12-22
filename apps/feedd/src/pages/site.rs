@@ -24,7 +24,7 @@ pub fn site_page(viewer: Viewer, page: &SitePage) -> Html<String> {
         .map(|cursor| older_link(page.site.id, cursor))
         .unwrap_or_default();
     let body = format!(
-        r#"<h1>{}</h1><p class="meta"><a href="{site_url}" rel="noopener noreferrer">網站</a> · <a href="/subscriptions#feed-{feed_id}">管理訂閱</a></p>{articles}{older}"#,
+        r#"<h1>{}</h1><p class="meta"><a href="{site_url}" target="_blank" rel="noopener noreferrer">網站</a> · <a href="/subscriptions#feed-{feed_id}">管理訂閱</a></p>{articles}{older}"#,
         icon_label(&icon, &name),
     );
     html::page(&name, "", viewer, &body)
@@ -112,7 +112,7 @@ mod tests {
         assert!(html.contains(
             r#"<h1><span><span class="icon" aria-hidden="true">小</span><span>小明的技術筆記</span></span></h1>"#
         ));
-        assert!(html.contains(r#"<p class="meta"><a href="https://example.com/" rel="noopener noreferrer">網站</a> · <a href="/subscriptions#feed-3">管理訂閱</a></p>"#));
+        assert!(html.contains(r#"<p class="meta"><a href="https://example.com/" target="_blank" rel="noopener noreferrer">網站</a> · <a href="/subscriptions#feed-3">管理訂閱</a></p>"#));
         assert!(html.contains("<title>小明的技術筆記</title>"));
     }
 

@@ -73,7 +73,7 @@ fn feed_name(row: &Row) -> String {
 fn original_link(url: Option<&Url>) -> String {
     url.map(|url| {
         format!(
-            r#"<p><a href="{}" rel="noopener noreferrer">閱讀原文</a></p>"#,
+            r#"<p><a href="{}" target="_blank" rel="noopener noreferrer">閱讀原文</a></p>"#,
             escape(url.as_str())
         )
     })
@@ -215,7 +215,7 @@ mod tests {
         assert_eq!(html.matches(r#"popovertarget="note-7-2""#).count(), 1);
         assert_eq!(html.matches(r#"<div popover="" id="note-7-"#).count(), 2);
         let article = &html[html.find("<article ").unwrap()..html.find("</article>").unwrap()];
-        assert!(article.contains(r#"<div popover="" id="note-7-2"><p>second</p></div><p><a href="https://example.com/post" rel="noopener noreferrer">閱讀原文</a></p>"#));
+        assert!(article.contains(r#"<div popover="" id="note-7-2"><p>second</p></div><p><a href="https://example.com/post" target="_blank" rel="noopener noreferrer">閱讀原文</a></p>"#));
     }
 
     #[test]

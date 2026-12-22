@@ -125,6 +125,7 @@ fn restrict_to_proxy(html: &str, article_id: i64) -> String {
     builder
         .url_relative(UrlRelative::PassThrough)
         .add_tags(&["button"])
+        .set_tag_attribute_value("a", "target", "_blank")
         .add_tag_attributes("img", &["loading"])
         .add_tag_attributes("button", &["type", "popovertarget"])
         .add_tag_attributes("div", &["id", "popover"])
@@ -249,7 +250,7 @@ mod tests {
     use super::*;
 
     const ARTICLE_ID: i64 = 7;
-    const REL: &str = r#"rel="noopener noreferrer nofollow""#;
+    const LINK_ATTRIBUTES: &str = r#"target="_blank" rel="noopener noreferrer nofollow""#;
 
     fn base() -> Url {
         Url::parse("https://example.com/feed/").unwrap()
@@ -289,7 +290,7 @@ mod tests {
         );
         assert_eq!(
             html,
-            format!(r#"<p>t</p><a href="https://example.com/" {REL}>l</a>"#)
+            format!(r#"<p>t</p><a href="https://example.com/" {LINK_ATTRIBUTES}>l</a>"#)
         );
     }
 
@@ -306,7 +307,7 @@ mod tests {
         ];
         for href in hrefs {
             let html = article(&format!(r#"<a href="{href}">x</a>"#));
-            assert_eq!(html, format!("<a {REL}>x</a>"), "{href}");
+            assert_eq!(html, format!("<a {LINK_ATTRIBUTES}>x</a>"), "{href}");
         }
     }
 
@@ -357,11 +358,11 @@ mod tests {
     }
 
     #[test]
-    fn links_get_rel_and_lose_target() {
-        let html = article(r#"<a href="https://example.com/" target="_blank" rel="me">x</a>"#);
+    fn links_open_in_a_new_tab_with_our_rel() {
+        let html = article(r#"<a href="https://example.com/" target="_top" rel="me">x</a>"#);
         assert_eq!(
             html,
-            format!(r#"<a href="https://example.com/" {REL}>x</a>"#)
+            format!(r#"<a href="https://example.com/" {LINK_ATTRIBUTES}>x</a>"#)
         );
     }
 
@@ -370,7 +371,7 @@ mod tests {
         let html = article(r#"<a href="mailto:a@example.com">x</a>"#);
         assert_eq!(
             html,
-            format!(r#"<a href="mailto:a@example.com" {REL}>x</a>"#)
+            format!(r#"<a href="mailto:a@example.com" {LINK_ATTRIBUTES}>x</a>"#)
         );
     }
 
@@ -393,7 +394,9 @@ mod tests {
         );
         assert_eq!(
             html,
-            format!(r#"<a {REL}>a</a><a href="https://example.com/" {REL}>b</a>"#)
+            format!(
+                r#"<a {LINK_ATTRIBUTES}>a</a><a href="https://example.com/" {LINK_ATTRIBUTES}>b</a>"#
+            )
         );
     }
 
@@ -632,9 +635,9 @@ mod tests {
                 concat!(
                     r#"<img alt="a"><img alt="b"><img alt="c"><img alt="d">"#,
                     r#"<img src="/images/7/3" alt="e">"#,
-                    r#"<a {rel}>f</a><a href="https://example.com/" {rel}>g</a>"#,
+                    r#"<a rel="noopener noreferrer nofollow" target="_blank">f</a><a href="https://example.com/" {link}>g</a>"#,
                 ),
-                rel = REL
+                link = LINK_ATTRIBUTES
             )
         );
     }
@@ -657,7 +660,7 @@ mod tests {
     #[test]
     fn a_footnote_becomes_a_button_and_a_popover_of_the_article() {
         let html = article(FOOTNOTED);
-        let link = format!(r#"<a href="https://example.com/feed/#r1" {REL}>↩</a>"#);
+        let link = format!(r#"<a href="https://example.com/feed/#r1" {LINK_ATTRIBUTES}>↩</a>"#);
         assert_eq!(
             html,
             format!(
@@ -684,7 +687,7 @@ mod tests {
         assert_eq!(
             html,
             format!(
-                r#"b<div>d</div><div>m</div><span>s</span><a href="https://example.com/" {REL}>l</a>"#
+                r#"b<div>d</div><div>m</div><span>s</span><a href="https://example.com/" {LINK_ATTRIBUTES}>l</a>"#
             )
         );
     }

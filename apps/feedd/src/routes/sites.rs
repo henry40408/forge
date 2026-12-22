@@ -271,7 +271,7 @@ mod tests {
         let body = text(app.send(get("alice", &format!("/sites/{feed}"))).await).await;
         assert!(body.contains("<span>&lt;i&gt;Site&lt;/i&gt;</span></span></h1>"));
         assert!(body.contains(
-            r#"href="https://s.example/?a=1&amp;b=2" rel="noopener noreferrer">網站</a>"#
+            r#"href="https://s.example/?a=1&amp;b=2" target="_blank" rel="noopener noreferrer">網站</a>"#
         ));
         assert!(body.contains(&format!(
             r#"<a href="/subscriptions#feed-{feed}">管理訂閱</a></p>"#
