@@ -29,7 +29,7 @@ cargo build --release -p feedd
 
 ## Run with Docker
 
-Images for x86-64 and ARM64 are published with each release.
+Images for x86-64 and ARM64 are published with each release. The `main` tag follows the `main` branch and may be unstable.
 
 ```sh
 docker run -d --name feedd -p 127.0.0.1:8080:8080 -v feedd:/data ghcr.io/henry40408/feedd:latest

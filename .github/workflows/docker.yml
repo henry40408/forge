@@ -9,6 +9,18 @@ on:
       - Cargo.lock
       - Dockerfile
       - docker-bake.hcl
+  push:
+    branches: [main]
+    paths:
+      - .dockerignore
+      - .github/workflows/docker.yml
+      - Cargo.lock
+      - Cargo.toml
+      - Dockerfile
+      - LICENSE.txt
+      - "apps/**"
+      - docker-bake.hcl
+      - "packages/**"
   release:
     types: [released]
 
@@ -17,7 +29,7 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.event_name != 'release' }}
 
 jobs:
   check:
@@ -44,7 +56,7 @@ jobs:
 
   publish:
     name: publish images
-    if: github.event_name == 'release'
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -63,4 +75,5 @@ jobs:
       - name: build and push
         run: docker buildx bake --push
         env:
-          VERSION: ${{ github.event.release.tag_name }}
+          VERSION: ${{ github.ref_name }}
+          LATEST: ${{ github.event_name == 'release' }}
