@@ -4,11 +4,19 @@ COPY <<EOT zig.sha256
 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  zig-x86_64-linux-0.17.1.tar.xz
 a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795  zig-aarch64-linux-0.17.1.tar.xz
 EOT
-RUN zig="zig-$(uname -m)-linux-0.17.1" \
- && curl -fsSLO "https://ziglang.org/download/0.17.1/$zig.tar.xz" \
- && sha256sum --check --ignore-missing zig.sha256 \
- && tar -xJf "$zig.tar.xz" \
- && ln -s "/tools/$zig/zig" /usr/local/bin/zig
+RUN <<'EOT'
+set -eu
+zig="zig-$(uname -m)-linux-0.17.1"
+verify() { sha256sum --check --ignore-missing zig.sha256; }
+curl -fsSL https://ziglang.org/download/community-mirrors.txt | shuf > mirrors
+while read -r mirror; do
+  curl -fsSL --connect-timeout 5 --speed-limit 1000000 --speed-time 5 -o "$zig.tar.xz" "$mirror/$zig.tar.xz?source=forge" && verify && break
+done < mirrors
+verify || curl -fsSL -o "$zig.tar.xz" "https://ziglang.org/download/0.17.1/$zig.tar.xz"
+verify
+tar -xJf "$zig.tar.xz"
+ln -s "/tools/$zig/zig" /usr/local/bin/zig
+EOT
 RUN cargo install --locked cargo-zigbuild@0.25.0
 RUN rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
 WORKDIR /src
