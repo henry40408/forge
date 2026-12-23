@@ -928,7 +928,7 @@ pub(crate) mod tests {
             current,
             logout: crate::logout_form(viewer.can_log_out),
         });
-        ui::page(title, &header, body)
+        ui::page(title, &header, body, "")
     }
 
     pub(crate) struct TestApp {

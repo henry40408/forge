@@ -16,15 +16,19 @@ pub fn escape(text: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-pub fn page(title: &str, header: &str, body: &str) -> Html<String> {
+pub fn page(title: &str, header: &str, body: &str, footer: &str) -> Html<String> {
     let title = escape(title);
     let style = style_href();
     let local_time = local_time_href();
     let reading_position = reading_position_href();
     let refresh_on_return = refresh_on_return_href();
     Html(format!(
-        r#"<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>{title}</title><link rel="stylesheet" href="{style}"><script src="{local_time}" defer></script><script src="{reading_position}" defer></script><script src="{refresh_on_return}" defer></script></head><body>{header}<main>{body}</main></body></html>"#
+        r#"<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>{title}</title><link rel="stylesheet" href="{style}"><script src="{local_time}" defer></script><script src="{reading_position}" defer></script><script src="{refresh_on_return}" defer></script></head><body>{header}<main>{body}</main>{footer}</body></html>"#
     ))
+}
+
+pub fn footer(app: &str, version: &str) -> String {
+    format!("<footer>{} {}</footer>", escape(app), escape(version))
 }
 
 pub fn bare_page(title: &str, body: &str) -> Html<String> {
@@ -85,7 +89,7 @@ mod tests {
 
     #[test]
     fn page_links_the_versioned_stylesheet_and_scripts() {
-        let html = page("首頁", "", "<p>x</p>").0;
+        let html = page("首頁", "", "<p>x</p>", "").0;
         let link = format!(r#"<link rel="stylesheet" href="{}">"#, style_href());
         let local_time = format!(r#"<script src="{}" defer></script>"#, local_time_href());
         let reading_position = format!(
@@ -110,15 +114,45 @@ mod tests {
 
     #[test]
     fn page_declares_color_scheme_and_places_header_before_main() {
-        let html = page("首頁", "<header></header>", "<p>x</p>").0;
+        let html = page("首頁", "<header></header>", "<p>x</p>", "").0;
         assert!(html.contains(r#"<meta name="color-scheme" content="light dark">"#));
         assert!(html.contains("<body><header></header><main><p>x</p></main></body>"));
     }
 
     #[test]
     fn page_escapes_the_title() {
-        let html = page("<b>&", "", "").0;
+        let html = page("<b>&", "", "", "").0;
         assert!(html.contains("<title>&lt;b&gt;&amp;</title>"));
+    }
+
+    #[test]
+    fn page_places_the_footer_after_main() {
+        let html = page(
+            "首頁",
+            "<header></header>",
+            "<p>x</p>",
+            &footer("feedd", "dev"),
+        )
+        .0;
+        assert!(html.contains(
+            "<body><header></header><main><p>x</p></main><footer>feedd dev</footer></body>"
+        ));
+    }
+
+    #[test]
+    fn footer_names_the_app_and_version() {
+        assert_eq!(
+            footer("feedd", "main (95dbf9d)"),
+            "<footer>feedd main (95dbf9d)</footer>"
+        );
+    }
+
+    #[test]
+    fn footer_escapes_the_app_and_version() {
+        assert_eq!(
+            footer("<b>", "\"&\""),
+            "<footer>&lt;b&gt; &quot;&amp;&quot;</footer>"
+        );
     }
 
     #[test]
@@ -216,6 +250,11 @@ mod tests {
         let html = bare_page("登入", "<p>x</p>").0;
         assert!(html.contains(r#"<meta name="color-scheme" content="light dark">"#));
         assert!(html.contains("<body><main><p>x</p></main></body>"));
+    }
+
+    #[test]
+    fn bare_page_has_no_footer() {
+        assert!(!bare_page("登入", "<p>x</p>").0.contains("<footer"));
     }
 
     #[test]

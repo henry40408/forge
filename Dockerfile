@@ -21,6 +21,7 @@ RUN cargo install --locked cargo-zigbuild@0.25.0
 RUN rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
 WORKDIR /src
 COPY . .
+ARG FORGE_VERSION=dev
 RUN cargo zigbuild --release --locked --workspace --bins \
       --target x86_64-unknown-linux-musl \
       --target aarch64-unknown-linux-musl \

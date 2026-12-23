@@ -1010,6 +1010,27 @@ fn app_name_link_is_bold_and_plain_at_rest_and_underlined_on_hover() {
 }
 
 #[test]
+fn footer_rule_is_as_wide_as_the_main_content() {
+    assert!(styles(
+        "body > footer",
+        "width",
+        "calc(min(100%, var(--page)) - 2 * var(--gutter))"
+    ));
+    assert!(styles("body > footer", "margin", "0 auto"));
+    assert!(styles(
+        "body > footer",
+        "border-top",
+        "var(--rule-hair) solid var(--color-rule)"
+    ));
+    assert!(styles("main", "max-width", "var(--page)"));
+    assert!(styles(
+        "main",
+        "padding",
+        "var(--space-6) var(--gutter) var(--space-8)"
+    ));
+}
+
+#[test]
 fn every_value_outside_root_is_a_token_keyword_zero_or_listed_exception() {
     let unlisted: Vec<String> = literals_outside_root()
         .iter()
