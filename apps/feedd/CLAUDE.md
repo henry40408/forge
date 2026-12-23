@@ -1,0 +1,1 @@
+- Follow @FORMULA.md when choosing articles for the home page; change the code and that file together
