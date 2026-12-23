@@ -43,7 +43,7 @@
 
 ## Agents
 
-- Every browser or server step has a time limit; after two failures, skip it and report it unverified.
+- Every command has a time limit; after two failures, skip it and report it unverified.
 - Each round starts a fresh agent; agents hand off through files, not by resuming.
 - Performance experiments use release builds.
 - Build time compares rebuilds of the changed crates on an idle machine.
