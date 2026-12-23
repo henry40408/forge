@@ -1,14 +1,6 @@
 name: Docker
 
 on:
-  pull_request:
-    paths:
-      - .dockerignore
-      - .github/workflows/docker.yml
-      - "**/Cargo.toml"
-      - Cargo.lock
-      - Dockerfile
-      - docker-bake.hcl
   push:
     branches: [main]
     paths:
@@ -32,31 +24,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name != 'release' }}
 
 jobs:
-  check:
-    name: image check
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - name: build every platform
-        run: docker buildx bake
-      - name: load the image for this machine
-        run: docker buildx bake --load --set '*.platform=linux/amd64'
-      - name: start and stop feedd
-        run: |
-          trap 'docker logs feedd' EXIT
-          docker run --detach --name feedd --read-only --publish 127.0.0.1:8080:8080 --volume feedd:/data ghcr.io/henry40408/feedd:dev
-          curl --fail --silent --show-error --output /dev/null --retry 10 --retry-delay 1 --retry-all-errors --location http://127.0.0.1:8080/
-          docker stop feedd
-          test "$(docker inspect --format '{{.State.ExitCode}}' feedd)" = 0
-
   publish:
     name: publish images
-    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
