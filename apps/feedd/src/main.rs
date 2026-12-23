@@ -15,6 +15,7 @@ mod pages;
 mod rotation;
 mod routes;
 mod sanitize;
+mod shutdown;
 mod state;
 mod store;
 mod url_input;
@@ -82,9 +83,14 @@ async fn serve(addr: SocketAddr, router: Router) -> Result<(), String> {
     let listener = TcpListener::bind(addr)
         .await
         .map_err(|error| format!("cannot listen on {addr}: {error}"))?;
-    forge_log::log!("listening on {addr}");
+    let bound = listener
+        .local_addr()
+        .map_err(|error| format!("cannot read listen address: {error}"))?;
+    let signals = shutdown::install()?;
+    forge_log::log!("listening on {bound}");
     let app = router.into_make_service_with_connect_info::<SocketAddr>();
     axum::serve(listener, app)
+        .with_graceful_shutdown(signals.requested())
         .await
         .map_err(|error| format!("server error: {error}"))
 }

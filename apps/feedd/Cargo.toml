@@ -6,7 +6,7 @@ publish = false
 
 [dependencies]
 axum = { workspace = true, features = ["http1", "tokio", "multipart", "query"] }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "signal"] }
 ureq = { workspace = true }
 quick-xml = { workspace = true }
 ammonia = { workspace = true }

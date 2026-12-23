@@ -38,6 +38,10 @@
 - Forward-only migrations
 - `user_version` over Migration tables
 
+## Runtime
+
+- Graceful shutdown: on SIGTERM or Ctrl-C, stop accepting requests, finish open ones within 5 seconds, then exit
+
 ## Security
 
 - Passwords hashed with Argon2id using library defaults
