@@ -10,9 +10,9 @@ macro_rules! is_less {
 pub(crate) use is_less;
 
 const CANDIDATES_SQL: &str = concat!(
-    "WITH sites AS MATERIALIZED (SELECT f.id, f.counting_since, f.level = 'now' AS is_now, ",
+    "WITH sites AS MATERIALIZED (SELECT f.id, row_number() OVER (ORDER BY f.id) - 1 AS rank, f.counting_since, f.level = 'now' AS is_now, ",
     is_less!(),
-    " AS is_less FROM feeds f WHERE f.user_id = :user AND f.level <> 'saved') SELECT a.id, a.feed_id, s.is_now, s.is_less FROM sites s JOIN articles a ON a.id IN (SELECT x.id FROM articles x LEFT JOIN read_articles r ON r.article_id = x.id WHERE x.feed_id = s.id AND x.published_at >= :start - 14 * 86400 AND (x.fetched_at < :start OR x.fetched_at <= s.counting_since) AND (r.read_at IS NULL OR r.read_at >= :start) ORDER BY x.published_at DESC, x.id DESC LIMIT 30) ORDER BY a.feed_id, a.published_at DESC, a.id DESC"
+    " AS is_less FROM feeds f WHERE f.user_id = :user AND f.level <> 'saved') SELECT a.id, a.feed_id, s.rank, s.is_now, s.is_less FROM sites s JOIN articles a ON a.id IN (SELECT x.id FROM articles x LEFT JOIN read_articles r ON r.article_id = x.id WHERE x.feed_id = s.id AND x.published_at >= :start - 14 * 86400 AND (x.fetched_at < :start OR x.fetched_at <= s.counting_since) AND (r.read_at IS NULL OR r.read_at >= :start) ORDER BY x.published_at DESC, x.id DESC LIMIT 30) ORDER BY a.feed_id, a.published_at DESC, a.id DESC"
 );
 
 const KEPT_SQL: &str = "SELECT a.id, a.feed_id FROM read_articles r JOIN articles a ON a.id = r.article_id JOIN feeds f ON f.id = a.feed_id WHERE f.user_id = :user AND f.level <> 'saved' AND r.read_at >= :start - 600 AND r.read_at < :start AND a.published_at >= :start - 14 * 86400 ORDER BY a.published_at DESC, a.id DESC LIMIT 30";
@@ -41,8 +41,9 @@ pub fn candidates(conn: &Connection, user_id: i64, start: i64) -> rusqlite::Resu
         Ok(Candidate {
             article_id: row.get(0)?,
             feed_id: row.get(1)?,
-            is_now: row.get(2)?,
-            is_less: row.get(3)?,
+            rank: row.get(2)?,
+            is_now: row.get(3)?,
+            is_less: row.get(4)?,
         })
     })?;
     rows.collect()
@@ -158,6 +159,30 @@ mod tests {
         conn.execute("UPDATE feeds SET level = 'saved' WHERE id = ?1", [saved])
             .unwrap();
         assert_eq!(candidate_ids(&conn, user), [shown]);
+    }
+
+    fn ranks(conn: &Connection, user: i64) -> Vec<(i64, i64)> {
+        candidates(conn, user, START)
+            .unwrap()
+            .iter()
+            .map(|candidate| (candidate.feed_id, candidate.rank))
+            .collect()
+    }
+
+    #[test]
+    fn a_rank_counts_the_users_own_sites_that_are_not_saved() {
+        let conn = open();
+        let alice = add_user(&conn, "alice");
+        let bob = add_user(&conn, "bob");
+        let bobs = add_feed(&conn, bob, URL);
+        add_article(&conn, bobs, "a");
+        let saved = add_feed(&conn, alice, URL);
+        set_level(&conn, saved, "saved");
+        add_feed(&conn, alice, OTHER_URL);
+        let shown = add_feed(&conn, alice, "https://third.example/feed.xml");
+        add_article(&conn, shown, "a");
+        assert_eq!(ranks(&conn, alice), [(shown, 1)]);
+        assert_eq!(ranks(&conn, bob), [(bobs, 0)]);
     }
 
     #[test]

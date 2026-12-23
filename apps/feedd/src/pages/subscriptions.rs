@@ -6,7 +6,7 @@ use axum::response::Html;
 use ui::{escape, fallback_icon, icon_label, image_icon, time_element};
 
 const NO_TIME: &str = "—";
-const LEVEL_HELP: &str = r#"<p class="meta">立即：每一批都有。正常：輪流出現。較少：每 7 天有 1 天輪流出現。只收藏：不出現在首頁。自動：平常是正常；訂閱滿 28 天，而且最近 28 天的文章都沒打開過，就變成較少；打開 1 篇就恢復。</p>"#;
+const LEVEL_HELP: &str = r#"<p class="meta">立即：每一批都有，超過 30 個時輪流。正常：輪流出現。較少：輪流出現，篇數約是正常的 1/7。只收藏：不出現在首頁。自動：平常是正常；訂閱滿 28 天，而且最近 28 天的文章都沒打開過，就變成較少；打開 1 篇就恢復。</p>"#;
 
 pub struct SubscriptionRow {
     pub subscription: Subscription,
