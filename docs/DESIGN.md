@@ -29,6 +29,7 @@
 - Build pages with `ui::page` or `ui::bare_page`
 - The header shows the app name, linked to the app's home page
 - The nav starts with a link to the home page, even though the app name links there too
+- The footer shows the app name and version, only on pages behind login
 - Semantic HTML first, then attributes, then classes: `meta`, `error`, `group`, `icon`, `list`, `muted`, `stack`, `split`, `cards`, `cells`, `visually-hidden`
 - Content shown in place uses the native `popover` attribute
 - No CSS, JS, `<style>`, `style=`, or inline scripts in apps
