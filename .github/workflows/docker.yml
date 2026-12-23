@@ -45,4 +45,5 @@ jobs:
         run: docker buildx bake --push
         env:
           VERSION: ${{ github.ref_name }}
+          COMMIT: ${{ github.event_name == 'push' && github.sha || '' }}
           LATEST: ${{ github.event_name == 'release' }}

@@ -10,7 +10,7 @@ pub use assets::{
 pub use components::{fallback_icon, image_icon, relative_time_element, time_element};
 #[cfg(feature = "contract")]
 pub use contract::assert_contract;
-pub use shell::{Header, bare_page, escape, header, icon_label, page};
+pub use shell::{Header, bare_page, escape, footer, header, icon_label, page};
 
 pub const PAGE_CSP: &str = "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 

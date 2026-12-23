@@ -24,6 +24,7 @@
    - A large task gets two subagents in parallel: one writes the tests from the design, one writes the code.
    - Split tests that cover several modules among parallel subagents, each in its own worktree.
    - The coder adds no tests of its own; missing tests go back to the test writer.
+   - Before review, the coder runs every check in the design that needs no image build.
 4. Review (High)
    - Review starts when the code is done; it does not wait for the tests.
    - Separate High models review the result adversarially against the design, user stories, and principles.

@@ -190,7 +190,8 @@ mod tests {
         let html = render_cards(vec![card(2, "unread", false), card(1, "seen", true)]);
         assert!(!html.contains("未讀"));
         assert!(!html.contains('篇'));
-        assert!(!html.contains('('));
+        let (content, _) = html.split_once("<footer>").unwrap();
+        assert!(!content.contains('('));
     }
 
     const LONG_TEXT: &str =

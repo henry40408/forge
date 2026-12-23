@@ -32,6 +32,11 @@ use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
 use worker::WorkerContext;
 
+const APP_NAME: &str = "feedd";
+const VERSION: &str = match option_env!("FORGE_VERSION") {
+    Some(version) => version,
+    None => "dev",
+};
 const MIGRATIONS: &[&str] = &[
     auth::MIGRATIONS[0],
     include_str!("../migrations/0001_feeds.sql"),
@@ -57,6 +62,7 @@ async fn main() -> ExitCode {
 }
 
 async fn run() -> Result<(), String> {
+    forge_log::log!("{APP_NAME} {VERSION}");
     let config = config::from_env()?;
     let conn = db_migrate::open(&config.database_path, MIGRATIONS)?;
     let state = build_state(conn, config.trusted_proxies, Fetcher::new())?;
@@ -671,6 +677,25 @@ mod tests {
         let response = send(password_router(), home_request(OTHER_PEER)).await;
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
         assert_eq!(response.headers().get(LOCATION).unwrap(), "/setup");
+    }
+
+    #[tokio::test]
+    async fn home_page_footer_names_the_app_and_version() {
+        let builder = home_request(TRUSTED_PEER).header("remote-user", "alice");
+        let body = body_text(send(behind_proxy_router(), builder).await).await;
+        assert!(body.contains(&format!("<footer>{APP_NAME} {VERSION}</footer>")));
+    }
+
+    #[tokio::test]
+    async fn pages_before_login_have_no_footer_or_version() {
+        let peer = OTHER_PEER.parse::<SocketAddr>().unwrap();
+        for uri in ["/login", "/setup"] {
+            let builder = Request::builder().uri(uri).extension(ConnectInfo(peer));
+            let body = body_text(send(password_router(), builder).await).await;
+            assert!(body.contains("<main>"), "{uri}");
+            assert!(!body.contains("<footer"), "{uri}");
+            assert!(!body.contains(&format!("feedd {VERSION}")), "{uri}");
+        }
     }
 
     fn request_from(peer: &str, method: &str, uri: &str) -> Builder {

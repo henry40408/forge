@@ -162,7 +162,7 @@ mod tests {
             current,
             logout: crate::logout_form(viewer.can_log_out),
         });
-        ui::page(title, &header, body)
+        ui::page(title, &header, body, "")
     }
 
     fn device(public_id: &str, label: &str, created_at: i64, last_seen_at: i64) -> DeviceSession {

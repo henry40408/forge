@@ -640,6 +640,7 @@ mod tests {
                 "首頁",
                 r#"<header><a href="/">app</a></header>"#,
                 "<h1>x</h1>",
+                "",
             )
             .0,
         );
@@ -649,6 +650,6 @@ mod tests {
     #[test]
     fn a_page_with_footnote_popovers_satisfies_the_contract() {
         let body = r#"<article><p>a<sup><button type="button" popovertarget="note-7-1"><span class="visually-hidden">註腳 </span>1</button></sup></p></article><div popover id="note-7-1"><p>x</p></div>"#;
-        assert_contract(&page("文章", r#"<header><a href="/">app</a></header>"#, body).0);
+        assert_contract(&page("文章", r#"<header><a href="/">app</a></header>"#, body, "").0);
     }
 }

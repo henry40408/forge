@@ -1,8 +1,8 @@
+use crate::{APP_NAME, VERSION};
 use auth::Viewer;
 use axum::response::Html;
 use ui::Header;
 
-const APP_NAME: &str = "feedd";
 const NAV_LINKS: &[(&str, &str)] = &[("/", "首頁"), ("/subscriptions", "管理訂閱")];
 
 pub fn page(title: &str, current: &str, viewer: Viewer, body: &str) -> Html<String> {
@@ -17,7 +17,7 @@ pub fn page(title: &str, current: &str, viewer: Viewer, body: &str) -> Html<Stri
         current,
         logout: auth::logout_form(viewer.can_log_out),
     });
-    ui::page(title, &header, body)
+    ui::page(title, &header, body, &ui::footer(APP_NAME, VERSION))
 }
 
 pub fn feed_display_name(title: &str, feed_url: &str) -> String {
