@@ -114,7 +114,7 @@ fn render_manage(
     messages: &Messages,
 ) -> Result<Html<String>, ServerError> {
     let rows = load_rows(&state.lock_db(), current.id)?;
-    Ok(manage_page(current.viewer, &rows, messages))
+    Ok(manage_page(current.viewer, &rows, messages, now()))
 }
 
 fn rejected(
@@ -821,6 +821,30 @@ mod tests {
         assert_eq!(response.headers()[CONTENT_SECURITY_POLICY], PAGE_CSP);
         assert_eq!(response.headers()[REFERRER_POLICY], "no-referrer");
         text(response).await
+    }
+
+    #[tokio::test]
+    async fn subscribing_shows_the_check_time_at_once() {
+        let server = feed_server();
+        let app = App::with_fetcher(server.fetcher());
+        app.add_user("alice");
+        let url = server.url("/feed.xml");
+        app.send(subscribe_request("alice", url.as_str())).await;
+        let page = text(app.send(get("alice", "/subscriptions")).await).await;
+        assert!(page.contains(">1 分鐘前</time>檢查 · "));
+        assert!(page.contains(" 天前</time>更新</div>"));
+        assert!(!page.contains("等待第一次抓取"));
+    }
+
+    #[tokio::test]
+    async fn imported_feed_shows_only_waiting_until_its_first_fetch() {
+        let app = App::new();
+        app.add_user("alice");
+        let opml = named_opml(Some("Pending"), "https://pending.example/feed.xml");
+        app.send(upload("alice", opml.as_bytes())).await;
+        let page = text(app.send(get("alice", "/subscriptions")).await).await;
+        assert!(page.contains(r#"<div class="meta"><div>等待第一次抓取</div>"#));
+        assert!(!page.contains("檢查 · "));
     }
 
     #[tokio::test]

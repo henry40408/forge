@@ -28,12 +28,12 @@ pub fn time_element(unix: i64) -> String {
     )
 }
 
-pub fn relative_time_element(published_at: i64, now: i64) -> String {
+pub fn relative_time_element(unix: i64, now: i64) -> String {
     format!(
         r#"<time datetime="{}" title="{} UTC" data-relative>{}</time>"#,
-        utc_timestamp(published_at),
-        format_time(published_at),
-        format_age(now.saturating_sub(published_at)),
+        utc_timestamp(unix),
+        format_time(unix),
+        format_age(now.saturating_sub(unix)),
     )
 }
 
