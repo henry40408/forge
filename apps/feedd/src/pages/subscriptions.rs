@@ -3,9 +3,8 @@ use crate::level::Level;
 use crate::store::subscriptions::Subscription;
 use auth::Viewer;
 use axum::response::Html;
-use ui::{escape, fallback_icon, icon_label, image_icon, time_element};
+use ui::{escape, fallback_icon, icon_label, image_icon, relative_time_element};
 
-const NO_TIME: &str = "—";
 const LEVEL_HELP: &str = r#"<p class="meta">立即：每一批都有，超過 30 個時輪流。正常：輪流出現。較少：輪流出現，篇數約是正常的 1/7。只收藏：不出現在首頁。自動：平常是正常；訂閱滿 28 天，而且最近 28 天的文章都沒打開過，就變成較少；打開 1 篇就恢復。</p>"#;
 
 pub struct SubscriptionRow {
@@ -31,7 +30,12 @@ pub fn display_name(subscription: &Subscription) -> String {
     feed_display_name(&subscription.title, &subscription.feed_url)
 }
 
-pub fn manage_page(viewer: Viewer, rows: &[SubscriptionRow], messages: &Messages) -> Html<String> {
+pub fn manage_page(
+    viewer: Viewer,
+    rows: &[SubscriptionRow],
+    messages: &Messages,
+    now: i64,
+) -> Html<String> {
     let notice = messages
         .import_summary
         .map(import_notice)
@@ -39,7 +43,7 @@ pub fn manage_page(viewer: Viewer, rows: &[SubscriptionRow], messages: &Messages
     let subscribe_error = alert(messages.subscribe_error);
     let subscribe_form = subscribe_form(messages.subscribe_url);
     let import_error = alert(messages.import_error);
-    let list = subscription_list(rows);
+    let list = subscription_list(rows, now);
     let body = format!(
         r#"<h1>管理訂閱</h1>{notice}<h2>訂閱</h2>{subscribe_error}{subscribe_form}<h2>OPML</h2>{import_error}{IMPORT_FORM}<p><a href="/subscriptions/export" download="subscriptions.opml">匯出 OPML</a></p><h2>訂閱清單</h2>{LEVEL_HELP}{list}"#
     );
@@ -84,19 +88,19 @@ fn import_notice(summary: ImportSummary) -> String {
     )
 }
 
-fn subscription_list(rows: &[SubscriptionRow]) -> String {
+fn subscription_list(rows: &[SubscriptionRow], now: i64) -> String {
     if rows.is_empty() {
         return "<p>還沒有任何訂閱。</p>".to_owned();
     }
-    let items: String = rows.iter().map(list_item).collect();
+    let items: String = rows.iter().map(|row| list_item(row, now)).collect();
     format!(r#"<ul class="list cells">{items}</ul>"#)
 }
 
-fn list_item(row: &SubscriptionRow) -> String {
+fn list_item(row: &SubscriptionRow, now: i64) -> String {
     let subscription = &row.subscription;
     let feed_id = subscription.feed_id;
     let name = name_cell(row);
-    let state = state_cell(subscription);
+    let state = state_cell(subscription, now);
     let form = level_form(subscription);
     format!(
         r#"<li id="feed-{feed_id}">{name}{state}<a href="/subscriptions/{feed_id}/delete">取消訂閱</a>{form}</li>"#
@@ -113,11 +117,25 @@ fn name_cell(row: &SubscriptionRow) -> String {
     )
 }
 
-fn state_cell(subscription: &Subscription) -> String {
-    let status = status(subscription);
-    let updated = updated_at(subscription.updated_at);
+fn state_cell(subscription: &Subscription, now: i64) -> String {
+    let line = state_line(subscription, now);
     let level = level_line(subscription);
-    format!(r#"<div class="meta"><div>{status} · 最後更新：{updated}</div>{level}</div>"#)
+    format!(r#"<div class="meta"><div>{line}</div>{level}</div>"#)
+}
+
+fn state_line(subscription: &Subscription, now: i64) -> String {
+    let checked = subscription
+        .checked_at
+        .map(|time| format!("{}檢查", relative_time_element(time, now)));
+    let updated = match subscription.last_published_at {
+        Some(time) => Some(format!("{}更新", relative_time_element(time, now))),
+        None => checked.is_some().then(|| "還沒有文章".to_owned()),
+    };
+    [Some(status(subscription)), checked, updated]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 fn level_line(subscription: &Subscription) -> String {
@@ -187,10 +205,6 @@ fn failure(reason: Option<&str>) -> String {
     format!(r#"<span class="error">{text}</span>"#)
 }
 
-fn updated_at(timestamp: Option<i64>) -> String {
-    timestamp.map_or_else(|| NO_TIME.to_owned(), time_element)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -199,6 +213,9 @@ mod tests {
         can_log_out: true,
         is_admin: false,
     };
+    const NOW: i64 = 1_700_000_000;
+    const MINUTE: i64 = 60;
+    const HOUR: i64 = 60 * MINUTE;
 
     fn subscription(feed_id: i64, status: &str, error: Option<&str>) -> Subscription {
         Subscription {
@@ -208,7 +225,8 @@ mod tests {
             site_url: format!("https://site{feed_id}.example/"),
             fetch_status: status.to_owned(),
             fetch_error: error.map(str::to_owned),
-            updated_at: None,
+            checked_at: None,
+            last_published_at: None,
             level: Level::Auto,
             is_less: false,
         }
@@ -222,7 +240,7 @@ mod tests {
     }
 
     fn render(rows: &[SubscriptionRow], messages: &Messages) -> String {
-        let html = manage_page(SIGNED_IN, rows, messages).0;
+        let html = manage_page(SIGNED_IN, rows, messages, NOW).0;
         ui::assert_contract(&html);
         html
     }
@@ -233,19 +251,52 @@ mod tests {
         html
     }
 
-    #[test]
-    fn missing_update_time_is_a_dash() {
-        assert_eq!(updated_at(None), "—");
+    fn checked_row(feed_id: i64, status: &str, error: Option<&str>) -> SubscriptionRow {
+        let mut checked = row(feed_id, status, error);
+        checked.subscription.checked_at = Some(NOW - 27 * MINUTE);
+        checked
     }
 
     #[test]
-    fn list_item_marks_update_time_for_local_conversion() {
-        let mut updated = row(1, "ok", None);
-        updated.subscription.updated_at = Some(1_700_000_000);
+    fn list_item_shows_the_check_time_then_the_last_published_time() {
+        let mut updated = checked_row(1, "ok", None);
+        updated.subscription.last_published_at = Some(NOW - 2 * HOUR);
         let html = render(&[updated], &Messages::default());
-        assert!(html.contains(
-            r#"正常 · 最後更新：<time datetime="2023-11-14T22:13:20Z">2023-11-14 22:13 UTC</time>"#
-        ));
+        let expected = format!(
+            r#"<div class="meta"><div>正常 · {}檢查 · {}更新</div>"#,
+            relative_time_element(NOW - 27 * MINUTE, NOW),
+            relative_time_element(NOW - 2 * HOUR, NOW),
+        );
+        assert!(html.contains(&expected), "{html}");
+    }
+
+    #[test]
+    fn checked_feed_without_articles_says_so() {
+        let html = render(&[checked_row(1, "ok", None)], &Messages::default());
+        assert!(html.contains("檢查 · 還沒有文章</div>"));
+    }
+
+    #[test]
+    fn feed_with_articles_but_no_check_time_still_shows_the_last_published_time() {
+        let mut updated = row(1, "ok", None);
+        updated.subscription.last_published_at = Some(NOW - 2 * HOUR);
+        let html = render(&[updated], &Messages::default());
+        assert!(html.contains(&format!(
+            r#"<div class="meta"><div>正常 · {}更新</div>"#,
+            relative_time_element(NOW - 2 * HOUR, NOW),
+        )));
+    }
+
+    #[test]
+    fn failed_feed_still_shows_both_times() {
+        let mut failed = checked_row(2, "failed", Some("伺服器回應 HTTP 503"));
+        failed.subscription.last_published_at = Some(NOW - 2 * HOUR);
+        let html = render(&[failed], &Messages::default());
+        assert!(html.contains(&format!(
+            r#"<div class="meta"><div><span class="error">失敗：伺服器回應 HTTP 503</span> · {}檢查 · {}更新</div>"#,
+            relative_time_element(NOW - 27 * MINUTE, NOW),
+            relative_time_element(NOW - 2 * HOUR, NOW),
+        )));
     }
 
     #[test]
@@ -256,9 +307,9 @@ mod tests {
             row(3, "pending", None),
         ];
         let html = render(&rows, &Messages::default());
-        assert!(html.contains("正常 · 最後更新：—"));
+        assert!(html.contains(r#"<div class="meta"><div>正常</div>"#));
         assert!(html.contains(r#"<span class="error">失敗：伺服器回應 HTTP 503</span>"#));
-        assert!(html.contains("等待第一次抓取 · 最後更新：—"));
+        assert!(html.contains(r#"<div class="meta"><div>等待第一次抓取</div>"#));
         assert!(html.contains(r#"<a href="/subscriptions/2/delete">取消訂閱</a>"#));
     }
 
@@ -300,7 +351,7 @@ mod tests {
             let html = render(&[leveled_row(2, level, is_less)], &Messages::default());
             assert!(
                 html.contains(&format!(
-                    r#"<div class="meta"><div>正常 · 最後更新：—</div><div>{line}</div></div>"#
+                    r#"<div class="meta"><div>正常</div><div>{line}</div></div>"#
                 )),
                 "{line}"
             );
@@ -326,7 +377,7 @@ mod tests {
         })
         .collect();
         let expected = format!(
-            r#"<div class="meta"><div>正常 · 最後更新：—</div><div>層級：較少</div></div><a href="/subscriptions/2/delete">取消訂閱</a><form method="post" action="/subscriptions/2/level"><fieldset class="group"><legend class="visually-hidden">層級：Title 2</legend>{buttons}</fieldset></form></li>"#
+            r#"<div class="meta"><div>正常</div><div>層級：較少</div></div><a href="/subscriptions/2/delete">取消訂閱</a><form method="post" action="/subscriptions/2/level"><fieldset class="group"><legend class="visually-hidden">層級：Title 2</legend>{buttons}</fieldset></form></li>"#
         );
         assert!(html.contains(&expected), "{html}");
     }

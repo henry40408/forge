@@ -1,7 +1,7 @@
 use crate::feed::{self, FeedError, ParsedEntry, ParsedFeed};
 use crate::net::{Conditional, FEED_LIMIT, FetchError, Fetched, Fetcher};
 use crate::store::articles::{self, NewArticle};
-use crate::store::feeds::{self, FetchedMetadata};
+use crate::store::feeds::{self, FetchResult, FetchedMetadata};
 use rusqlite::{Connection, Transaction};
 use url::Url;
 
@@ -78,12 +78,12 @@ pub fn save_outcome(tx: &Transaction, save: &SaveOutcome<'_>) -> rusqlite::Resul
 fn apply_outcome(tx: &Connection, save: &SaveOutcome<'_>) -> rusqlite::Result<()> {
     match save.outcome {
         FetchOutcome::NotModified => {
-            feeds::set_fetch_result(tx, save.feed_id, OK, None)?;
+            set_result(tx, save, OK, None)?;
             Ok(())
         }
         FetchOutcome::Failed(error) => {
             let reason = error.to_string();
-            feeds::set_fetch_result(tx, save.feed_id, FAILED, Some(&reason))?;
+            set_result(tx, save, FAILED, Some(&reason))?;
             Ok(())
         }
         FetchOutcome::Parsed {
@@ -103,6 +103,20 @@ fn apply_outcome(tx: &Connection, save: &SaveOutcome<'_>) -> rusqlite::Result<()
     }
 }
 
+fn set_result(
+    tx: &Connection,
+    save: &SaveOutcome<'_>,
+    status: &str,
+    error: Option<&str>,
+) -> rusqlite::Result<()> {
+    let result = FetchResult {
+        status,
+        error,
+        checked_at: save.now,
+    };
+    feeds::set_fetch_result(tx, save.feed_id, &result)
+}
+
 fn save_parsed(
     tx: &Connection,
     save: &SaveOutcome<'_>,
@@ -110,12 +124,9 @@ fn save_parsed(
     entries: &[ParsedEntry],
 ) -> rusqlite::Result<()> {
     feeds::update_metadata(tx, save.feed_id, metadata)?;
-    feeds::set_fetch_result(tx, save.feed_id, OK, None)?;
+    set_result(tx, save, OK, None)?;
     feeds::start_counting(tx, save.feed_id, save.now)?;
-    if insert_entries(tx, save.feed_id, entries, save.now)? {
-        feeds::touch_updated_at(tx, save.feed_id, save.now)?;
-    }
-    Ok(())
+    insert_entries(tx, save.feed_id, entries, save.now)
 }
 
 fn insert_entries(
@@ -123,13 +134,12 @@ fn insert_entries(
     feed_id: i64,
     entries: &[ParsedEntry],
     now: i64,
-) -> rusqlite::Result<bool> {
-    let mut inserted = false;
+) -> rusqlite::Result<()> {
     for entry in entries {
         let article = new_article(entry, now);
-        inserted |= articles::insert_new(tx, feed_id, &article)?;
+        articles::insert_new(tx, feed_id, &article)?;
     }
-    Ok(inserted)
+    Ok(())
 }
 
 fn new_article(entry: &ParsedEntry, now: i64) -> NewArticle<'_> {
@@ -221,8 +231,8 @@ mod tests {
         .unwrap()
     }
 
-    fn updated_at(conn: &Connection, id: i64) -> Option<i64> {
-        conn.query_row("SELECT updated_at FROM feeds WHERE id = ?1", [id], |row| {
+    fn checked_at(conn: &Connection, id: i64) -> Option<i64> {
+        conn.query_row("SELECT checked_at FROM feeds WHERE id = ?1", [id], |row| {
             row.get(0)
         })
         .unwrap()
@@ -240,11 +250,11 @@ mod tests {
         assert_eq!(article_count(&conn), 2);
         assert_eq!(feed_state(&conn, id), ("ok".to_owned(), None));
         assert_eq!(feed_title(&conn, id), "Example");
-        assert_eq!(updated_at(&conn, id), Some(NOW));
+        assert_eq!(checked_at(&conn, id), Some(NOW));
     }
 
     #[test]
-    fn not_modified_response_makes_no_writes() {
+    fn not_modified_response_only_moves_the_check_time() {
         let server = TestServer::start(|request| {
             if request.header("If-None-Match") == Some(ETAG) {
                 response("304 Not Modified", &[("ETag", ETAG)], b"")
@@ -261,8 +271,15 @@ mod tests {
         let before = conn.total_changes();
         let second = fetch_feed(&fetcher, &url, &conditional(Some(ETAG)));
         assert_eq!(second, FetchOutcome::NotModified);
-        save(&mut conn, id, &url, &second).unwrap();
-        assert_eq!(conn.total_changes(), before);
+        let later = SaveOutcome {
+            feed_id: id,
+            feed_url: &url,
+            outcome: &second,
+            now: NOW + 60,
+        };
+        commit_save(&mut conn, &later).unwrap();
+        assert_eq!(conn.total_changes(), before + 1);
+        assert_eq!(checked_at(&conn, id), Some(NOW + 60));
     }
 
     #[test]
@@ -283,7 +300,7 @@ mod tests {
             commit_save(&mut conn, &save).unwrap();
         }
         assert_eq!(article_count(&conn), 2);
-        assert_eq!(updated_at(&conn, id), Some(NOW));
+        assert_eq!(checked_at(&conn, id), Some(NOW + 60));
     }
 
     #[test]
@@ -312,10 +329,18 @@ mod tests {
             feed_state(&conn, id),
             ("failed".to_owned(), Some("伺服器回應 HTTP 500".to_owned()))
         );
+        assert_eq!(checked_at(&conn, id), Some(NOW));
         let before = conn.total_changes();
         let again = fetch_feed(&fetcher, &url, &conditional(None));
-        save(&mut conn, id, &url, &again).unwrap();
-        assert_eq!(conn.total_changes(), before);
+        let later = SaveOutcome {
+            feed_id: id,
+            feed_url: &url,
+            outcome: &again,
+            now: NOW + 60,
+        };
+        commit_save(&mut conn, &later).unwrap();
+        assert_eq!(conn.total_changes(), before + 1);
+        assert_eq!(checked_at(&conn, id), Some(NOW + 60));
     }
 
     #[test]
@@ -443,7 +468,8 @@ mod tests {
         assert_eq!(counting_since(&conn, id), Some(NOW));
         let before = conn.total_changes();
         save_at(&mut conn, id, &parsed(RSS_WITH_THIRD), NOW + 2 * DAY);
-        assert_eq!(conn.total_changes(), before);
+        assert_eq!(conn.total_changes(), before + 1);
+        assert_eq!(checked_at(&conn, id), Some(NOW + 2 * DAY));
     }
 
     #[test]

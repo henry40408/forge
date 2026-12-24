@@ -3,7 +3,7 @@ use crate::ingest::{self, FeedToFetch, FetchOutcome, SaveOutcome};
 use crate::net::{Conditional, Fetcher};
 use crate::state::lock_db;
 use crate::store::favicons::{self, DueFavicon, Icon};
-use crate::store::feeds;
+use crate::store::feeds::{self, FetchResult};
 use rusqlite::Connection;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -151,7 +151,7 @@ fn process_group(
         Some(outcome) => save_group(db, group, &outcome, clock),
         None => {
             forge_log::log!("worker: panic while fetching {}", group.url);
-            record_group_internal_error(db, group);
+            record_group_internal_error(db, group, clock);
         }
     }
 }
@@ -191,19 +191,29 @@ fn save_copy<'a>(
     tx.commit()
 }
 
-fn record_group_internal_error(db: &Mutex<Connection>, group: &FetchGroup) {
+fn record_group_internal_error(db: &Mutex<Connection>, group: &FetchGroup, clock: fn() -> i64) {
     for &feed_id in &group.copies {
-        if let Err(error) = record_internal_error(db, feed_id, &group.url) {
+        if let Err(error) = record_internal_error(db, feed_id, &group.url, clock) {
             forge_log::log!("worker: cannot save feed {feed_id}: {error}");
         }
     }
 }
 
-fn record_internal_error(db: &Mutex<Connection>, feed_id: i64, url: &str) -> rusqlite::Result<()> {
+fn record_internal_error(
+    db: &Mutex<Connection>,
+    feed_id: i64,
+    url: &str,
+    clock: fn() -> i64,
+) -> rusqlite::Result<()> {
     let mut conn = lock_db(db);
+    let result = FetchResult {
+        status: FAILED,
+        error: Some(INTERNAL_ERROR),
+        checked_at: clock(),
+    };
     let tx = conn.transaction()?;
     if feeds::matches(&tx, feed_id, url)? {
-        feeds::set_fetch_result(&tx, feed_id, FAILED, Some(INTERNAL_ERROR))?;
+        feeds::set_fetch_result(&tx, feed_id, &result)?;
     }
     tx.commit()
 }
@@ -321,7 +331,7 @@ mod tests {
     #[derive(Debug, PartialEq, Eq)]
     struct Snapshot {
         etag: Option<String>,
-        updated_at: Option<i64>,
+        checked_at: Option<i64>,
         status: String,
         articles: i64,
     }
@@ -468,12 +478,12 @@ mod tests {
     fn snapshot(db: &Db, feed: i64) -> Snapshot {
         lock_db(db)
             .query_row(
-                "SELECT etag, updated_at, fetch_status, (SELECT count(*) FROM articles WHERE feed_id = feeds.id) FROM feeds WHERE id = ?1",
+                "SELECT etag, checked_at, fetch_status, (SELECT count(*) FROM articles WHERE feed_id = feeds.id) FROM feeds WHERE id = ?1",
                 [feed],
                 |row| {
                     Ok(Snapshot {
                         etag: row.get(0)?,
-                        updated_at: row.get(1)?,
+                        checked_at: row.get(1)?,
                         status: row.get(2)?,
                         articles: row.get(3)?,
                     })
@@ -535,6 +545,16 @@ mod tests {
         lock_db(db)
             .query_row(
                 "SELECT count(*) FROM favicons WHERE feed_id = ?1",
+                [feed],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn feed_checked_at(db: &Db, feed: i64) -> Option<i64> {
+        lock_db(db)
+            .query_row(
+                "SELECT checked_at FROM feeds WHERE id = ?1",
                 [feed],
                 |row| row.get(0),
             )
@@ -671,6 +691,7 @@ mod tests {
             status(&db, ids[1]),
             ("failed".to_owned(), Some(INTERNAL_ERROR.to_owned()))
         );
+        assert_eq!(feed_checked_at(&db, ids[1]), Some(START));
         assert!(is_ok(&db, ids[2]));
     }
 
@@ -961,7 +982,7 @@ mod tests {
         let alice_before = snapshot(&db, alice);
         let imported = Snapshot {
             etag: Some(ETAG.to_owned()),
-            updated_at: Some(START),
+            checked_at: Some(START),
             status: "ok".to_owned(),
             articles: 2,
         };
@@ -974,7 +995,7 @@ mod tests {
         assert_eq!(snapshot(&db, alice), alice_before);
         let filled = Snapshot {
             etag: Some(SECOND_ETAG.to_owned()),
-            updated_at: Some(START),
+            checked_at: Some(START),
             status: "ok".to_owned(),
             articles: 3,
         };

@@ -5,7 +5,8 @@ const INSERT_FEED_SQL: &str = "INSERT INTO feeds (user_id, url, title, site_url,
 
 const UPDATE_METADATA_SQL: &str = "UPDATE feeds SET title = CASE WHEN title_from_opml = 1 OR ?2 IS NULL THEN title ELSE ?2 END, site_url = ?3, icon_url = ?4, etag = ?5, last_modified = ?6 WHERE id = ?1 AND (title, site_url, icon_url, etag, last_modified) IS NOT (CASE WHEN title_from_opml = 1 OR ?2 IS NULL THEN title ELSE ?2 END, ?3, ?4, ?5, ?6)";
 
-const SET_FETCH_RESULT_SQL: &str = "UPDATE feeds SET fetch_status = ?2, fetch_error = ?3 WHERE id = ?1 AND (fetch_status, fetch_error) IS NOT (?2, ?3)";
+const SET_FETCH_RESULT_SQL: &str =
+    "UPDATE feeds SET fetch_status = ?2, fetch_error = ?3, checked_at = ?4 WHERE id = ?1";
 
 const START_COUNTING_SQL: &str =
     "UPDATE feeds SET counting_since = ?2 WHERE id = ?1 AND counting_since IS NULL";
@@ -22,6 +23,12 @@ pub struct FeedFields<'a> {
     pub etag: Option<&'a str>,
     pub last_modified: Option<&'a str>,
     pub title_from_opml: bool,
+}
+
+pub struct FetchResult<'a> {
+    pub status: &'a str,
+    pub error: Option<&'a str>,
+    pub checked_at: i64,
 }
 
 pub struct FetchedMetadata<'a> {
@@ -105,24 +112,18 @@ pub fn update_metadata(
 pub fn set_fetch_result(
     conn: &Connection,
     feed_id: i64,
-    status: &str,
-    error: Option<&str>,
-) -> rusqlite::Result<bool> {
-    let changed = conn.execute(SET_FETCH_RESULT_SQL, params![feed_id, status, error])?;
-    Ok(changed > 0)
+    result: &FetchResult,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        SET_FETCH_RESULT_SQL,
+        params![feed_id, result.status, result.error, result.checked_at],
+    )?;
+    Ok(())
 }
 
 pub fn start_counting(conn: &Connection, feed_id: i64, now: i64) -> rusqlite::Result<bool> {
     let changed = conn.execute(START_COUNTING_SQL, params![feed_id, now])?;
     Ok(changed > 0)
-}
-
-pub fn touch_updated_at(conn: &Connection, feed_id: i64, now: i64) -> rusqlite::Result<()> {
-    conn.execute(
-        "UPDATE feeds SET updated_at = ?2 WHERE id = ?1",
-        params![feed_id, now],
-    )?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -225,16 +226,60 @@ mod tests {
         assert_eq!(title_of(&conn, id), "My Name");
     }
 
+    fn result<'a>(status: &'a str, error: Option<&'a str>, checked_at: i64) -> FetchResult<'a> {
+        FetchResult {
+            status,
+            error,
+            checked_at,
+        }
+    }
+
+    fn checked_at_of(conn: &Connection, id: i64) -> Option<i64> {
+        conn.query_row("SELECT checked_at FROM feeds WHERE id = ?1", [id], |row| {
+            row.get(0)
+        })
+        .unwrap()
+    }
+
     #[test]
-    fn set_fetch_result_writes_only_on_change() {
+    fn set_fetch_result_writes_the_check_time_even_when_the_result_is_the_same() {
         let conn = open();
         let user = add_user(&conn, "alice");
         let id = add_feed(&conn, user, URL);
-        assert!(set_fetch_result(&conn, id, "failed", Some("boom")).unwrap());
+        set_fetch_result(&conn, id, &result("failed", Some("boom"), 100)).unwrap();
+        assert_eq!(checked_at_of(&conn, id), Some(100));
         let before = conn.total_changes();
-        assert!(!set_fetch_result(&conn, id, "failed", Some("boom")).unwrap());
-        assert_eq!(conn.total_changes(), before);
-        assert!(set_fetch_result(&conn, id, "failed", Some("other")).unwrap());
+        set_fetch_result(&conn, id, &result("failed", Some("boom"), 200)).unwrap();
+        assert_eq!(conn.total_changes(), before + 1);
+        assert_eq!(checked_at_of(&conn, id), Some(200));
+    }
+
+    fn feed_text(conn: &Connection, id: i64, columns: &str) -> String {
+        let sql = format!("SELECT json_array({columns}) FROM feeds WHERE id = ?1");
+        conn.query_row(&sql, [id], |row| row.get(0)).unwrap()
+    }
+
+    #[test]
+    fn set_fetch_result_changes_only_the_result_of_that_feed() {
+        const RESULT: &str = "fetch_status, fetch_error, checked_at";
+        const REST: &str = "user_id, url, title, site_url, icon_url, etag, last_modified, favicon_checked_at, title_from_opml, counting_since, level";
+        let conn = open();
+        let alice = add_user(&conn, "alice");
+        let bob = add_user(&conn, "bob");
+        let id = add_feed(&conn, alice, URL);
+        let same_url = add_feed(&conn, bob, URL);
+        conn.execute_batch("UPDATE feeds SET icon_url = 'i', etag = 'e', last_modified = 'm', favicon_checked_at = 5, title_from_opml = 1, counting_since = 6, level = 'less'")
+            .unwrap();
+        let before = feed_text(&conn, id, REST);
+        set_fetch_result(&conn, id, &result("failed", Some("boom"), 100)).unwrap();
+        assert_eq!(feed_text(&conn, id, RESULT), r#"["failed","boom",100]"#);
+        set_fetch_result(&conn, id, &result("ok", None, 200)).unwrap();
+        assert_eq!(feed_text(&conn, id, RESULT), r#"["ok",null,200]"#);
+        assert_eq!(feed_text(&conn, id, REST), before);
+        assert_eq!(
+            feed_text(&conn, same_url, RESULT),
+            r#"["pending",null,null]"#
+        );
     }
 
     #[test]
@@ -298,8 +343,8 @@ mod tests {
         let fetched = add_feed(&conn, alice, "https://b.test/feed.xml");
         let failed = add_feed(&conn, alice, "https://c.test/feed.xml");
         let others_pending = add_feed(&conn, bob, "https://d.test/feed.xml");
-        set_fetch_result(&conn, fetched, "ok", None).unwrap();
-        set_fetch_result(&conn, failed, "failed", Some("boom")).unwrap();
+        set_fetch_result(&conn, fetched, &result("ok", None, 0)).unwrap();
+        set_fetch_result(&conn, failed, &result("failed", Some("boom"), 0)).unwrap();
         assert_eq!(
             ids(pending_feeds(&conn).unwrap()),
             vec![pending, others_pending]

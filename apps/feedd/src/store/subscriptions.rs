@@ -5,7 +5,7 @@ use rusqlite::{Connection, named_params, params};
 const DELETE_FEED_SQL: &str = "DELETE FROM feeds WHERE id = ?2 AND user_id = ?1";
 
 const LIST_SQL: &str = concat!(
-    "SELECT f.id, f.url, f.title, f.site_url, f.fetch_status, f.fetch_error, f.updated_at, f.level, ",
+    "SELECT f.id, f.url, f.title, f.site_url, f.fetch_status, f.fetch_error, f.checked_at, (SELECT max(published_at) FROM articles WHERE feed_id = f.id), f.level, ",
     is_less!(),
     " FROM feeds f WHERE f.user_id = :user ORDER BY CASE WHEN trim(f.title) = '' THEN f.url ELSE f.title END"
 );
@@ -20,7 +20,8 @@ pub struct Subscription {
     pub site_url: String,
     pub fetch_status: String,
     pub fetch_error: Option<String>,
-    pub updated_at: Option<i64>,
+    pub checked_at: Option<i64>,
+    pub last_published_at: Option<i64>,
     pub level: Level,
     pub is_less: bool,
 }
@@ -51,9 +52,10 @@ pub fn list_for_user(
             site_url: row.get(3)?,
             fetch_status: row.get(4)?,
             fetch_error: row.get(5)?,
-            updated_at: row.get(6)?,
-            level: row.get(7)?,
-            is_less: row.get(8)?,
+            checked_at: row.get(6)?,
+            last_published_at: row.get(7)?,
+            level: row.get(8)?,
+            is_less: row.get(9)?,
         })
     })?;
     rows.collect()
@@ -124,6 +126,33 @@ mod tests {
         add_feed(&conn, alice, URL);
         assert_eq!(list_for_user(&conn, alice, 0).unwrap().len(), 1);
         assert!(list_for_user(&conn, bob, 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn times_belong_to_that_feed_only_even_when_another_user_has_the_same_url() {
+        let conn = open();
+        let alice = add_user(&conn, "alice");
+        let bob = add_user(&conn, "bob");
+        let feed = add_feed(&conn, alice, URL);
+        let other = add_feed(&conn, bob, URL);
+        let articles = format!(
+            "INSERT INTO articles (feed_id, dedup_key, title, published_at, fetched_at, content) VALUES ({feed}, 'a', 'A', 100, 0, ''), ({feed}, 'b', 'B', 300, 0, ''), ({other}, 'c', 'C', 900, 0, '')"
+        );
+        conn.execute_batch(&articles).unwrap();
+        conn.execute("UPDATE feeds SET checked_at = 700 WHERE id = ?1", [feed])
+            .unwrap();
+        let listed = list_for_user(&conn, alice, 0).unwrap();
+        assert_eq!(listed[0].checked_at, Some(700));
+        assert_eq!(listed[0].last_published_at, Some(300));
+    }
+
+    #[test]
+    fn last_published_is_none_without_articles() {
+        let conn = open();
+        let alice = add_user(&conn, "alice");
+        add_feed(&conn, alice, URL);
+        let listed = list_for_user(&conn, alice, 0).unwrap();
+        assert_eq!(listed[0].last_published_at, None);
     }
 
     #[test]
