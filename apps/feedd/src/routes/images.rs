@@ -76,10 +76,10 @@ async fn image(
 }
 
 fn proxy(state: &AppState, request: &ImageRequest) -> Result<Proxied, Failure> {
-    let source = image_source(state, request)?;
+    let (source, referer) = image_source(state, request)?;
     let bytes = state
         .fetcher
-        .get_image(&source)
+        .get_image(&source, referer.as_deref())
         .map_err(|_| Failure::BadGateway)?;
     let kind = sniff(&bytes)
         .filter(|kind| PROXIED_TYPES.contains(kind))
@@ -87,11 +87,16 @@ fn proxy(state: &AppState, request: &ImageRequest) -> Result<Proxied, Failure> {
     Ok(Proxied { kind, bytes })
 }
 
-fn image_source(state: &AppState, request: &ImageRequest) -> Result<Url, Failure> {
+fn image_source(
+    state: &AppState,
+    request: &ImageRequest,
+) -> Result<(Url, Option<String>), Failure> {
     let article = find_article(state, request)
         .map_err(|_| Failure::Internal)?
         .ok_or(Failure::NotFound)?;
-    nth_image(&article, request.number).ok_or(Failure::NotFound)
+    let base = article_url(&article);
+    let source = nth_image(&article, base.as_ref(), request.number).ok_or(Failure::NotFound)?;
+    Ok((source, base.as_ref().map(origin_referer)))
 }
 
 fn find_article(state: &AppState, request: &ImageRequest) -> rusqlite::Result<Option<Article>> {
@@ -99,13 +104,20 @@ fn find_article(state: &AppState, request: &ImageRequest) -> rusqlite::Result<Op
     articles::find_for_user(&conn, request.user_id, request.article_id)
 }
 
-fn nth_image(article: &Article, number: usize) -> Option<Url> {
-    let base = article
+fn article_url(article: &Article) -> Option<Url> {
+    article
         .summary
         .url
         .as_deref()
-        .and_then(|raw| absolute_http_url(raw, None));
-    let cleaned = sanitize::clean(&article.content, base.as_ref());
+        .and_then(|raw| absolute_http_url(raw, None))
+}
+
+fn origin_referer(url: &Url) -> String {
+    format!("{}/", url.origin().ascii_serialization())
+}
+
+fn nth_image(article: &Article, base: Option<&Url>, number: usize) -> Option<Url> {
+    let cleaned = sanitize::clean(&article.content, base);
     sanitize::scan_images(&cleaned).into_iter().nth(number)
 }
 
@@ -226,13 +238,17 @@ mod tests {
         }
 
         fn add_article(&self, owner: &str, content: &str) -> i64 {
+            self.add_article_with_url(owner, Some(self.article_url.as_str()), content)
+        }
+
+        fn add_article_with_url(&self, owner: &str, url: Option<&str>, content: &str) -> i64 {
             let conn = self.state.lock_db();
             let user = add_user(&conn, owner);
             let feed = add_feed(&conn, user, &format!("https://{owner}.example/feed.xml"));
             let article = NewArticle {
                 dedup_key: "post",
                 title: "Post",
-                url: Some(&self.article_url),
+                url,
                 published_at: 1,
                 fetched_at: 1,
                 content,
@@ -308,16 +324,52 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn upstream_request_has_no_referer_cookie_or_user_headers() {
+    async fn upstream_request_has_only_the_article_origin_as_referer() {
         let server = png_server();
-        let (app, id) = single_image_app(&server);
+        let app = App::new(&server);
+        let id = app.add_article_with_url(
+            "alice",
+            Some("https://user:pw@blog.example:8443/post/1?token=x#y"),
+            &image_tags(&[server.url("/a.png")]),
+        );
         app.get_as("alice", &format!("/images/{id}/0")).await;
         let requests = server.requests();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].path, "/a.png");
-        for name in ["Referer", "Cookie", "Remote-User", "Authorization"] {
+        assert_eq!(
+            requests[0].header("Referer"),
+            Some("https://blog.example:8443/")
+        );
+        for name in ["Cookie", "Remote-User", "Authorization"] {
             assert_eq!(requests[0].header(name), None, "{name}");
         }
+    }
+
+    #[tokio::test]
+    async fn article_without_a_url_sends_no_referer() {
+        let server = png_server();
+        let app = App::new(&server);
+        let id = app.add_article_with_url("alice", None, &image_tags(&[server.url("/a.png")]));
+        let reply = app.get_as("alice", &format!("/images/{id}/0")).await;
+        assert_eq!(reply.status, StatusCode::OK);
+        assert_eq!(server.requests()[0].header("Referer"), None);
+    }
+
+    #[tokio::test]
+    async fn image_refused_without_the_article_origin_is_served_with_it() {
+        let server = TestServer::start(|request| match request.header("Referer") {
+            Some("https://blog.example/") => response("200 OK", &[], PNG),
+            _ => response("403 Forbidden", &[], b""),
+        });
+        let app = App::new(&server);
+        let id = app.add_article_with_url(
+            "alice",
+            Some("https://blog.example/post/1"),
+            &image_tags(&[server.url("/a.png")]),
+        );
+        let reply = app.get_as("alice", &format!("/images/{id}/0")).await;
+        assert_eq!(reply.status, StatusCode::OK);
+        assert_eq!(reply.body, PNG);
     }
 
     #[tokio::test]
@@ -529,7 +581,7 @@ mod tests {
         }
         assert_eq!(server.requests().len(), 3);
         for url in &urls {
-            let error = app.state.fetcher.get_image(url).unwrap_err();
+            let error = app.state.fetcher.get_image(url, None).unwrap_err();
             assert_eq!(error, FetchError::Blocked, "{url}");
         }
     }

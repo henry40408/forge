@@ -106,6 +106,7 @@ struct Request<'a> {
     url: &'a Url,
     conditional: Option<&'a Conditional>,
     accept: Option<&'a str>,
+    referer: Option<&'a str>,
     limit: u64,
     overflow: Overflow,
     timeout: Duration,
@@ -123,6 +124,7 @@ impl Request<'_> {
             ("If-None-Match", etag),
             ("If-Modified-Since", modified),
             ("Accept", self.accept),
+            ("Referer", self.referer),
         ]
         .into_iter()
         .filter_map(|(name, value)| value.map(|value| (name, value)))
@@ -173,6 +175,7 @@ impl Fetcher {
             url,
             conditional: Some(conditional),
             accept: None,
+            referer: None,
             limit,
             overflow: Overflow::Reject,
             timeout: FEED_TIMEOUT,
@@ -184,6 +187,7 @@ impl Fetcher {
             url,
             conditional: None,
             accept: None,
+            referer: None,
             limit,
             overflow: Overflow::Truncate,
             timeout: FEED_TIMEOUT,
@@ -191,11 +195,12 @@ impl Fetcher {
         into_page(fetched)
     }
 
-    pub fn get_image(&self, url: &Url) -> Result<Vec<u8>, FetchError> {
+    pub fn get_image(&self, url: &Url, referer: Option<&str>) -> Result<Vec<u8>, FetchError> {
         let fetched = self.fetch(&Request {
             url,
             conditional: None,
             accept: Some(IMAGE_ACCEPT),
+            referer,
             limit: IMAGE_LIMIT,
             overflow: Overflow::Reject,
             timeout: IMAGE_TIMEOUT,
@@ -729,7 +734,10 @@ mod tests {
     #[test]
     fn image_fetch_sends_accept_and_nothing_identifying() {
         let server = TestServer::start(|_| response("200 OK", &[], b"\x89PNG"));
-        let bytes = server.fetcher().get_image(&server.url("/a.png")).unwrap();
+        let bytes = server
+            .fetcher()
+            .get_image(&server.url("/a.png"), None)
+            .unwrap();
         assert_eq!(bytes, b"\x89PNG");
         let request = &server.requests()[0];
         assert_eq!(request.header("Accept"), Some(IMAGE_ACCEPT));
@@ -740,15 +748,46 @@ mod tests {
     }
 
     #[test]
+    fn image_fetch_sends_the_given_referer_on_every_hop() {
+        let server = two_hop_server();
+        server
+            .fetcher()
+            .get_image(&server.url("/old"), Some("https://blog.example:8443/"))
+            .unwrap();
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        for request in requests {
+            assert_eq!(
+                request.header("Referer"),
+                Some("https://blog.example:8443/")
+            );
+            assert_eq!(request.header("Cookie"), None);
+        }
+    }
+
+    #[test]
+    fn get_prefix_sends_no_referer() {
+        let server = TestServer::start(|_| response("200 OK", &[], b"<html>"));
+        server
+            .fetcher()
+            .get_prefix(&server.url("/"), FEED_LIMIT)
+            .unwrap();
+        assert_eq!(server.requests()[0].header("Referer"), None);
+    }
+
+    #[test]
     fn image_fetch_accepts_five_mebibytes_and_rejects_one_more_byte() {
         let at_limit = sized_server(IMAGE_LIMIT);
         for path in ["/length", "/chunked"] {
-            let bytes = at_limit.fetcher().get_image(&at_limit.url(path)).unwrap();
+            let bytes = at_limit
+                .fetcher()
+                .get_image(&at_limit.url(path), None)
+                .unwrap();
             assert_eq!(bytes.len(), 5_242_880);
         }
         let over_limit = sized_server(IMAGE_LIMIT + 1);
         for path in ["/length", "/chunked"] {
-            let result = over_limit.fetcher().get_image(&over_limit.url(path));
+            let result = over_limit.fetcher().get_image(&over_limit.url(path), None);
             assert_eq!(result, Err(FetchError::TooLarge), "path {path}");
         }
     }
@@ -756,10 +795,10 @@ mod tests {
     #[test]
     fn image_fetch_reports_status_errors_and_blocked_redirects() {
         let missing = TestServer::start(|_| response("404 Not Found", &[], b""));
-        let result = missing.fetcher().get_image(&missing.url("/"));
+        let result = missing.fetcher().get_image(&missing.url("/"), None);
         assert_eq!(result, Err(FetchError::Status(404)));
         let redirecting = TestServer::start(|_| redirect("http://[::1]:9/x.png"));
-        let result = redirecting.fetcher().get_image(&redirecting.url("/"));
+        let result = redirecting.fetcher().get_image(&redirecting.url("/"), None);
         assert_eq!(result, Err(FetchError::Blocked));
     }
 
@@ -771,6 +810,7 @@ mod tests {
             url: &url,
             conditional: None,
             accept: None,
+            referer: None,
             limit: 10,
             overflow: Overflow::Reject,
             timeout: Duration::from_millis(200),
