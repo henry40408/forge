@@ -22,6 +22,7 @@
 3. Implement (Medium)
    - Split the design into tasks.
    - Write shared signatures, markup, and field names into one file before subagents start.
+   - Copy its texts and markup from the approved mockup, and name one owner for every existing test file the change breaks.
    - Low subagents implement and test each task.
    - A large task gets two subagents in parallel: one writes the tests from the design, one writes the code.
    - Split tests that cover several modules among parallel subagents, each in its own worktree.
