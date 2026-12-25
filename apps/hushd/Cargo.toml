@@ -1,0 +1,25 @@
+[package]
+name = "hushd"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+axum = { workspace = true, features = ["http1", "tokio", "query"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "signal", "io-util", "sync"] }
+tower = { workspace = true, features = ["util"] }
+reqwest = { workspace = true, features = ["rustls-no-provider", "http2", "gzip"] }
+rustls = { workspace = true, features = ["aws-lc-rs", "std", "tls12"] }
+tokio-rustls = { workspace = true, features = ["aws-lc-rs", "tls12"] }
+webpki-roots = { workspace = true }
+getrandom = { workspace = true }
+url = { workspace = true }
+rusqlite = { workspace = true }
+auth = { workspace = true }
+db-migrate = { workspace = true }
+ui = { workspace = true }
+forge-log = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+ui = { workspace = true, features = ["contract"] }
