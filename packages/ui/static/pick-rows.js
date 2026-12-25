@@ -5,10 +5,7 @@
   if (!count) {
     return;
   }
-  const rows = [...form.querySelectorAll('input[type="checkbox"][name="id"]')];
-  if (rows.some((row) => row.disabled)) {
-    return;
-  }
+  const rows = [...form.querySelectorAll('.picks input[type="checkbox"]')];
 
   const countText = (picked) =>
     picked === 0 ? count.dataset.none : count.dataset.some.replace("{n}", String(picked));

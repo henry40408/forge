@@ -15,11 +15,13 @@ use axum::http::StatusCode;
 use axum::middleware;
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
+use rusqlite::Connection;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
 
 const PAGE_SIZE: usize = 50;
 const FORM_BODY_LIMIT: usize = 16 * 1024;
+const TICK_PREFIX: &str = "id-";
 
 pub fn router() -> Router<AppState> {
     let changes = Router::new()
@@ -99,7 +101,7 @@ fn state_name(read: bool) -> &'static str {
 }
 
 fn parse_query(input: &SearchInput) -> Result<SearchQuery, query::QueryError> {
-    let offset = query::parse_utc_offset(Some(&input.utc_offset));
+    let offset = query::parse_utc_offset(&input.utc_offset);
     query::parse(&input.q, offset)
 }
 
@@ -136,28 +138,27 @@ fn search_outcome(
         Ok(query) => query,
         Err(error) => return Ok(Outcome::Invalid(error)),
     };
-    let conn = state.lock_db();
-    let found = search::found(&conn, request.user_id, &query)?;
-    let before = request
-        .before
-        .as_ref()
-        .filter(|cursor| found.iter().any(|article| is_older(article, cursor)));
-    let skipped = before.map_or(0, |cursor| {
-        found
-            .iter()
-            .take_while(|article| !is_older(article, cursor))
-            .count()
-    });
+    let results = page_of_results(&state.lock_db(), &query, request)?;
+    Ok(Outcome::Found(Box::new(results)))
+}
+
+fn page_of_results(
+    conn: &Connection,
+    query: &SearchQuery,
+    request: &PageRequest,
+) -> rusqlite::Result<Results> {
+    let found = search::found(conn, request.user_id, query)?;
+    let skipped = page_start(&found, request.before.as_ref());
     let end = found.len().min(skipped + PAGE_SIZE);
     let shown = &found[skipped..end];
     let ids: Vec<i64> = shown.iter().map(|article| article.id).collect();
-    let rows = search::rows(&conn, request.user_id, &ids)?;
-    drop(conn);
+    let rows = search::rows(conn, request.user_id, &ids)?;
     let older = shown
         .last()
         .filter(|_| end < found.len())
         .map(|last| cursor_of(last).to_param());
-    Ok(Outcome::Found(Box::new(Results {
+    let before = request.before.as_ref().filter(|_| skipped > 0);
+    Ok(Results {
         rows,
         terms: Terms {
             title: query.marked_terms(Field::Title),
@@ -172,7 +173,13 @@ fn search_outcome(
         older,
         offers_read: !query.only_read(),
         offers_unread: !query.only_unread(),
-    })))
+    })
+}
+
+fn page_start(found: &[Found], before: Option<&Cursor>) -> usize {
+    before
+        .and_then(|cursor| found.iter().position(|article| is_older(article, cursor)))
+        .unwrap_or(0)
 }
 
 fn is_older(article: &Found, cursor: &Cursor) -> bool {
@@ -194,7 +201,7 @@ struct AllFound {
 }
 
 impl AllFound {
-    fn to_change(&self, conn: &rusqlite::Connection) -> rusqlite::Result<Vec<Found>> {
+    fn to_change(&self, conn: &Connection) -> rusqlite::Result<Vec<Found>> {
         let mut found = search::found(conn, self.user_id, &self.query)?;
         found.retain(|article| article.id <= self.through && article.is_read != self.read);
         Ok(found)
@@ -263,11 +270,14 @@ impl Form {
             .map(|(_, value)| value.clone())
     }
 
+    fn cursor(&self) -> Option<String> {
+        Some(Cursor::parse(&self.get("before")?)?.to_param())
+    }
+
     fn ids(&self) -> Vec<i64> {
         self.0
             .iter()
-            .filter(|(key, _)| key == "id")
-            .filter_map(|(_, value)| value.parse().ok())
+            .filter_map(|(key, _)| key.strip_prefix(TICK_PREFIX)?.parse().ok())
             .collect()
     }
 }
@@ -284,7 +294,13 @@ async fn mark(
         .and_then(|raw| parse_state(&raw))
         .ok_or(StatusCode::BAD_REQUEST)?;
     let Some(through) = form.get("through") else {
-        return mark_picked(state, current.id, &form, read).await;
+        let picked = Picked {
+            user_id: current.id,
+            before: form.cursor().unwrap_or_default(),
+            ids: form.ids(),
+            read,
+        };
+        return mark_picked(state, &input, picked).await;
     };
     let all = AllFound {
         user_id: current.id,
@@ -307,19 +323,24 @@ fn mark_all_found(state: &AppState, all: &AllFound) -> rusqlite::Result<usize> {
     read_marks::mark(&conn, all.user_id, &ids, all.read)
 }
 
+struct Picked {
+    user_id: i64,
+    before: String,
+    ids: Vec<i64>,
+    read: bool,
+}
+
 async fn mark_picked(
     state: AppState,
-    user_id: i64,
-    form: &Form,
-    read: bool,
+    input: &SearchInput,
+    picked: Picked,
 ) -> Result<Redirect, StatusCode> {
-    let input = input_from(|name| form.get(name));
-    let before = form
-        .get("before")
-        .and_then(|raw| Cursor::parse(&raw))
-        .map(|cursor| cursor.to_param())
-        .unwrap_or_default();
-    let ids = form.ids();
+    let Picked {
+        user_id,
+        before,
+        ids,
+        read,
+    } = picked;
     let marked = if ids.is_empty() {
         "none".to_owned()
     } else {

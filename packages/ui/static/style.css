@@ -36,7 +36,7 @@
   --gutter: clamp(1rem, 4vw, 3rem);
   --label-column: minmax(0, 1fr);
   --content-column: minmax(0, 3fr);
-  --aside-column: 20rem;
+  --aside-column: 22rem;
   --fill-track: minmax(0, 1fr);
   --card-columns: repeat(12, minmax(0, 1fr));
   --rule-hair: 1px;

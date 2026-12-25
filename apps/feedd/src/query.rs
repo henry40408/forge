@@ -97,7 +97,6 @@ struct Parser {
     joiner: Option<String>,
     negated: bool,
     previous_excluded: bool,
-    excluded_in_or: bool,
 }
 
 pub fn parse(raw: &str, utc_offset_minutes: i64) -> Result<Query, QueryError> {
@@ -117,8 +116,9 @@ pub fn parse(raw: &str, utc_offset_minutes: i64) -> Result<Query, QueryError> {
     parser.finish()
 }
 
-pub fn parse_utc_offset(raw: Option<&str>) -> i64 {
-    raw.and_then(|value| value.parse().ok())
+pub fn parse_utc_offset(raw: &str) -> i64 {
+    raw.parse()
+        .ok()
         .filter(|minutes| (MIN_UTC_OFFSET..=MAX_UTC_OFFSET).contains(minutes))
         .unwrap_or(0)
 }
@@ -240,20 +240,20 @@ impl Parser {
         let condition = condition(token.field, value, self.utc_offset_minutes)?;
         let excluded = token.minus != self.negated;
         self.negated = false;
-        self.push(resolved(excluded, condition), excluded);
-        Ok(())
+        self.push(resolved(excluded, condition), excluded)
     }
 
-    fn push(&mut self, term: Term, excluded: bool) {
+    fn push(&mut self, term: Term, excluded: bool) -> Result<(), QueryError> {
         let joined_by_or = self.joiner.take().is_some_and(|word| word == "OR");
+        if joined_by_or && (excluded || self.previous_excluded) {
+            return Err(QueryError::ExcludedInOr);
+        }
         match self.groups.last_mut() {
-            Some(group) if joined_by_or => {
-                self.excluded_in_or |= excluded || self.previous_excluded;
-                group.push(term);
-            }
+            Some(group) if joined_by_or => group.push(term),
             _ => self.groups.push(vec![term]),
         }
         self.previous_excluded = excluded;
+        Ok(())
     }
 
     fn finish(self) -> Result<Query, QueryError> {
@@ -262,9 +262,6 @@ impl Parser {
         }
         if let Some(word) = self.joiner {
             return Err(QueryError::LoneOperator(word));
-        }
-        if self.excluded_in_or {
-            return Err(QueryError::ExcludedInOr);
         }
         Ok(Query {
             groups: self.groups,

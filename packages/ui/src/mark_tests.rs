@@ -170,6 +170,6 @@ fn the_contract_accepts_the_search_markup() {
         assert!(CLASSES.contains(&class), "{class}");
     }
     assert_contract(
-        r#"<details open><summary>Syntax</summary></details><form method="post" action="/search/mark"><div class="bar"><input type="checkbox" data-pick-page aria-label="Select this page" hidden><div class="group"><button type="submit" name="as" value="read">Read</button></div><span class="meta" data-pick-count data-none="None" data-some="{n}" aria-live="polite" hidden></span></div><ul class="picks"><li class="muted"><input type="checkbox" name="id" value="1" aria-label="Select: a" checked disabled><a href="/articles/1"><mark>a</mark></a></li></ul></form>"#,
+        r#"<details open><summary>Syntax</summary></details><form method="post" action="/search/mark"><div class="bar"><input type="checkbox" data-pick-page aria-label="Select this page" hidden><div class="group"><button type="submit" name="as" value="read">Read</button></div><span class="meta" data-pick-count data-none="None" data-some="{n}" aria-live="polite" hidden></span></div><ul class="picks"><li class="muted"><input type="checkbox" name="id-1" aria-label="Select: a" checked disabled><a href="/articles/1"><mark>a</mark></a></li></ul></form>"#,
     );
 }

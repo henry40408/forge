@@ -512,7 +512,7 @@ impl ResultsPage<'_> {
         };
         let title = display_title(&row.title, self.lang);
         format!(
-            r#"<li{class}><input type="checkbox" name="id" value="{id}"{state} aria-label="{}{}"><a href="/articles/{id}">{}{marker}</a><span class="meta"><span>{}<span>{}</span></span> · {}</span>{}</li>"#,
+            r#"<li{class}><input type="checkbox" name="id-{id}"{state} aria-label="{}{}"><a href="/articles/{id}">{}{marker}</a><span class="meta"><span>{}<span>{}</span></span> · {}</span>{}</li>"#,
             SELECT_ROW.get(self.lang),
             escape(title),
             self.marked_title(row),

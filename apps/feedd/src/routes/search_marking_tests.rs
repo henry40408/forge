@@ -24,6 +24,10 @@ fn read_ids(app: &App) -> Vec<i64> {
     rows.map(Result::unwrap).collect()
 }
 
+fn tick(id: i64) -> String {
+    format!("id-{id}")
+}
+
 async fn post(app: &App, fields: &[(&str, &str)]) -> Response {
     app.send(post_form("alice", "/search/mark", fields)).await
 }
@@ -97,8 +101,8 @@ fn two_readers() -> (App, i64, i64) {
 async fn every_search_route_needs_a_login() {
     let (app, alice) = reader();
     let feed = site(&app, alice, "Blog");
-    let id = article(&app, feed, "secret", 10).to_string();
-    let fields = [("q", "secret"), ("as", "read"), ("id", id.as_str())];
+    let id = tick(article(&app, feed, "secret", 10));
+    let fields = [("q", "secret"), ("as", "read"), (id.as_str(), "on")];
     for path in [
         "/search?q=secret",
         "/search/confirm?q=secret&through=99&as=read",
@@ -138,11 +142,11 @@ async fn a_cross_origin_post_is_refused_and_changes_nothing() {
     let unread = article(&app, feed, "alpha", 10);
     let read = article(&app, feed, "alpha read", 20);
     set_read(&app, read);
-    let id = unread.to_string();
-    let other = read.to_string();
+    let id = tick(unread);
+    let other = tick(read);
     let cases: [&[(&str, &str)]; 4] = [
-        &[("q", "alpha"), ("as", "read"), ("id", &id)],
-        &[("q", "alpha"), ("as", "unread"), ("id", &other)],
+        &[("q", "alpha"), ("as", "read"), (&id, "on")],
+        &[("q", "alpha"), ("as", "unread"), (&other, "on")],
         &[("q", "alpha"), ("as", "read"), ("through", "999")],
         &[("q", "alpha"), ("as", "unread"), ("through", "999")],
     ];
@@ -164,7 +168,7 @@ async fn a_cross_origin_post_is_refused_and_changes_nothing() {
 }
 
 fn body_of_length(id: i64, length: usize) -> Request<Body> {
-    let mut body = format!("q=alpha&as=read&id={id}&id=");
+    let mut body = format!("q=alpha&as=read&id-{id}=on&id-");
     let zeros = length - body.len() - 1;
     body.push_str(&"0".repeat(zeros));
     body.push('9');
@@ -250,11 +254,11 @@ async fn an_unknown_direction_is_refused_and_changes_nothing() {
     let id = article(&app, feed, "alpha", 10);
     let read = article(&app, feed, "alpha read", 20);
     set_read(&app, read);
-    let id = id.to_string();
-    let other = read.to_string();
+    let id = tick(id);
+    let other = tick(read);
     let cases: [&[(&str, &str)]; 3] = [
-        &[("q", "alpha"), ("id", &id), ("id", &other)],
-        &[("q", "alpha"), ("as", "deleted"), ("id", &id)],
+        &[("q", "alpha"), (&id, "on"), (&other, "on")],
+        &[("q", "alpha"), ("as", "deleted"), (&id, "on")],
         &[("q", "alpha"), ("as", ""), ("through", "99")],
     ];
     for fields in cases {
@@ -271,17 +275,17 @@ async fn ticked_ids_of_another_user_are_ignored_in_both_directions() {
     let theirs = article(&app, bobs, "alpha", 10);
     let theirs_read = article(&app, bobs, "alpha read", 20);
     set_read(&app, theirs_read);
-    let mine_text = mine.to_string();
-    let theirs_text = theirs.to_string();
-    let theirs_read_text = theirs_read.to_string();
+    let mine_text = tick(mine);
+    let theirs_text = tick(theirs);
+    let theirs_read_text = tick(theirs_read);
     let response = post(
         &app,
         &[
             ("q", "alpha"),
             ("as", "read"),
-            ("id", &mine_text),
-            ("id", &theirs_text),
-            ("id", "999999"),
+            (&mine_text, "on"),
+            (&theirs_text, "on"),
+            ("id-999999", "on"),
         ],
     )
     .await;
@@ -292,7 +296,7 @@ async fn ticked_ids_of_another_user_are_ignored_in_both_directions() {
     assert_eq!(read_ids(&app), [mine, theirs_read]);
     let response = post(
         &app,
-        &[("q", "alpha"), ("as", "unread"), ("id", &theirs_read_text)],
+        &[("q", "alpha"), ("as", "unread"), (&theirs_read_text, "on")],
     )
     .await;
     assert_eq!(
@@ -331,8 +335,8 @@ async fn ticked_rows_report_the_number_changed_in_both_directions() {
     let feed = site(&app, alice, "Blog");
     let ids = numbered(&app, feed, 3);
     set_read(&app, ids[0]);
-    let texts: Vec<String> = ids.iter().map(i64::to_string).collect();
-    let ticked: Vec<(&str, &str)> = texts.iter().map(|id| ("id", id.as_str())).collect();
+    let texts: Vec<String> = ids.iter().copied().map(tick).collect();
+    let ticked: Vec<(&str, &str)> = texts.iter().map(|id| (id.as_str(), "on")).collect();
     let cases = [
         ("read", "2", ids.clone(), "已把 2 篇標為已讀。"),
         ("read", "0", ids.clone(), "這些文章原本就是已讀。"),
@@ -371,7 +375,7 @@ async fn posting_without_ticks_says_to_select_first() {
 async fn the_redirect_keeps_the_offset_and_returns_ticks_to_their_page() {
     let (app, alice) = reader();
     let feed = site(&app, alice, "Blog");
-    let id = article(&app, feed, "a & b", 10).to_string();
+    let id = tick(article(&app, feed, "a & b", 10));
     let response = post(
         &app,
         &[
@@ -379,7 +383,7 @@ async fn the_redirect_keeps_the_offset_and_returns_ticks_to_their_page() {
             ("utc_offset", "480"),
             ("before", "50.7"),
             ("as", "read"),
-            ("id", &id),
+            (&id, "on"),
         ],
     )
     .await;
@@ -421,9 +425,9 @@ async fn marking_the_whole_last_page_shows_the_first_page() {
     let shown = row_ids(&last);
     assert_eq!(shown.len(), 30);
     let fields = hidden_fields(form(&last, "/search/mark").expect("bulk form"));
-    let texts: Vec<String> = shown.iter().map(i64::to_string).collect();
+    let texts: Vec<String> = shown.iter().copied().map(tick).collect();
     let mut ticks: Vec<(&str, &str)> = vec![("as", "read")];
-    ticks.extend(texts.iter().map(|id| ("id", id.as_str())));
+    ticks.extend(texts.iter().map(|id| (id.as_str(), "on")));
     let response = submit(&app, &fields, &ticks).await;
     assert_eq!(redirect(&response)["before"], cursor);
     let html = page(&app, &location_uri(&response)).await;
@@ -722,8 +726,8 @@ async fn marked_articles_leave_the_home_page_at_once() {
     article(&app, feed, "kept story", current - 3 * HOUR);
     let home = page(&app, "/").await;
     assert!(home.contains("ticked story") && home.contains("swept story"));
-    let id = ticked.to_string();
-    post(&app, &[("q", "story"), ("as", "read"), ("id", &id)]).await;
+    let id = tick(ticked);
+    post(&app, &[("q", "story"), ("as", "read"), (&id, "on")]).await;
     let home = page(&app, "/").await;
     assert!(!home.contains("ticked story"), "{home}");
     assert!(home.contains("swept story"));

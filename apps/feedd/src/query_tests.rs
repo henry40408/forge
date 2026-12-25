@@ -511,18 +511,17 @@ fn leap_days_are_real_dates() {
 #[test]
 fn a_utc_offset_outside_the_range_or_unreadable_is_utc() {
     for (raw, minutes) in [
-        (None, 0),
-        (Some(""), 0),
-        (Some("abc"), 0),
-        (Some("4.5"), 0),
-        (Some("99999999999999999999"), 0),
-        (Some("0"), 0),
-        (Some("480"), 480),
-        (Some("-300"), -300),
-        (Some("-720"), -720),
-        (Some("840"), 840),
-        (Some("-721"), 0),
-        (Some("841"), 0),
+        ("", 0),
+        ("abc", 0),
+        ("4.5", 0),
+        ("99999999999999999999", 0),
+        ("0", 0),
+        ("480", 480),
+        ("-300", -300),
+        ("-720", -720),
+        ("840", 840),
+        ("-721", 0),
+        ("841", 0),
     ] {
         assert_eq!(parse_utc_offset(raw), minutes, "{raw:?}");
     }

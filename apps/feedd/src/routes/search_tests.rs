@@ -189,19 +189,23 @@ pub(super) fn field(fields: &[(String, String)], name: &str) -> String {
 fn row_boxes(html: &str) -> Vec<&str> {
     tags(html, "input")
         .into_iter()
-        .filter(|tag| attribute(tag, "name").as_deref() == Some("id"))
+        .filter(|tag| attribute(tag, "name").is_some_and(|name| name.starts_with("id-")))
         .collect()
 }
 
 pub(super) fn row_ids(html: &str) -> Vec<i64> {
     row_boxes(html)
         .into_iter()
-        .map(|tag| attribute(tag, "value").unwrap().parse().unwrap())
+        .map(|tag| {
+            attribute(tag, "name").unwrap()["id-".len()..]
+                .parse()
+                .unwrap()
+        })
         .collect()
 }
 
 fn row(html: &str, id: i64) -> &str {
-    let needle = format!(r#"name="id" value="{id}""#);
+    let needle = format!(r#"name="id-{id}""#);
     let piece = html
         .split("<li")
         .find(|piece| piece.contains(&needle))
@@ -578,7 +582,7 @@ async fn the_bar_offers_marking_and_a_page_checkbox_for_the_script() {
     assert!(has_flag(count, "hidden"), "{count}");
     let boxes = row_boxes(&html);
     assert_eq!(boxes.len(), 1);
-    assert_eq!(attribute(boxes[0], "value"), Some(id.to_string()));
+    assert_eq!(attribute(boxes[0], "name"), Some(format!("id-{id}")));
     assert_eq!(
         attribute(boxes[0], "aria-label").as_deref(),
         Some("選取：alpha")
@@ -670,11 +674,9 @@ async fn read_rows_are_muted_and_say_so() {
     set_read(&app, read);
     let html = page(&app, &search("alpha")).await;
     assert!(html.contains(&format!(
-        r#"<li class="muted"><input type="checkbox" name="id" value="{read}""#
+        r#"<li class="muted"><input type="checkbox" name="id-{read}""#
     )));
-    assert!(html.contains(&format!(
-        r#"<li><input type="checkbox" name="id" value="{unread}""#
-    )));
+    assert!(html.contains(&format!(r#"<li><input type="checkbox" name="id-{unread}""#)));
     assert!(row(&html, read).contains(r#"<span class="visually-hidden">（已讀）</span></a>"#));
     assert!(!row(&html, unread).contains("已讀"));
 }
