@@ -1,7 +1,7 @@
 use crate::pages::site::{SitePage, site_page};
 use crate::state::AppState;
 use crate::store::articles::{self, Cursor, FeedArticle, FeedPage};
-use crate::store::sites;
+use crate::store::{filters, sites};
 use auth::CurrentUser;
 use axum::Router;
 use axum::extract::rejection::PathRejection;
@@ -49,12 +49,15 @@ fn load_page(
         limit: PAGE_SIZE as i64 + 1,
     };
     let fetched = articles::list_for_feed(&conn, &request).map_err(internal)?;
-    drop(conn);
     let (articles, older) = split_page(fetched);
+    let ids: Vec<i64> = articles.iter().map(|article| article.id).collect();
+    let filtered = filters::by_article(&conn, user_id, &ids).map_err(internal)?;
+    drop(conn);
     Ok(Some(SitePage {
         site,
         articles,
         older,
+        filtered,
     }))
 }
 

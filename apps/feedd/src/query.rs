@@ -343,6 +343,23 @@ impl Query {
         self.groups.is_empty()
     }
 
+    pub fn is_rule(&self) -> bool {
+        !self.is_empty()
+            && self
+                .terms()
+                .all(|term| matches!(term.condition, Condition::Text { .. }))
+    }
+
+    pub fn depends_on_site(&self, before: &str, after: &str) -> bool {
+        self.terms().any(|term| match &term.condition {
+            Condition::Text {
+                field: None | Some(Field::Site),
+                value,
+            } => before.contains(value.as_str()) != after.contains(value.as_str()),
+            _ => false,
+        })
+    }
+
     pub fn matches(&self, candidate: &Candidate) -> bool {
         !self.is_empty()
             && self

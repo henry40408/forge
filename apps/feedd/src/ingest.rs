@@ -1,7 +1,9 @@
 use crate::feed::{self, FeedError, ParsedEntry, ParsedFeed};
 use crate::net::{Conditional, FEED_LIMIT, FetchError, Fetched, Fetcher};
 use crate::store::articles::{self, NewArticle};
+use crate::store::candidates;
 use crate::store::feeds::{self, FetchResult, FetchedMetadata};
+use crate::store::filters;
 use rusqlite::{Connection, Transaction};
 use url::Url;
 
@@ -123,10 +125,35 @@ fn save_parsed(
     metadata: &FetchedMetadata,
     entries: &[ParsedEntry],
 ) -> rusqlite::Result<()> {
-    feeds::update_metadata(tx, save.feed_id, metadata)?;
+    update_metadata_and_matches(tx, save.feed_id, metadata)?;
     set_result(tx, save, OK, None)?;
     feeds::start_counting(tx, save.feed_id, save.now)?;
-    insert_entries(tx, save.feed_id, entries, save.now)
+    save_entries(tx, save.feed_id, entries, save.now)
+}
+
+fn update_metadata_and_matches(
+    tx: &Connection,
+    feed_id: i64,
+    metadata: &FetchedMetadata,
+) -> rusqlite::Result<()> {
+    let name_before = candidates::folded_site_name(tx, feed_id)?;
+    if feeds::update_metadata(tx, feed_id, metadata)? {
+        filters::match_renamed(tx, feed_id, &name_before)?;
+    }
+    Ok(())
+}
+
+fn save_entries(
+    tx: &Connection,
+    feed_id: i64,
+    entries: &[ParsedEntry],
+    now: i64,
+) -> rusqlite::Result<()> {
+    let newest_before = articles::newest_id(tx)?;
+    if insert_entries(tx, feed_id, entries, now)? {
+        filters::match_new(tx, feed_id, newest_before)?;
+    }
+    Ok(())
 }
 
 fn insert_entries(
@@ -134,12 +161,13 @@ fn insert_entries(
     feed_id: i64,
     entries: &[ParsedEntry],
     now: i64,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<bool> {
+    let mut inserted = false;
     for entry in entries {
         let article = new_article(entry, now);
-        articles::insert_new(tx, feed_id, &article)?;
+        inserted |= articles::insert_new(tx, feed_id, &article)?;
     }
-    Ok(())
+    Ok(inserted)
 }
 
 fn new_article(entry: &ParsedEntry, now: i64) -> NewArticle<'_> {

@@ -7,6 +7,7 @@ use rusqlite::types::Value;
 const BEFORE_SEARCH: usize = 10;
 const BEFORE_FULL_TEXT: usize = 11;
 const BEFORE_HOME_INDEX: usize = 12;
+const BEFORE_FILTERS: usize = 13;
 
 const SETUP: &[&str] = &[
     "INSERT INTO users (id, username) VALUES (1, 'alice')",
@@ -259,9 +260,35 @@ fn full_texts_are_deleted_with_their_article_feed_or_user() {
 fn the_home_index_migration_takes_version_twelve_to_thirteen_and_keeps_every_row() {
     let before = upgraded();
     let mut after = upgraded();
-    db_migrate::migrate(&mut after, MIGRATIONS).unwrap();
+    db_migrate::migrate(&mut after, &MIGRATIONS[..BEFORE_FILTERS]).unwrap();
     assert_eq!(version(&after), 13);
     for table in KEPT_TABLES {
         assert_eq!(rows(&after, table), rows(&before, table), "{table}");
     }
+}
+
+fn version_thirteen() -> Connection {
+    let mut conn = upgraded();
+    conn.execute_batch(
+        "INSERT INTO full_texts (article_id, content, fetched_at) VALUES (1, 'one', 1)",
+    )
+    .unwrap();
+    db_migrate::migrate(&mut conn, &MIGRATIONS[..BEFORE_FILTERS]).unwrap();
+    conn
+}
+
+#[test]
+fn the_filter_rule_migration_takes_version_thirteen_to_fourteen_and_keeps_every_row() {
+    let before = version_thirteen();
+    let mut after = version_thirteen();
+    db_migrate::migrate(&mut after, MIGRATIONS).unwrap();
+    assert_eq!(version(&before), 13);
+    assert_eq!(version(&after), 14);
+    for table in KEPT_TABLES.into_iter().chain(["full_texts"]) {
+        let kept = rows(&before, table);
+        assert!(!kept.is_empty(), "{table}");
+        assert_eq!(rows(&after, table), kept, "{table}");
+    }
+    assert_eq!(number(&after, "SELECT count(*) FROM filter_rules"), 0);
+    assert_eq!(number(&after, "SELECT count(*) FROM filtered_articles"), 0);
 }

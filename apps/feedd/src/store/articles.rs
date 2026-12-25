@@ -9,6 +9,8 @@ const FIND_SQL: &str = "SELECT a.id, a.feed_id, f.title, f.url, a.title, a.url, 
 
 const INSERT_ARTICLE_SQL: &str = "INSERT INTO articles (feed_id, dedup_key, title, url, published_at, fetched_at, content) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT (feed_id, dedup_key) DO NOTHING";
 
+const NEWEST_ID_SQL: &str = "SELECT coalesce(max(id), 0) FROM articles";
+
 pub struct NewArticle<'a> {
     pub dedup_key: &'a str,
     pub title: &'a str,
@@ -84,6 +86,10 @@ pub fn insert_new(conn: &Connection, feed_id: i64, article: &NewArticle) -> rusq
     }
     texts::insert(conn, conn.last_insert_rowid(), article.content)?;
     Ok(true)
+}
+
+pub fn newest_id(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.query_row(NEWEST_ID_SQL, [], |row| row.get(0))
 }
 
 pub fn list_for_feed(conn: &Connection, page: &FeedPage) -> rusqlite::Result<Vec<FeedArticle>> {

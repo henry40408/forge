@@ -1,4 +1,4 @@
-use super::{articles, texts};
+use super::{articles, filters, texts};
 use crate::excerpt::searchable_text;
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -45,6 +45,7 @@ pub fn save(conn: &mut Connection, new: &NewFullText) -> rusqlite::Result<bool> 
         params![new.article_id, new.content, new.fetched_at],
     )?;
     texts::replace(&tx, new.article_id, new.text)?;
+    filters::match_article(&tx, new.article_id)?;
     tx.commit()?;
     Ok(true)
 }
@@ -56,6 +57,7 @@ pub fn delete(conn: &mut Connection, user_id: i64, article_id: i64) -> rusqlite:
     };
     tx.execute(DELETE_SQL, [article_id])?;
     texts::replace(&tx, article_id, &searchable_text(&article.content))?;
+    filters::match_article(&tx, article_id)?;
     tx.commit()?;
     Ok(true)
 }

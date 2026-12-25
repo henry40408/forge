@@ -826,3 +826,72 @@ fn every_error_has_its_message_in_both_languages() {
         assert_eq!(error.message(Lang::En), en, "{raw}");
     }
 }
+
+#[test]
+fn text_conditions_can_be_a_rule_also_when_excluded_or_joined_by_or() {
+    for raw in [
+        "beta",
+        "title:beta",
+        "site:grafana content:alerts",
+        "-site:grafana",
+        "-beta -title:nightly",
+        "NOT beta",
+        "beta OR nightly",
+        "title:\"is is:read\"",
+        "\"date:2026-12-01\"",
+    ] {
+        assert!(parsed(raw).is_rule(), "{raw:?}");
+    }
+}
+
+#[test]
+fn an_empty_query_or_one_with_a_date_or_state_cannot_be_a_rule() {
+    for raw in [
+        "",
+        "   ",
+        "date:2026-12-01",
+        "-date:<2026-12-01",
+        "NOT date:>2026-12-01",
+        "is:read",
+        "is:unread",
+        "-is:read",
+        "beta is:unread",
+        "beta OR is:read",
+        "beta OR date:2026-12-01",
+    ] {
+        assert!(!parsed(raw).is_rule(), "{raw:?}");
+    }
+}
+
+#[test]
+fn a_rename_matters_to_a_term_that_only_one_of_the_names_contains() {
+    for raw in [
+        "site:alpha",
+        "site:BETA",
+        "alpha",
+        "-site:alpha",
+        "-beta",
+        "title:x site:alpha",
+        "content:x OR site:beta",
+    ] {
+        let query = parsed(raw);
+        assert!(query.depends_on_site("alpha news", "beta news"), "{raw:?}");
+        assert!(query.depends_on_site("beta news", "alpha news"), "{raw:?}");
+    }
+}
+
+#[test]
+fn a_rename_does_not_matter_to_terms_that_answer_the_same_for_both_names() {
+    for raw in [
+        "site:news",
+        "-news",
+        "site:gamma",
+        "gamma",
+        "title:alpha",
+        "content:beta",
+        "-title:alpha content:beta",
+    ] {
+        let query = parsed(raw);
+        assert!(!query.depends_on_site("alpha news", "beta news"), "{raw:?}");
+    }
+}
