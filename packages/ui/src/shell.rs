@@ -8,6 +8,10 @@ const NAV_LABEL: Text = Text {
     en: "Main",
     zh: "主要",
 };
+const MENU_LABEL: Text = Text {
+    en: "Menu",
+    zh: "選單",
+};
 
 pub struct Header<'a> {
     pub lang: Lang,
@@ -75,8 +79,9 @@ pub fn header(header: &Header) -> String {
         .collect();
     let logout = header.logout;
     let label = NAV_LABEL.get(header.lang);
+    let menu = MENU_LABEL.get(header.lang);
     format!(
-        r#"<header><a href="/">{app}</a><nav aria-label="{label}">{links}{logout}</nav></header>"#
+        r#"<header><a href="/">{app}</a><button type="button" popovertarget="site-menu">{menu}</button><nav id="site-menu" aria-label="{label}" popover>{links}{logout}</nav></header>"#
     )
 }
 
@@ -204,7 +209,7 @@ mod tests {
     fn header_names_the_app_in_a_link_home_and_links_in_a_labelled_nav() {
         let html = header_with("/", "");
         assert!(html.starts_with(r#"<header><a href="/">feedd</a>"#));
-        assert!(html.contains(r#"<nav aria-label="主要">"#));
+        assert!(html.contains(r#"<nav id="site-menu" aria-label="主要" popover>"#));
         assert!(html.contains(r#"<a href="/subscriptions">管理訂閱</a>"#));
         assert!(html.ends_with("</nav></header>"));
     }
@@ -338,6 +343,26 @@ mod tests {
             current: "",
             logout: "",
         });
-        assert!(html.contains(r#"<nav aria-label="Main">"#));
+        assert!(html.contains(r#"<nav id="site-menu" aria-label="Main" popover>"#));
+    }
+
+    #[test]
+    fn header_puts_the_menu_button_between_the_app_name_and_the_popover_nav() {
+        for (lang, button, label) in [(Lang::En, "Menu", "Main"), (Lang::ZhHant, "選單", "主要")]
+        {
+            let html = header(&Header {
+                lang,
+                app: "feedd",
+                links: LINKS,
+                current: "/subscriptions",
+                logout: r#"<form method="post" action="/logout"></form>"#,
+            });
+            assert_eq!(
+                html,
+                format!(
+                    r#"<header><a href="/">feedd</a><button type="button" popovertarget="site-menu">{button}</button><nav id="site-menu" aria-label="{label}" popover><a href="/">首頁</a><a href="/subscriptions" aria-current="page">管理訂閱</a><form method="post" action="/logout"></form></nav></header>"#
+                )
+            );
+        }
     }
 }

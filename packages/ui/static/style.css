@@ -88,9 +88,10 @@ body {
 body > header {
   display: flex;
   flex-wrap: wrap;
-  align-items: baseline;
+  align-items: center;
+  justify-content: space-between;
   gap: var(--space-2) var(--space-6);
-  padding: var(--space-3) max(var(--gutter), (100% - var(--page)) / 2 + var(--gutter));
+  padding: 0 max(var(--gutter), (100% - var(--page)) / 2 + var(--gutter));
   border-bottom: var(--rule-strong) solid var(--color-text);
 }
 
@@ -100,7 +101,6 @@ body > header > a {
 }
 
 body > header > nav {
-  display: flex;
   flex: 1 1 auto;
   flex-wrap: wrap;
   align-items: baseline;
@@ -114,6 +114,7 @@ body > header > nav a {
 }
 
 body > header > a:hover,
+body > header > button[popovertarget]:hover,
 body > header > nav a:hover,
 body > header > nav a[aria-current="page"] {
   text-decoration: underline;
@@ -137,6 +138,73 @@ body > header > nav button:hover {
   color: var(--color-text);
   text-decoration: underline;
   text-decoration-thickness: var(--rule-strong);
+}
+
+body > header > button[popovertarget] {
+  min-height: var(--control-height);
+  margin: 0 calc(-1 * var(--space-2));
+  padding: 0 var(--space-2);
+  font-weight: var(--weight-bold);
+  text-decoration: none;
+  white-space: nowrap;
+  outline-offset: calc(-1 * var(--focus-width));
+}
+
+body > header > nav[popover] {
+  width: auto;
+  max-height: none;
+  margin: 0;
+  overflow: visible;
+  font-size: var(--text-base);
+}
+
+body > header > nav[popover]:not(:popover-open) {
+  display: none;
+}
+
+body > header > nav[popover]:popover-open {
+  display: block;
+  position: absolute;
+  inset: calc(var(--bar) + var(--control-height)) 0 auto 0;
+  justify-self: stretch;
+  padding: 0 var(--gutter);
+  border-width: var(--rule-strong) 0;
+}
+
+body > header > nav:popover-open :is(a, button) {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-height: var(--control-height);
+}
+
+body > header > nav:popover-open > form {
+  max-width: none;
+  margin: 0;
+}
+
+body > header > nav:popover-open > * + * {
+  border-top: var(--rule-hair) solid var(--color-rule);
+}
+
+@media (min-width: 48rem) {
+  body > header {
+    align-items: baseline;
+    padding-top: var(--space-3);
+    padding-bottom: var(--space-3);
+  }
+
+  body > header > button[popovertarget] {
+    display: none;
+  }
+
+  body > header > nav[popover]:not(:popover-open) {
+    display: flex;
+    position: static;
+    align-self: auto;
+    padding: 0;
+    border: 0;
+  }
 }
 
 main {

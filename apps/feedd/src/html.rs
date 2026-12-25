@@ -99,7 +99,7 @@ mod tests {
     fn header_names_the_app_and_links_home_search_and_subscriptions() {
         let html = checked_page("", false);
         assert!(html.contains(
-            r#"<header><a href="/">feedd</a><nav aria-label="主要"><a href="/">首頁</a><a href="/search">搜尋</a><a href="/subscriptions">管理訂閱</a></nav></header>"#
+            r#"<header><a href="/">feedd</a><button type="button" popovertarget="site-menu">選單</button><nav id="site-menu" aria-label="主要" popover><a href="/">首頁</a><a href="/search">搜尋</a><a href="/subscriptions">管理訂閱</a></nav></header>"#
         ));
     }
 

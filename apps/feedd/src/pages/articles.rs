@@ -234,7 +234,7 @@ mod tests {
         };
         let html = render(&detail);
         assert_eq!(
-            html.matches(r#"<button type="button" popovertarget="#)
+            html.matches(r#"<button type="button" popovertarget="note-"#)
                 .count(),
             3
         );
