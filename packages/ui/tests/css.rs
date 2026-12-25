@@ -689,12 +689,26 @@ fn the_first_six_cards_are_larger_under_a_strong_rule() {
 
 #[test]
 fn only_a_muted_card_has_a_regular_weight_title() {
-    assert_declared(
-        ".cards > .muted h2",
-        None,
-        &[("font-weight", "var(--weight-regular)")],
-    );
-    assert!(values_of(CARD_TITLE, "font-weight").is_empty());
+    let weighted: Vec<Rule> = rules()
+        .into_iter()
+        .filter(|rule| {
+            rule.selectors
+                .iter()
+                .any(|s| s.starts_with(".cards") && s.contains("h2"))
+        })
+        .filter(|rule| {
+            rule.declarations
+                .iter()
+                .any(|declaration| declaration.property == "font-weight")
+        })
+        .collect();
+    assert_eq!(weighted.len(), 1);
+    assert!(only_selects(&weighted[0], ".cards > .muted h2"));
+    assert!(declares(
+        &weighted[0],
+        "font-weight",
+        "var(--weight-regular)"
+    ));
 }
 
 #[test]
