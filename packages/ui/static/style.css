@@ -649,6 +649,14 @@ input::file-selector-button:hover {
   color: var(--color-text);
 }
 
+button:disabled,
+button:disabled:hover {
+  border-color: var(--color-rule);
+  background: var(--color-bg);
+  color: var(--color-muted);
+  cursor: not-allowed;
+}
+
 .group {
   display: flex;
   flex-wrap: wrap;
