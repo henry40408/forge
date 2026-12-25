@@ -4,7 +4,26 @@ const MONTHS: [&str; 12] = [
     "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
 ];
 
+const CHINESE_MONTHS: [&str; 12] = [
+    "一月",
+    "二月",
+    "三月",
+    "四月",
+    "五月",
+    "六月",
+    "七月",
+    "八月",
+    "九月",
+    "十月",
+    "十一月",
+    "十二月",
+];
+
 const WEEKDAYS: [&str; 7] = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
+
+const CHINESE_WEEK_PREFIXES: [&str; 3] = ["週", "周", "星期"];
+
+const CHINESE_WEEKDAYS: [&str; 8] = ["一", "二", "三", "四", "五", "六", "日", "天"];
 
 const ZONE_ABBREVIATIONS: [(&str, i64); 12] = [
     ("UT", 0),
@@ -143,6 +162,17 @@ fn full_year(token: &str) -> Option<i64> {
 }
 
 fn month_number(token: &str) -> Option<i64> {
+    english_month_number(token).or_else(|| chinese_month_number(token))
+}
+
+fn chinese_month_number(token: &str) -> Option<i64> {
+    CHINESE_MONTHS
+        .iter()
+        .position(|month| *month == token)
+        .map(|index| index as i64 + 1)
+}
+
+fn english_month_number(token: &str) -> Option<i64> {
     if !is_alphabetic_word(token) {
         return None;
     }
@@ -161,6 +191,17 @@ fn number(token: &str) -> Option<i64> {
 }
 
 fn is_weekday_name(word: &str) -> bool {
+    is_english_weekday(word) || is_chinese_weekday(word)
+}
+
+fn is_chinese_weekday(word: &str) -> bool {
+    CHINESE_WEEK_PREFIXES
+        .iter()
+        .filter_map(|prefix| word.strip_prefix(prefix))
+        .any(|day| CHINESE_WEEKDAYS.contains(&day))
+}
+
+fn is_english_weekday(word: &str) -> bool {
     is_alphabetic_word(word)
         && word
             .get(..3)
@@ -265,6 +306,51 @@ mod tests {
     }
 
     #[test]
+    fn every_chinese_month_is_read() {
+        let cases = [
+            ("一月", 1767271980),
+            ("二月", 1769950380),
+            ("三月", 1772369580),
+            ("四月", 1775047980),
+            ("五月", 1777639980),
+            ("六月", 1780318380),
+            ("七月", 1782910380),
+            ("八月", 1785588780),
+            ("九月", 1788267180),
+            ("十月", 1790859180),
+            ("十一月", 1793537580),
+            ("十二月", 1796129580),
+        ];
+        for (month, expected) in cases {
+            let raw = format!("週二, 1 {month} 2026 12:53:00 +0000");
+            assert_eq!(parse_date(&raw), Some(expected), "{raw}");
+        }
+    }
+
+    #[test]
+    fn every_chinese_weekday_is_skipped() {
+        for prefix in ["週", "周", "星期"] {
+            for day in ["一", "二", "三", "四", "五", "六", "日", "天"] {
+                let raw = format!("{prefix}{day}, 1 九月 2026 12:53:00 +0000");
+                assert_eq!(parse_date(&raw), Some(1788267180), "{raw}");
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_chinese_names_are_rejected() {
+        for raw in [
+            "週八, 1 九月 2026 12:53:00 +0000",
+            "週, 1 九月 2026 12:53:00 +0000",
+            "週二, 1 十三月 2026 12:53:00 +0000",
+            "週二, 1 月 2026 12:53:00 +0000",
+            "週二, 31 九月 2026 12:53:00 +0000",
+        ] {
+            assert_eq!(parse_date(raw), None, "{raw}");
+        }
+    }
+
+    #[test]
     fn rejects_impossible_dates_and_garbage() {
         assert_eq!(parse_date(""), None);
         assert_eq!(parse_date("30 Feb 2022 10:00:00 +0000"), None);
@@ -277,6 +363,7 @@ mod tests {
         let mut seeds: Vec<&str> = FEED_RS_VECTORS.iter().map(|(raw, _)| *raw).collect();
         seeds.extend([
             "二, 16 十一月 2022",
+            "週二, 1 九月 2026 12:53:00 +0000",
             "Tue, 1é Nov 2022 10:00:00 +0000",
             "2022-1€-01",
         ]);
