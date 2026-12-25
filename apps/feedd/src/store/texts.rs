@@ -5,10 +5,17 @@ const BATCH_SIZE: i64 = 200;
 
 const INSERT_SQL: &str = "INSERT INTO article_texts (article_id, text) VALUES (?1, ?2)";
 
+const REPLACE_SQL: &str = "INSERT INTO article_texts (article_id, text) VALUES (?1, ?2) ON CONFLICT (article_id) DO UPDATE SET text = excluded.text";
+
 const MISSING_SQL: &str = "SELECT a.id, a.content FROM articles a LEFT JOIN article_texts t ON t.article_id = a.id WHERE t.article_id IS NULL LIMIT ?1";
 
 pub fn insert(conn: &Connection, article_id: i64, content: &str) -> rusqlite::Result<()> {
     conn.execute(INSERT_SQL, params![article_id, searchable_text(content)])?;
+    Ok(())
+}
+
+pub fn replace(conn: &Connection, article_id: i64, text: &str) -> rusqlite::Result<()> {
+    conn.execute(REPLACE_SQL, params![article_id, text])?;
     Ok(())
 }
 

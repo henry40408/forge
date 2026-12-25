@@ -1,3 +1,4 @@
+use crate::full_text::FullTextError;
 use crate::html::{self, feed_display_name, site_icon};
 use crate::store::articles::ArticleSummary;
 use auth::Viewer;
@@ -21,6 +22,18 @@ const READ_ORIGINAL: Text = Text {
     en: "Read the original",
     zh: "閱讀原文",
 };
+const GET_FULL_TEXT: Text = Text {
+    en: "Get the full text",
+    zh: "抓取全文",
+};
+const FULL_TEXT_NOTE: Text = Text {
+    en: "Full text taken from the original page. It may be incomplete.",
+    zh: "這是從原網頁抓取的全文，可能不完整。",
+};
+const SHOW_FEED_VERSION: Text = Text {
+    en: "Show the feed version",
+    zh: "改回 feed 的內容",
+};
 
 pub struct Row {
     pub summary: ArticleSummary,
@@ -34,19 +47,27 @@ pub struct ItemView<'a> {
     pub is_read: bool,
 }
 
+pub enum FullTextState {
+    Unavailable,
+    Offered { error: Option<FullTextError> },
+    Shown,
+}
+
 pub struct Detail {
     pub row: Row,
     pub body: String,
     pub original_url: Option<Url>,
+    pub full_text: FullTextState,
 }
 
 pub fn article_page(viewer: Viewer, detail: &Detail) -> Html<String> {
     let title = display_title(&detail.row.summary.title, viewer.lang);
     let body = format!(
-        r#"<article data-remember-position><h1>{}</h1><p class="meta">{}</p>{}{}</article>"#,
+        r#"<article data-remember-position><h1>{}</h1><p class="meta">{}</p>{}{}{}</article>"#,
         escape(title),
         article_meta(&detail.row),
         detail.body,
+        full_text_controls(detail, viewer.lang),
         original_link(detail.original_url.as_ref(), viewer.lang),
     );
     html::page(title, "", viewer, &body)
@@ -102,6 +123,50 @@ fn original_link(url: Option<&Url>, lang: Lang) -> String {
     .unwrap_or_default()
 }
 
+fn full_text_controls(detail: &Detail, lang: Lang) -> String {
+    let id = detail.row.summary.id;
+    match &detail.full_text {
+        FullTextState::Unavailable => String::new(),
+        FullTextState::Offered { error } => format!(
+            "{}{}",
+            error
+                .as_ref()
+                .map(|error| full_text_alert(error, lang))
+                .unwrap_or_default(),
+            post_button(
+                &format!("/articles/{id}/full-text"),
+                GET_FULL_TEXT.get(lang)
+            ),
+        ),
+        FullTextState::Shown => format!(
+            r#"<p class="meta">{}</p>{}"#,
+            FULL_TEXT_NOTE.get(lang),
+            post_button(
+                &format!("/articles/{id}/full-text/delete"),
+                SHOW_FEED_VERSION.get(lang)
+            ),
+        ),
+    }
+}
+
+fn full_text_alert(error: &FullTextError, lang: Lang) -> String {
+    let reason = error.message(lang);
+    let sentence = match lang {
+        Lang::En => format!("Could not get the full text: {reason}"),
+        Lang::ZhHant => format!("抓不到全文：{reason}"),
+    };
+    format!(
+        r#"<p role="alert" id="full-text">{}</p>"#,
+        escape(&sentence)
+    )
+}
+
+fn post_button(action: &str, label: &str) -> String {
+    format!(
+        r#"<form method="post" action="{action}"><button type="submit">{label}</button></form>"#
+    )
+}
+
 pub fn display_title(title: &str, lang: Lang) -> &str {
     if title.trim().is_empty() {
         return EMPTY_TITLE.get(lang);
@@ -119,7 +184,17 @@ mod tests {
         is_admin: false,
         lang: Lang::ZhHant,
     };
-    use crate::sanitize::sanitize_article;
+    use crate::sanitize::{ArticleHtml, sanitize_article};
+
+    fn sanitized(html: &str, base: Option<&Url>, article_id: i64, lang: Lang) -> String {
+        sanitize_article(&ArticleHtml {
+            html,
+            base,
+            article_id,
+            full_text_at: None,
+            lang,
+        })
+    }
 
     fn summary(title: &str, url: Option<&str>) -> ArticleSummary {
         ArticleSummary {
@@ -191,6 +266,7 @@ mod tests {
             row: row("a"),
             body: String::new(),
             original_url: None,
+            full_text: FullTextState::Unavailable,
         };
         let html = render(&detail);
         assert!(html.contains(
@@ -204,6 +280,7 @@ mod tests {
             row: row("a"),
             body: String::new(),
             original_url: None,
+            full_text: FullTextState::Unavailable,
         };
         assert!(!render(&detail).contains("aria-current"));
     }
@@ -214,6 +291,7 @@ mod tests {
             row: row("a"),
             body: "<p>b</p>".into(),
             original_url: None,
+            full_text: FullTextState::Unavailable,
         };
         let html = render(&detail);
         assert!(html.contains("<p>b</p>"));
@@ -229,8 +307,9 @@ mod tests {
         let base = Url::parse("https://example.com/post").unwrap();
         let detail = Detail {
             row: row("a"),
-            body: sanitize_article(FOOTNOTED_BODY, Some(&base), 7, Lang::ZhHant),
+            body: sanitized(FOOTNOTED_BODY, Some(&base), 7, Lang::ZhHant),
             original_url: Some(base),
+            full_text: FullTextState::Unavailable,
         };
         let html = render(&detail);
         assert_eq!(
@@ -249,13 +328,14 @@ mod tests {
     fn article_page_asks_to_remember_the_reading_position_once() {
         let detail = Detail {
             row: row("a"),
-            body: sanitize_article(
+            body: sanitized(
                 "<article data-remember-position><p>b</p></article>",
                 None,
                 7,
                 Lang::ZhHant,
             ),
             original_url: None,
+            full_text: FullTextState::Unavailable,
         };
         let html = render(&detail);
         assert_eq!(html.matches("data-remember-position").count(), 1);
@@ -266,8 +346,9 @@ mod tests {
     fn article_with_a_rich_sanitized_body_satisfies_the_contract() {
         let detail = Detail {
             row: row("a"),
-            body: sanitize_article(RICH_BODY, None, 7, Lang::ZhHant),
+            body: sanitized(RICH_BODY, None, 7, Lang::ZhHant),
             original_url: None,
+            full_text: FullTextState::Unavailable,
         };
         let html = render(&detail);
         assert!(html.contains(r#"<pre tabindex="0">fn main() {}</pre>"#));

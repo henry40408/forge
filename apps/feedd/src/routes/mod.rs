@@ -1,5 +1,10 @@
 mod articles;
 mod favicons;
+mod full_text;
+#[cfg(test)]
+mod full_text_images_tests;
+#[cfg(test)]
+mod full_text_tests;
 mod images;
 mod search;
 #[cfg(test)]
@@ -24,6 +29,7 @@ pub fn router(state: AppState) -> Router {
     let auth = state.auth.clone();
     let app = Router::new()
         .merge(articles::router())
+        .merge(full_text::router())
         .merge(sites::router())
         .merge(search::router())
         .merge(subscriptions::router())

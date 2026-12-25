@@ -1,3 +1,6 @@
+mod built_size;
+#[cfg(test)]
+mod built_size_tests;
 mod config;
 mod discover;
 #[cfg(test)]
@@ -6,6 +9,9 @@ mod excerpt;
 mod favicon;
 mod feed;
 mod footnotes;
+mod full_text;
+#[cfg(test)]
+mod full_text_tests;
 mod html;
 mod html_links;
 mod image_type;
@@ -22,6 +28,8 @@ mod query_tests;
 mod rotation;
 mod routes;
 mod sanitize;
+#[cfg(test)]
+mod sanitize_full_text_tests;
 mod shutdown;
 mod state;
 mod store;
@@ -56,6 +64,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0006_five_levels.sql"),
     include_str!("../migrations/0007_feed_times.sql"),
     include_str!("../migrations/0008_search.sql"),
+    include_str!("../migrations/0009_full_texts.sql"),
 ];
 
 #[tokio::main]
@@ -195,12 +204,12 @@ mod tests {
     }
 
     #[test]
-    fn migrations_end_at_version_eleven_with_read_marks_and_no_flat_list_index() {
+    fn migrations_end_at_version_twelve_with_read_marks_and_no_flat_list_index() {
         let conn = db_migrate::open_in_memory(MIGRATIONS).unwrap();
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 11);
+        assert_eq!(version, 12);
         let read_marks: i64 = conn
             .query_row(
                 "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'read_articles'",
@@ -441,7 +450,7 @@ mod tests {
 
     #[test]
     fn released_migrations_keep_their_positions() {
-        assert_eq!(MIGRATIONS.len(), 11);
+        assert_eq!(MIGRATIONS.len(), 12);
         assert_eq!(MIGRATIONS[5], auth::MIGRATIONS[1]);
         assert_eq!(MIGRATIONS[6], auth::MIGRATIONS[2]);
     }
@@ -484,7 +493,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 11);
+        assert_eq!(version, 12);
         let admins: Vec<String> = conn
             .prepare("SELECT username FROM users WHERE is_admin = 1")
             .unwrap()
@@ -541,7 +550,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 11);
+        assert_eq!(version, 12);
         for (column, expected) in [("updated_at", 0), ("checked_at", 1)] {
             let sql =
                 format!("SELECT count(*) FROM pragma_table_info('feeds') WHERE name = '{column}'");
@@ -589,7 +598,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 11);
+        assert_eq!(version, 12);
         for (table, expected) in [
             ("feeds", 2),
             ("articles", 2),
@@ -1111,7 +1120,7 @@ mod tests {
     #[test]
     fn migrating_from_version_eight_keeps_chosen_levels_and_makes_the_rest_automatic() {
         let conn = migrated_from_version_eight();
-        assert_eq!(count_rows(&conn, "PRAGMA user_version"), 11);
+        assert_eq!(count_rows(&conn, "PRAGMA user_version"), 12);
         assert_eq!(
             texts(&conn, "SELECT level FROM feeds ORDER BY id"),
             ["auto", "auto", "now", "less", "saved"]
