@@ -1232,3 +1232,19 @@ fn a_form_or_alert_in_an_article_keeps_a_gap_above() {
         "var(--space-5)"
     ));
 }
+
+#[test]
+fn an_image_icon_is_its_light_version_on_the_icon_color_and_a_letter_is_not() {
+    assert_eq!(
+        values_of("img.icon", "background"),
+        [(None, "var(--color-icon)".to_owned())]
+    );
+    assert_eq!(
+        values_of("img.icon", "color-scheme"),
+        [(None, "light".to_owned())]
+    );
+    assert_eq!(
+        values_of(".icon", "background"),
+        [(None, "var(--color-surface)".to_owned())]
+    );
+}

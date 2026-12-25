@@ -192,3 +192,10 @@ fn hex_colors_parse_in_long_and_short_form() {
     assert_eq!(parse_hex("#da291c"), [0xda, 0x29, 0x1c]);
     assert_eq!(parse_hex("#fa0"), [0xff, 0xaa, 0x00]);
 }
+
+#[test]
+fn icons_are_on_white_in_both_modes() {
+    for mode in modes() {
+        assert_eq!(mode.color("icon"), [0xff, 0xff, 0xff], "{}", mode.name);
+    }
+}
