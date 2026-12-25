@@ -3,15 +3,145 @@ use crate::pages::{error_paragraph, labeled_input, value_attribute};
 use crate::users::User;
 use crate::{PageShell, Viewer, authz};
 use axum::response::Html;
-use ui::{escape, time_element};
+use ui::{Lang, Text, escape, time_element};
 
 pub(crate) const USERS_PATH: &str = "/account/users";
-pub(crate) const WRONG_ADMIN_PASSWORD: &str = "你的密碼錯誤";
-pub(crate) const NAME_REQUIRED: &str = "請輸入使用者名稱";
-pub(crate) const NAME_TAKEN: &str = "這個使用者名稱已經有人使用";
-const USERS_TITLE: &str = "使用者";
-const NEW_USER_TITLE: &str = "新增使用者";
-const FORBIDDEN_TITLE: &str = "沒有權限";
+pub(crate) const WRONG_ADMIN_PASSWORD: Text = Text {
+    en: "Wrong password",
+    zh: "你的密碼錯誤",
+};
+pub(crate) const NAME_REQUIRED: Text = Text {
+    en: "Enter a username",
+    zh: "請輸入使用者名稱",
+};
+pub(crate) const NAME_TAKEN: Text = Text {
+    en: "This username is taken",
+    zh: "這個使用者名稱已經有人使用",
+};
+const USERS_TITLE: Text = Text {
+    en: "Users",
+    zh: "使用者",
+};
+const NEW_USER_TITLE: Text = Text {
+    en: "Add user",
+    zh: "新增使用者",
+};
+const FORBIDDEN_TITLE: Text = Text {
+    en: "Not allowed",
+    zh: "沒有權限",
+};
+const BACK_TO_USERS: Text = Text {
+    en: "Back to users",
+    zh: "回到使用者列表",
+};
+const BACK_TO_HOME: Text = Text {
+    en: "Back to home",
+    zh: "回到首頁",
+};
+const ONLY_ADMINS_MANAGE_USERS: Text = Text {
+    en: "Only admins can manage users.",
+    zh: "只有 admin 可以管理使用者。",
+};
+const NO_PASSWORD: Text = Text {
+    en: "No password",
+    zh: "沒有密碼",
+};
+const TEMP_PASSWORD_EXPIRED: Text = Text {
+    en: "Temporary password expired",
+    zh: "臨時密碼已失效",
+};
+const AWAITING_NEW_PASSWORD: Text = Text {
+    en: "Has to set a new password",
+    zh: "等待設定新密碼",
+};
+const ROLE_USER: Text = Text {
+    en: "User",
+    zh: "一般使用者",
+};
+const ROLE_DISABLED: Text = Text {
+    en: "Disabled",
+    zh: "已停用",
+};
+const ROLE_YOU: Text = Text {
+    en: "You",
+    zh: "你",
+};
+const YOUR_PASSWORD: Text = Text {
+    en: "Your password",
+    zh: "你的密碼",
+};
+const REAUTH_HINT: Text = Text {
+    en: "Enter your password again to confirm it is you.",
+    zh: "為了確認是你本人，請再輸入一次你的密碼。",
+};
+const PROXY_REAUTH: Text = Text {
+    en: "The proxy confirms who you are.",
+    zh: "確認身分由 proxy 負責。",
+};
+const USERNAME_LABEL: Text = Text {
+    en: "Username",
+    zh: "使用者名稱",
+};
+const ONE_TIME_NOTE: Text = Text {
+    en: "The app creates a one-time temporary password and shows it to you once.",
+    zh: "app 會產生一次性的臨時密碼，只顯示給你看一次。",
+};
+const USER_ADDED_TITLE: Text = Text {
+    en: "User added",
+    zh: "已新增使用者",
+};
+const PASSWORD_RESET_TITLE: Text = Text {
+    en: "Password reset",
+    zh: "已重設密碼",
+};
+const TEMP_PASSWORD_HEADING: Text = Text {
+    en: "Temporary password",
+    zh: "臨時密碼",
+};
+const RESET_PASSWORD: Text = Text {
+    en: "Reset password",
+    zh: "重設密碼",
+};
+const CREATE_TEMP_PASSWORD: Text = Text {
+    en: "Create temporary password",
+    zh: "產生臨時密碼",
+};
+const MAKE_ADMIN: Text = Text {
+    en: "Make admin",
+    zh: "設為 admin",
+};
+const REMOVE_ADMIN: Text = Text {
+    en: "Remove admin role",
+    zh: "取消 admin 身分",
+};
+const DISABLE_USER: Text = Text {
+    en: "Disable user",
+    zh: "停用使用者",
+};
+const ENABLE_USER: Text = Text {
+    en: "Enable user",
+    zh: "恢復使用者",
+};
+const SELF_DEMOTE_TEXT: Text = Text {
+    en: "You will no longer manage users and will return to the home page.",
+    zh: "取消後，你將不能再管理使用者，並回到首頁。",
+};
+const SELF_LAST_ADMIN_TEXT: Text = Text {
+    en: "You are the only admin and must stay one.",
+    zh: "你是唯一的 admin。只剩一個 admin 時，不能取消。",
+};
+const LAST_ADMIN_TEXT: Text = Text {
+    en: "The only admin must stay one.",
+    zh: "只剩一個 admin 時，不能取消。",
+};
+const NO_OTHER_ADMIN_TEXT: Text = Text {
+    en: "No other admin has a password. You are the only admin who can sign in and must stay one.",
+    zh: "其他 admin 都沒有密碼，不能登入。你是唯一能登入的 admin，不能取消。",
+};
+const OWN_PASSWORD_NOTE: Text = Text {
+    en: r#"To change your own password, go to <a href="/account">Account</a>."#,
+    zh: r#"要更改自己的密碼，請到<a href="/account">帳號</a>。"#,
+};
 const SECTION_ORDER: [AdminAction; 5] = [
     AdminAction::Reset,
     AdminAction::Promote,
@@ -48,15 +178,24 @@ impl Done {
         }
     }
 
-    fn message(self, name: &str, reauth: Reauth) -> String {
-        match (self, reauth) {
-            (Self::Promoted, _) => format!("已把 {name} 設為 admin。"),
-            (Self::Demoted, _) => format!("已取消 {name} 的 admin 身分。"),
-            (Self::Disabled, Reauth::Password) => {
+    fn message(self, name: &str, reauth: Reauth, lang: Lang) -> String {
+        match (self, reauth, lang) {
+            (Self::Promoted, _, Lang::En) => format!("{name} is now an admin."),
+            (Self::Promoted, _, Lang::ZhHant) => format!("已把 {name} 設為 admin。"),
+            (Self::Demoted, _, Lang::En) => format!("{name} is no longer an admin."),
+            (Self::Demoted, _, Lang::ZhHant) => format!("已取消 {name} 的 admin 身分。"),
+            (Self::Disabled, Reauth::Password, Lang::En) => {
+                format!("{name} is disabled and signed out on all devices.")
+            }
+            (Self::Disabled, Reauth::Password, Lang::ZhHant) => {
                 format!("已停用 {name}，{name} 的所有裝置都已登出。")
             }
-            (Self::Disabled, Reauth::Proxy) => format!("已停用 {name}。"),
-            (Self::Enabled, _) => format!("已恢復 {name}，{name} 可以再登入。"),
+            (Self::Disabled, Reauth::Proxy, Lang::En) => format!("{name} is disabled."),
+            (Self::Disabled, Reauth::Proxy, Lang::ZhHant) => format!("已停用 {name}。"),
+            (Self::Enabled, _, Lang::En) => {
+                format!("{name} is enabled and can sign in again.")
+            }
+            (Self::Enabled, _, Lang::ZhHant) => format!("已恢復 {name}，{name} 可以再登入。"),
         }
     }
 }
@@ -153,14 +292,35 @@ pub(crate) struct TempPasswordView<'a> {
     pub expires_at: i64,
 }
 
-pub(crate) fn refusal_alert(refusal: Refusal, name: &str) -> String {
-    match refusal {
-        Refusal::LastAdmin => "只剩一個 admin，不能取消。".to_owned(),
-        Refusal::NoOtherAdminCanSignIn => "其他 admin 都不能登入，不能取消。".to_owned(),
-        Refusal::TargetIsAdmin => {
-            format!("不能停用 admin。要停用 {name}，請先取消 admin 身分。")
+pub(crate) fn refusal_alert(refusal: Refusal, name: &str, lang: Lang) -> String {
+    let text = match refusal {
+        Refusal::LastAdmin => Text {
+            en: "This is the only admin and must stay one.",
+            zh: "只剩一個 admin，不能取消。",
+        },
+        Refusal::NoOtherAdminCanSignIn => Text {
+            en: "No other admin can sign in, so this one must stay.",
+            zh: "其他 admin 都不能登入，不能取消。",
+        },
+        Refusal::TargetIsAdmin => return target_is_admin_alert(name, lang),
+        Refusal::TargetDisabled => return target_disabled_alert(name, lang),
+    };
+    text.get(lang).to_owned()
+}
+
+fn target_is_admin_alert(name: &str, lang: Lang) -> String {
+    match lang {
+        Lang::En => {
+            format!("An admin cannot be disabled. To disable {name}, remove the admin role first.")
         }
-        Refusal::TargetDisabled => format!("要把 {name} 設為 admin，請先恢復 {name}。"),
+        Lang::ZhHant => format!("不能停用 admin。要停用 {name}，請先取消 admin 身分。"),
+    }
+}
+
+fn target_disabled_alert(name: &str, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("To make {name} an admin, enable {name} first."),
+        Lang::ZhHant => format!("要把 {name} 設為 admin，請先恢復 {name}。"),
     }
 }
 
@@ -174,38 +334,44 @@ fn status_paragraph(message: Option<String>) -> String {
     })
 }
 
-fn back_link() -> String {
-    format!(r#"<a href="{USERS_PATH}">回到使用者列表</a>"#)
+fn back_link(lang: Lang) -> String {
+    format!(r#"<a href="{USERS_PATH}">{}</a>"#, BACK_TO_USERS.get(lang))
 }
 
-fn password_status(user: &User, now: i64) -> Option<String> {
+fn password_status(user: &User, now: i64, lang: Lang) -> Option<String> {
     if !user.has_password() {
-        return Some("沒有密碼".to_owned());
+        return Some(NO_PASSWORD.get(lang).to_owned());
     }
     if !user.must_change_password {
         return None;
     }
     match user.temp_password_expires_at {
-        Some(expires_at) if expires_at > now => {
-            Some(format!("臨時密碼有效至 {}", time_element(expires_at)))
-        }
-        Some(_) => Some("臨時密碼已失效".to_owned()),
-        None => Some("等待設定新密碼".to_owned()),
+        Some(expires_at) if expires_at > now => Some(valid_until_text(expires_at, lang)),
+        Some(_) => Some(TEMP_PASSWORD_EXPIRED.get(lang).to_owned()),
+        None => Some(AWAITING_NEW_PASSWORD.get(lang).to_owned()),
+    }
+}
+
+fn valid_until_text(expires_at: i64, lang: Lang) -> String {
+    let time = time_element(expires_at);
+    match lang {
+        Lang::En => format!("Temporary password valid until {time}"),
+        Lang::ZhHant => format!("臨時密碼有效至 {time}"),
     }
 }
 
 fn shown_password_status(user: &User, view: &PageContext, now: i64) -> Option<String> {
     match view.reauth {
-        Reauth::Password => password_status(user, now),
+        Reauth::Password => password_status(user, now, view.viewer.lang),
         Reauth::Proxy => None,
     }
 }
 
-fn role_labels(user: &User, is_self: bool) -> Vec<&'static str> {
+fn role_labels(user: &User, is_self: bool, lang: Lang) -> Vec<&'static str> {
     [
         (authz::is_admin(user), "admin"),
-        (user.is_disabled(), "已停用"),
-        (is_self, "你"),
+        (user.is_disabled(), ROLE_DISABLED.get(lang)),
+        (is_self, ROLE_YOU.get(lang)),
     ]
     .into_iter()
     .filter_map(|(applies, label)| applies.then_some(label))
@@ -213,7 +379,7 @@ fn role_labels(user: &User, is_self: bool) -> Vec<&'static str> {
 }
 
 fn user_row(user: &User, view: &UsersView) -> String {
-    let labels = role_labels(user, user.id == view.admin_id);
+    let labels = role_labels(user, user.id == view.admin_id, view.page.viewer.lang);
     let role = if labels.is_empty() {
         String::new()
     } else {
@@ -231,98 +397,149 @@ fn user_row(user: &User, view: &UsersView) -> String {
 }
 
 pub(crate) fn users_page(view: &UsersView) -> Html<String> {
+    let lang = view.page.viewer.lang;
     let create = if authz::can_create_users(view.page.reauth) {
-        format!(r#"<p><a href="{USERS_PATH}/new">{NEW_USER_TITLE}</a></p>"#)
+        format!(
+            r#"<p><a href="{USERS_PATH}/new">{}</a></p>"#,
+            NEW_USER_TITLE.get(lang)
+        )
     } else {
         String::new()
     };
     let rows: String = view.users.iter().map(|user| user_row(user, view)).collect();
-    let body = format!(r#"<h1>{USERS_TITLE}</h1>{create}<ul class="list">{rows}</ul>"#);
-    admin_shell(&view.page, USERS_TITLE, &body)
+    let title = USERS_TITLE.get(lang);
+    let body = format!(r#"<h1>{title}</h1>{create}<ul class="list">{rows}</ul>"#);
+    admin_shell(&view.page, title, &body)
 }
 
-fn reauth_field(reauth: Reauth, field_id: &str) -> String {
+fn reauth_field(reauth: Reauth, field_id: &str, lang: Lang) -> String {
     match reauth {
         Reauth::Password => format!(
-            r#"{input}<p class="meta" id="{field_id}">為了確認是你本人，請再輸入一次你的密碼。</p>"#,
+            r#"{input}<p class="meta" id="{field_id}">{hint}</p>"#,
             input = labeled_input(
-                "你的密碼",
+                YOUR_PASSWORD.get(lang),
                 &format!(
                     r#"type="password" name="admin_password" autocomplete="current-password" required aria-describedby="{field_id}""#
                 ),
             ),
+            hint = REAUTH_HINT.get(lang),
         ),
-        Reauth::Proxy => r#"<p class="meta">確認身分由 proxy 負責。</p>"#.to_owned(),
+        Reauth::Proxy => format!(r#"<p class="meta">{}</p>"#, PROXY_REAUTH.get(lang)),
     }
 }
 
 pub(crate) fn new_user_page(view: &NewUserView) -> Html<String> {
+    let lang = view.page.viewer.lang;
     let name_input = labeled_input(
-        "使用者名稱",
+        USERNAME_LABEL.get(lang),
         &format!(
             r#"type="text" name="username" autocomplete="off" required{}"#,
             value_attribute(view.name)
         ),
     );
+    let title = NEW_USER_TITLE.get(lang);
     let body = format!(
-        r#"<h1>{NEW_USER_TITLE}</h1>{alert}<form method="post" action="{USERS_PATH}">{name_input}{reauth}<p class="meta">app 會產生一次性的臨時密碼，只顯示給你看一次。</p><button type="submit">{NEW_USER_TITLE}</button></form><p>{back}</p>"#,
+        r#"<h1>{title}</h1>{alert}<form method="post" action="{USERS_PATH}">{name_input}{reauth}<p class="meta">{note}</p><button type="submit">{title}</button></form><p>{back}</p>"#,
         alert = error_paragraph(view.alert),
-        reauth = reauth_field(view.page.reauth, "reauth-create"),
-        back = back_link(),
+        reauth = reauth_field(view.page.reauth, "reauth-create", lang),
+        note = ONE_TIME_NOTE.get(lang),
+        back = back_link(lang),
     );
-    admin_shell(&view.page, NEW_USER_TITLE, &body)
+    admin_shell(&view.page, title, &body)
 }
 
-fn temp_titles(kind: TempKind, name: &str) -> (&'static str, String) {
+fn temp_title(kind: TempKind, lang: Lang) -> &'static str {
     match kind {
-        TempKind::Created => ("已新增使用者", format!("已新增 {name}。")),
-        TempKind::Reset => (
-            "已重設密碼",
-            format!("已重設 {name} 的密碼，{name} 的所有裝置都已登出。"),
+        TempKind::Created => USER_ADDED_TITLE.get(lang),
+        TempKind::Reset | TempKind::ResetPasswordless => PASSWORD_RESET_TITLE.get(lang),
+    }
+}
+
+fn temp_status(kind: TempKind, name: &str, lang: Lang) -> String {
+    match (kind, lang) {
+        (TempKind::Created, Lang::En) => format!("{name} was added."),
+        (TempKind::Created, Lang::ZhHant) => format!("已新增 {name}。"),
+        (TempKind::Reset, Lang::En) => {
+            format!("The password of {name} was reset. {name} is signed out on all devices.")
+        }
+        (TempKind::Reset, Lang::ZhHant) => {
+            format!("已重設 {name} 的密碼，{name} 的所有裝置都已登出。")
+        }
+        (TempKind::ResetPasswordless, Lang::En) => {
+            format!("{name} has a temporary password now.")
+        }
+        (TempKind::ResetPasswordless, Lang::ZhHant) => format!("已為 {name} 產生臨時密碼。"),
+    }
+}
+
+fn shown_once_text(name: &str, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!(
+            "It is shown only once and is gone when you leave this page. Give it to {name} in a safe way."
         ),
-        TempKind::ResetPasswordless => ("已重設密碼", format!("已為 {name} 產生臨時密碼。")),
+        Lang::ZhHant => {
+            format!("只顯示這一次，離開這個頁面後就看不到了。請用安全的方式交給 {name}。")
+        }
+    }
+}
+
+fn validity_text(name: &str, expires: &str, lang: Lang) -> String {
+    match lang {
+        Lang::En => {
+            format!("Valid until {expires}, for one sign-in. {name} must then set a new password.")
+        }
+        Lang::ZhHant => {
+            format!("有效至 {expires}，用過一次就失效。{name} 登入後必須先設定自己的密碼。")
+        }
     }
 }
 
 pub(crate) fn temp_password_page(view: &TempPasswordView) -> Html<String> {
+    let lang = view.page.viewer.lang;
     let name = escape(view.name);
-    let (title, status) = temp_titles(view.kind, &name);
+    let title = temp_title(view.kind, lang);
     let body = format!(
-        r#"<h1>{title}</h1>{status}<section class="split"><h2>臨時密碼</h2><div><p><code>{temp}</code></p><p>只顯示這一次，離開這個頁面後就看不到了。請用安全的方式交給 {name}。</p><p class="meta">有效至 {expires}，用過一次就失效。{name} 登入後必須先設定自己的密碼。</p><p>{back}</p></div></section>"#,
-        status = status_paragraph(Some(status)),
+        r#"<h1>{title}</h1>{status}<section class="split"><h2>{heading}</h2><div><p><code>{temp}</code></p><p>{once}</p><p class="meta">{validity}</p><p>{back}</p></div></section>"#,
+        status = status_paragraph(Some(temp_status(view.kind, &name, lang))),
+        heading = TEMP_PASSWORD_HEADING.get(lang),
         temp = escape(view.temp),
-        expires = time_element(view.expires_at),
-        back = back_link(),
+        once = shown_once_text(&name, lang),
+        validity = validity_text(&name, &time_element(view.expires_at), lang),
+        back = back_link(lang),
     );
     admin_shell(&view.page, title, &body)
 }
 
 pub(crate) fn forbidden_page(shell: PageShell, viewer: Viewer) -> Html<String> {
+    let lang = viewer.lang;
+    let title = FORBIDDEN_TITLE.get(lang);
     let body = format!(
-        r#"<h1>{FORBIDDEN_TITLE}</h1><p>只有 admin 可以管理使用者。</p><p><a href="/">回到首頁</a></p>"#
+        r#"<h1>{title}</h1><p>{}</p><p><a href="/">{}</a></p>"#,
+        ONLY_ADMINS_MANAGE_USERS.get(lang),
+        BACK_TO_HOME.get(lang),
     );
-    shell(FORBIDDEN_TITLE, "", viewer, &body)
+    shell(title, "", viewer, &body)
 }
 
 struct SectionLabels {
-    heading: &'static str,
-    button: &'static str,
+    heading: Text,
+    button: Text,
     path: &'static str,
     field_id: &'static str,
 }
 
 fn labels_of(action: AdminAction) -> SectionLabels {
     let (heading, button, path, field_id) = match action {
-        AdminAction::Reset => ("重設密碼", "產生臨時密碼", "password", "reauth-reset"),
-        AdminAction::Promote => ("設為 admin", "設為 admin", "promote", "reauth-promote"),
-        AdminAction::Demote => (
-            "取消 admin 身分",
-            "取消 admin 身分",
-            "demote",
-            "reauth-demote",
+        AdminAction::Reset => (
+            RESET_PASSWORD,
+            CREATE_TEMP_PASSWORD,
+            "password",
+            "reauth-reset",
         ),
-        AdminAction::Disable => ("停用使用者", "停用使用者", "disable", "reauth-disable"),
-        AdminAction::Enable => ("恢復使用者", "恢復使用者", "enable", "reauth-enable"),
+        AdminAction::Promote => (MAKE_ADMIN, MAKE_ADMIN, "promote", "reauth-promote"),
+        AdminAction::Demote => (REMOVE_ADMIN, REMOVE_ADMIN, "demote", "reauth-demote"),
+        AdminAction::Disable => (DISABLE_USER, DISABLE_USER, "disable", "reauth-disable"),
+        AdminAction::Enable => (ENABLE_USER, ENABLE_USER, "enable", "reauth-enable"),
     };
     SectionLabels {
         heading,
@@ -337,54 +554,108 @@ fn is_self(view: &UserView) -> bool {
 }
 
 fn reset_text(view: &UserView, name: &str) -> String {
+    let lang = view.page.viewer.lang;
     let kept = if view.target.is_disabled() {
-        format!("重設不會恢復 {name}。")
+        reset_kept_text(name, lang)
     } else {
         String::new()
     };
-    if !view.target.has_password() {
-        return format!("{name} 沒有密碼。產生臨時密碼後，{name} 才能用密碼登入。{kept}");
+    let sentence = if view.target.has_password() {
+        reset_sentence(name, lang)
+    } else {
+        no_password_reset_sentence(name, lang)
+    };
+    format!("{sentence}{kept}")
+}
+
+fn reset_kept_text(name: &str, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!(" A reset does not enable {name}."),
+        Lang::ZhHant => format!("重設不會恢復 {name}。"),
     }
-    format!("產生新的臨時密碼給 {name}。{name} 的所有裝置會立即登出，原本的密碼也會失效。{kept}")
+}
+
+fn reset_sentence(name: &str, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!(
+            "Create a new temporary password for {name}. It signs {name} out on all devices, and the old password stops working."
+        ),
+        Lang::ZhHant => {
+            format!("產生新的臨時密碼給 {name}。{name} 的所有裝置會立即登出，原本的密碼也會失效。")
+        }
+    }
+}
+
+fn no_password_reset_sentence(name: &str, lang: Lang) -> String {
+    match lang {
+        Lang::En => {
+            format!("{name} has no password. With a temporary password, {name} can sign in.")
+        }
+        Lang::ZhHant => format!("{name} 沒有密碼。產生臨時密碼後，{name} 才能用密碼登入。"),
+    }
 }
 
 fn demote_text(view: &UserView, name: &str) -> String {
+    let lang = view.page.viewer.lang;
     if is_self(view) {
-        return "取消後，你將不能再管理使用者，並回到首頁。".to_owned();
+        return SELF_DEMOTE_TEXT.get(lang).to_owned();
     }
-    format!("{name} 將不能再管理使用者。")
+    match lang {
+        Lang::En => format!("{name} will no longer manage users."),
+        Lang::ZhHant => format!("{name} 將不能再管理使用者。"),
+    }
 }
 
 fn enable_text(view: &UserView, name: &str) -> String {
+    let lang = view.page.viewer.lang;
     let when = view
         .target
         .disabled_at
         .map_or_else(String::new, time_element);
-    format!("{name} 在 {when} 被停用，不能登入。恢復後，{name} 可以再登入。")
+    match lang {
+        Lang::En => format!(
+            "{name} was disabled on {when} and cannot sign in. Once enabled, {name} can sign in again."
+        ),
+        Lang::ZhHant => format!("{name} 在 {when} 被停用，不能登入。恢復後，{name} 可以再登入。"),
+    }
+}
+
+fn promote_sentence(name: &str, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("{name} will be able to manage all users."),
+        Lang::ZhHant => format!("{name} 將可以管理所有使用者。"),
+    }
+}
+
+fn disable_sentence(name: &str, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!(
+            "This signs {name} out on all devices and blocks new sign-ins. The data of {name} is kept, and you can enable {name} later."
+        ),
+        Lang::ZhHant => format!(
+            "停用後，{name} 的所有裝置會立即登出，也不能再登入。{name} 的資料會保留，之後可以恢復。"
+        ),
+    }
 }
 
 fn allowed_text(view: &UserView, action: AdminAction, name: &str) -> String {
+    let lang = view.page.viewer.lang;
     match action {
         AdminAction::Reset => reset_text(view, name),
-        AdminAction::Promote => format!("{name} 將可以管理所有使用者。"),
+        AdminAction::Promote => promote_sentence(name, lang),
         AdminAction::Demote => demote_text(view, name),
-        AdminAction::Disable => format!(
-            "停用後，{name} 的所有裝置會立即登出，也不能再登入。{name} 的資料會保留，之後可以恢復。"
-        ),
+        AdminAction::Disable => disable_sentence(name, lang),
         AdminAction::Enable => enable_text(view, name),
     }
 }
 
 fn refused_text(view: &UserView, refusal: Refusal, name: &str) -> String {
+    let lang = view.page.viewer.lang;
     match refusal {
-        Refusal::LastAdmin if is_self(view) => {
-            "你是唯一的 admin。只剩一個 admin 時，不能取消。".to_owned()
-        }
-        Refusal::LastAdmin => "只剩一個 admin 時，不能取消。".to_owned(),
-        Refusal::NoOtherAdminCanSignIn => {
-            "其他 admin 都沒有密碼，不能登入。你是唯一能登入的 admin，不能取消。".to_owned()
-        }
-        Refusal::TargetIsAdmin | Refusal::TargetDisabled => refusal_alert(refusal, name),
+        Refusal::LastAdmin if is_self(view) => SELF_LAST_ADMIN_TEXT.get(lang).to_owned(),
+        Refusal::LastAdmin => LAST_ADMIN_TEXT.get(lang).to_owned(),
+        Refusal::NoOtherAdminCanSignIn => NO_OTHER_ADMIN_TEXT.get(lang).to_owned(),
+        Refusal::TargetIsAdmin | Refusal::TargetDisabled => refusal_alert(refusal, name, lang),
     }
 }
 
@@ -400,13 +671,14 @@ fn section_form(view: &UserView, action: AdminAction) -> String {
     if view.verdicts.get(action) != Verdict::Allowed {
         return String::new();
     }
+    let lang = view.page.viewer.lang;
     let labels = labels_of(action);
     format!(
         r#"<form method="post" action="{USERS_PATH}/{id}/{path}">{field}<button type="submit">{button}</button></form>"#,
         id = view.target.id,
         path = labels.path,
-        field = reauth_field(view.page.reauth, labels.field_id),
-        button = labels.button,
+        field = reauth_field(view.page.reauth, labels.field_id, lang),
+        button = labels.button.get(lang),
     )
 }
 
@@ -423,20 +695,24 @@ fn user_section(view: &UserView, action: AdminAction, name: &str) -> String {
     };
     format!(
         r#"<section class="split"><h2>{heading}</h2><div>{alert}<p>{text}</p>{form}</div></section>"#,
-        heading = labels_of(action).heading,
+        heading = labels_of(action).heading.get(view.page.viewer.lang),
         alert = section_alert(view, action),
         form = section_form(view, action),
     )
 }
 
 fn user_meta(view: &UserView) -> String {
+    let lang = view.page.viewer.lang;
     let role = if authz::is_admin(view.target) {
         "admin"
     } else {
-        "一般使用者"
+        ROLE_USER.get(lang)
     };
-    let you = is_self(view).then_some("你".to_owned());
-    let disabled = view.target.is_disabled().then_some("已停用".to_owned());
+    let you = is_self(view).then_some(ROLE_YOU.get(lang).to_owned());
+    let disabled = view
+        .target
+        .is_disabled()
+        .then_some(ROLE_DISABLED.get(lang).to_owned());
     let password = shown_password_status(view.target, &view.page, view.now);
     let parts: Vec<String> = [Some(role.to_owned()), you, disabled, password]
         .into_iter()
@@ -445,11 +721,11 @@ fn user_meta(view: &UserView) -> String {
     format!(r#"<p class="meta">{}</p>"#, parts.join(" · "))
 }
 
-fn own_password_note(view: &UserView) -> &'static str {
+fn own_password_note(view: &UserView) -> String {
     if is_self(view) && view.page.reauth == Reauth::Password {
-        return r#"<p>要更改自己的密碼，請到<a href="/account">帳號</a>。</p>"#;
+        return format!("<p>{}</p>", OWN_PASSWORD_NOTE.get(view.page.viewer.lang));
     }
-    ""
+    String::new()
 }
 
 pub(crate) fn user_page(view: &UserView) -> Html<String> {
@@ -460,13 +736,14 @@ pub(crate) fn user_page(view: &UserView) -> Html<String> {
         .collect();
     let body = format!(
         r#"<h1>{name}</h1>{status}{meta}<p>{back}</p>{note}{sections}"#,
-        status = status_paragraph(
-            view.status
-                .map(|done| done.message(&name, view.page.reauth))
-        ),
+        status = status_paragraph(view.status.map(|done| done.message(
+            &name,
+            view.page.reauth,
+            view.page.viewer.lang
+        ))),
         meta = user_meta(view),
         note = own_password_note(view),
-        back = back_link(),
+        back = back_link(view.page.viewer.lang),
     );
     admin_shell(&view.page, &view.target.username, &body)
 }
@@ -507,6 +784,7 @@ mod tests {
             viewer: Viewer {
                 can_log_out: !forward_auth,
                 is_admin: true,
+                lang: Lang::ZhHant,
             },
             reauth: reauth_of(forward_auth),
         }
@@ -850,7 +1128,7 @@ mod tests {
         let html = user_html(&case_for(dave()));
         assert!(html.contains(r#"<a href="/account">帳號</a>"#));
         assert!(html.contains(r#"<a href="/account/users" aria-current="page">使用者</a>"#));
-        assert!(html.contains(crate::logout_form(true)));
+        assert!(html.contains(crate::logout_form(true, Lang::ZhHant)));
     }
 
     #[test]
@@ -1438,7 +1716,7 @@ mod tests {
         let password = listed(&roster(), false);
         assert!(password.contains(r#"<a href="/account/users" aria-current="page">使用者</a>"#));
         assert!(password.contains(r#"<a href="/account">帳號</a>"#));
-        assert!(password.contains(crate::logout_form(true)));
+        assert!(password.contains(crate::logout_form(true, Lang::ZhHant)));
         let proxy = listed(&roster(), true);
         assert!(proxy.contains(r#"<a href="/account/users" aria-current="page">使用者</a>"#));
         assert!(!proxy.contains(r#"href="/account""#));
@@ -1547,6 +1825,7 @@ mod tests {
         Viewer {
             can_log_out: true,
             is_admin: false,
+            lang: Lang::ZhHant,
         }
     }
 
@@ -1554,6 +1833,7 @@ mod tests {
         Viewer {
             can_log_out: false,
             is_admin: false,
+            lang: Lang::ZhHant,
         }
     }
 
@@ -1572,7 +1852,7 @@ mod tests {
         assert!(html.contains(r#"<a href="/account">帳號</a>"#));
         assert!(!html.contains("使用者</a>"));
         assert!(!html.contains("aria-current"));
-        assert!(html.contains(crate::logout_form(true)));
+        assert!(html.contains(crate::logout_form(true, Lang::ZhHant)));
     }
 
     #[test]

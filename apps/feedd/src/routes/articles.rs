@@ -17,6 +17,7 @@ use axum::routing::get;
 use rusqlite::Connection;
 use std::sync::Mutex;
 use tokio::task::JoinError;
+use ui::Lang;
 
 const SEC_PURPOSE: HeaderName = HeaderName::from_static("sec-purpose");
 const PURPOSE: HeaderName = HeaderName::from_static("purpose");
@@ -49,7 +50,8 @@ async fn show(
     let mark_read = is_reading(&request);
     let article =
         load_article(&state, current.id, article_id, mark_read)?.ok_or(StatusCode::NOT_FOUND)?;
-    let detail = tokio::task::spawn_blocking(move || into_detail(article))
+    let lang = current.viewer.lang;
+    let detail = tokio::task::spawn_blocking(move || into_detail(article, lang))
         .await
         .map_err(render_failed)?;
     Ok(pages::article_page(current.viewer, &detail))
@@ -126,13 +128,14 @@ fn load_article(
     Ok(Some((article, icon.map(|icon| icon.version))))
 }
 
-fn into_detail((article, icon_version): (Article, Option<i64>)) -> Detail {
+fn into_detail((article, icon_version): (Article, Option<i64>), lang: Lang) -> Detail {
     let original_url = article
         .summary
         .url
         .as_deref()
         .and_then(|raw| absolute_http_url(raw, None));
-    let body = sanitize_article(&article.content, original_url.as_ref(), article.summary.id);
+    let id = article.summary.id;
+    let body = sanitize_article(&article.content, original_url.as_ref(), id, lang);
     Detail {
         row: Row {
             summary: article.summary,
@@ -167,7 +170,7 @@ mod tests {
     use auth::{Auth, Viewer};
     use axum::body::Body;
     use axum::extract::ConnectInfo;
-    use axum::http::header::{CONTENT_SECURITY_POLICY, COOKIE};
+    use axum::http::header::{ACCEPT_LANGUAGE, CONTENT_SECURITY_POLICY, COOKIE};
     use axum::http::{Request, Response};
     use std::net::{IpAddr, SocketAddr};
     use std::sync::atomic::{AtomicI64, Ordering};
@@ -175,6 +178,7 @@ mod tests {
     use std::thread;
     use std::time::Duration;
     use tower::ServiceExt;
+    use ui::Lang;
     use url::Url;
 
     const FEED_URL: &str = "https://example.com/feed.xml";
@@ -306,6 +310,7 @@ mod tests {
             let mut builder = Request::builder()
                 .method(method)
                 .uri(uri)
+                .header(ACCEPT_LANGUAGE, "zh-TW")
                 .extension(ConnectInfo::<SocketAddr>(PEER.parse().unwrap()));
             for (name, value) in headers {
                 builder = builder.header(*name, *value);
@@ -943,6 +948,7 @@ mod tests {
         let viewer = Viewer {
             can_log_out: false,
             is_admin: false,
+            lang: Lang::ZhHant,
         };
         home_page(viewer, &view, now).0
     }

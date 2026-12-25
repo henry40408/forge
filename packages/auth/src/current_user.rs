@@ -6,6 +6,7 @@ use axum::extract::{ConnectInfo, FromRef, FromRequestParts};
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Redirect, Response};
 use std::net::SocketAddr;
+use ui::Lang;
 
 pub(crate) const SET_PASSWORD_PATH: &str = "/account/set-password";
 
@@ -42,7 +43,7 @@ fn lookup(auth: &Auth, parts: &Parts, peer: SocketAddr) -> Result<CurrentUser, R
     Ok(CurrentUser {
         id: user.id,
         username: user.username.clone(),
-        viewer: identity.viewer(),
+        viewer: identity.viewer(Lang::from_headers(&parts.headers)),
     })
 }
 
@@ -72,6 +73,7 @@ fn forward_auth_rejection(auth: &Auth, parts: &Parts, peer: SocketAddr) -> Respo
         peer: peer.ip(),
         method: &parts.method,
         path: parts.uri.path(),
+        lang: Lang::from_headers(&parts.headers),
     };
     forward_auth::reject(auth, cause, &denied)
 }

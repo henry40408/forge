@@ -1,23 +1,45 @@
 use crate::{APP_NAME, VERSION};
 use auth::Viewer;
 use axum::response::Html;
-use ui::Header;
+use ui::{Header, Page, Text};
 
-const NAV_LINKS: &[(&str, &str)] = &[("/", "首頁"), ("/subscriptions", "管理訂閱")];
+const NAV_LINKS: &[(&str, Text)] = &[
+    (
+        "/",
+        Text {
+            en: "Home",
+            zh: "首頁",
+        },
+    ),
+    (
+        "/subscriptions",
+        Text {
+            en: "Subscriptions",
+            zh: "管理訂閱",
+        },
+    ),
+];
 
 pub fn page(title: &str, current: &str, viewer: Viewer, body: &str) -> Html<String> {
     let links: Vec<(&str, &str)> = NAV_LINKS
         .iter()
-        .copied()
+        .map(|(href, label)| (*href, label.get(viewer.lang)))
         .chain(auth::nav_links(viewer))
         .collect();
     let header = ui::header(&Header {
+        lang: viewer.lang,
         app: APP_NAME,
         links: &links,
         current,
-        logout: auth::logout_form(viewer.can_log_out),
+        logout: auth::logout_form(viewer.can_log_out, viewer.lang),
     });
-    ui::page(title, &header, body, &ui::footer(APP_NAME, VERSION))
+    ui::page(&Page {
+        lang: viewer.lang,
+        title,
+        header: &header,
+        body,
+        footer: &ui::footer(APP_NAME, VERSION),
+    })
 }
 
 pub fn feed_display_name(title: &str, feed_url: &str) -> String {
@@ -38,11 +60,13 @@ pub fn site_icon(feed_id: i64, icon_version: Option<i64>, site_name: &str) -> St
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ui::Lang;
 
     fn viewer(can_log_out: bool) -> Viewer {
         Viewer {
             can_log_out,
             is_admin: false,
+            lang: Lang::ZhHant,
         }
     }
 
@@ -88,6 +112,7 @@ mod tests {
         let admin = Viewer {
             can_log_out: true,
             is_admin: true,
+            lang: Lang::ZhHant,
         };
         let html = page("feedd", "/", admin, "").0;
         ui::assert_contract(&html);
@@ -109,6 +134,7 @@ mod tests {
         let admin = Viewer {
             can_log_out: false,
             is_admin: true,
+            lang: Lang::ZhHant,
         };
         let html = page("feedd", "/", admin, "").0;
         ui::assert_contract(&html);

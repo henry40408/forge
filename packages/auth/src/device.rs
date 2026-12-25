@@ -1,6 +1,4 @@
 const MAX_USER_AGENT_BYTES: usize = 512;
-const UNKNOWN_BROWSER: &str = "未知瀏覽器";
-const UNKNOWN_SYSTEM: &str = "未知系統";
 
 const BROWSERS: &[(&str, &str)] = &[
     ("Edg/", "Edge"),
@@ -26,14 +24,8 @@ pub(crate) fn label(user_agent: &str) -> String {
     let user_agent = &user_agent[..user_agent.floor_char_boundary(MAX_USER_AGENT_BYTES)];
     let browser = first_match(BROWSERS, user_agent);
     let system = first_match(SYSTEMS, user_agent);
-    if browser.is_none() && system.is_none() {
-        return String::new();
-    }
-    format!(
-        "{} · {}",
-        browser.unwrap_or(UNKNOWN_BROWSER),
-        system.unwrap_or(UNKNOWN_SYSTEM)
-    )
+    let known: Vec<&str> = [browser, system].into_iter().flatten().collect();
+    known.join(" · ")
 }
 
 fn first_match(table: &[(&'static str, &'static str)], user_agent: &str) -> Option<&'static str> {
@@ -93,12 +85,9 @@ mod tests {
     }
 
     #[test]
-    fn unknown_parts_use_their_own_words_when_the_other_part_is_known() {
-        assert_eq!(
-            label("Mozilla/5.0 (Windows NT 10.0)"),
-            "未知瀏覽器 · Windows"
-        );
-        assert_eq!(label("Firefox/133.0"), "Firefox · 未知系統");
+    fn an_unknown_part_is_left_out_when_the_other_part_is_known() {
+        assert_eq!(label("Mozilla/5.0 (Windows NT 10.0)"), "Windows");
+        assert_eq!(label("Firefox/133.0"), "Firefox");
     }
 
     #[test]
@@ -125,15 +114,10 @@ mod tests {
 
     #[test]
     fn every_label_comes_from_the_fixed_vocabulary() {
-        let browsers: Vec<&str> = BROWSERS
+        let names: Vec<&str> = BROWSERS
             .iter()
+            .chain(SYSTEMS)
             .map(|(_, name)| *name)
-            .chain([UNKNOWN_BROWSER])
-            .collect();
-        let systems: Vec<&str> = SYSTEMS
-            .iter()
-            .map(|(_, name)| *name)
-            .chain([UNKNOWN_SYSTEM])
             .collect();
         let agents = [
             CHROME_MAC,
@@ -148,9 +132,9 @@ mod tests {
         ];
         for agent in agents {
             let text = label(agent);
-            let (browser, system) = text.split_once(" · ").expect("two parts");
-            assert!(browsers.contains(&browser), "{text}");
-            assert!(systems.contains(&system), "{text}");
+            for part in text.split(" · ") {
+                assert!(names.contains(&part), "{text}");
+            }
         }
     }
 }

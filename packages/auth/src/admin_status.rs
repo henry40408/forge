@@ -91,7 +91,8 @@ impl Refused<'_> {
 
     fn respond(&self, verdicts: Verdicts) -> Response {
         self.record();
-        let message = refusal_alert(self.refusal, &self.target.user.username);
+        let name = &self.target.user.username;
+        let message = refusal_alert(self.refusal, name, self.post.admin.lang);
         let alert = SectionAlert {
             action: self.change.action(),
             message: &message,
@@ -511,7 +512,7 @@ mod tests {
             let wrong = scenario.submit(&mistaken("")).await;
             assert_eq!(wrong.status, StatusCode::BAD_REQUEST, "{action}");
             assert_account_response(&wrong);
-            assert_section_alert(&wrong, scenario.case.heading, WRONG_ADMIN_PASSWORD);
+            assert_section_alert(&wrong, scenario.case.heading, WRONG_ADMIN_PASSWORD.zh);
             assert!(!wrong.body.contains(WRONG_PASSWORD));
             let failed = audit_line(
                 &format!(
@@ -556,7 +557,7 @@ mod tests {
             let before = scenario.state();
             let reply = scenario.submit("").await;
             assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{action}");
-            assert_section_alert(&reply, scenario.case.heading, WRONG_ADMIN_PASSWORD);
+            assert_section_alert(&reply, scenario.case.heading, WRONG_ADMIN_PASSWORD.zh);
             assert_eq!(scenario.state(), before, "{action}");
         }
     }

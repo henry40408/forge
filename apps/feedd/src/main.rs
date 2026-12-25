@@ -1,5 +1,7 @@
 mod config;
 mod discover;
+#[cfg(test)]
+mod english;
 mod excerpt;
 mod favicon;
 mod feed;
@@ -107,11 +109,12 @@ mod tests {
     use super::*;
     use axum::body::{Body, to_bytes};
     use axum::extract::ConnectInfo;
-    use axum::http::header::LOCATION;
+    use axum::http::header::{ACCEPT_LANGUAGE, LOCATION};
     use axum::http::request::Builder;
     use axum::http::{Request, StatusCode};
     use axum::response::Response;
     use tower::ServiceExt;
+    use ui::Lang;
 
     const TRUSTED_PEER: &str = "10.0.0.1:4000";
     const OTHER_PEER: &str = "192.0.2.7:4000";
@@ -140,7 +143,10 @@ mod tests {
 
     fn home_request(peer: &str) -> Builder {
         let peer = peer.parse::<SocketAddr>().unwrap();
-        Request::builder().uri("/").extension(ConnectInfo(peer))
+        Request::builder()
+            .uri("/")
+            .header(ACCEPT_LANGUAGE, "zh-TW")
+            .extension(ConnectInfo(peer))
     }
 
     async fn send(router: Router, builder: Builder) -> Response {
@@ -148,7 +154,7 @@ mod tests {
         router.oneshot(request).await.unwrap()
     }
 
-    async fn body_text(response: Response) -> String {
+    pub(crate) async fn body_text(response: Response) -> String {
         let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         String::from_utf8(bytes.to_vec()).unwrap()
     }
@@ -814,17 +820,17 @@ mod tests {
         ("POST", "/account/users/1/enable"),
     ];
 
-    struct Sweep {
+    pub(crate) struct Sweep {
         router: Router,
         db: Arc<Mutex<Connection>>,
     }
 
     impl Sweep {
-        fn password() -> Self {
+        pub(crate) fn password() -> Self {
             Self::trusting(Vec::new())
         }
 
-        fn behind_proxy() -> Self {
+        pub(crate) fn behind_proxy() -> Self {
             let trusted = TRUSTED_PEER.parse::<SocketAddr>().unwrap().ip();
             Self::trusting(vec![trusted])
         }
@@ -841,12 +847,12 @@ mod tests {
             }
         }
 
-        fn execute(&self, sql: &str) {
+        pub(crate) fn execute(&self, sql: &str) {
             let conn = self.db.lock().unwrap();
             conn.execute_batch(sql).unwrap();
         }
 
-        fn add_session(&self, token: &str, user_id: i64) {
+        pub(crate) fn add_session(&self, token: &str, user_id: i64) {
             self.execute(&format!(
                 "INSERT INTO sessions (token, public_id, user_id, created_at, last_seen_at) VALUES ('{token}', 'public-{token}', {user_id}, unixepoch(), unixepoch())"
             ));
@@ -857,26 +863,35 @@ mod tests {
             count_rows(&conn, "SELECT count(*) FROM users")
         }
 
-        async fn answer(&self, builder: Builder) -> Response {
+        pub(crate) async fn answer(&self, builder: Builder) -> Response {
             send(self.router.clone(), builder).await
         }
     }
 
-    fn sweep_request(method: &str, uri: &str) -> Builder {
+    pub(crate) fn sweep_request(method: &str, uri: &str) -> Builder {
+        sweep_request_in(method, uri, Lang::ZhHant)
+    }
+
+    pub(crate) fn sweep_request_in(method: &str, uri: &str, lang: Lang) -> Builder {
+        let accept_language = match lang {
+            Lang::En => "en",
+            Lang::ZhHant => "zh-TW",
+        };
         let peer = OTHER_PEER.parse::<SocketAddr>().unwrap();
         Request::builder()
             .method(method)
             .uri(uri)
             .header("content-type", FORM)
             .header("sec-fetch-site", "same-origin")
+            .header(ACCEPT_LANGUAGE, accept_language)
             .extension(ConnectInfo(peer))
     }
 
-    fn with_session(builder: Builder, token: &str) -> Builder {
+    pub(crate) fn with_session(builder: Builder, token: &str) -> Builder {
         builder.header("cookie", format!("{SESSION_PREFIX}{token}"))
     }
 
-    fn proxied_as(builder: Builder, username: &str) -> Builder {
+    pub(crate) fn proxied_as(builder: Builder, username: &str) -> Builder {
         let proxy = TRUSTED_PEER.parse::<SocketAddr>().unwrap();
         builder
             .extension(ConnectInfo(proxy))

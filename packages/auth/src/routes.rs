@@ -24,13 +24,23 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{AcquireError, Semaphore};
 use tokio::task::{JoinError, spawn_blocking};
+use ui::{Lang, Text};
 
 const SEC_FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
 const CLEAR_SITE_DATA: HeaderName = HeaderName::from_static("clear-site-data");
 const DUMMY_PASSWORD: &str = "auth dummy password";
-const LOGIN_FAILED: &str = "使用者名稱或密碼錯誤";
-const TEMP_PASSWORD_REJECTED: &str = "臨時密碼已失效，請 admin 重新產生。";
-const SETUP_FAILED: &str = "無法建立使用者，請確認所有欄位與 setup code 都正確";
+const LOGIN_FAILED: Text = Text {
+    en: "Wrong username or password",
+    zh: "使用者名稱或密碼錯誤",
+};
+const TEMP_PASSWORD_REJECTED: Text = Text {
+    en: "The temporary password no longer works. Ask an admin for a new one.",
+    zh: "臨時密碼已失效，請 admin 重新產生。",
+};
+const SETUP_FAILED: Text = Text {
+    en: "Could not create the user. Check every field and the setup code.",
+    zh: "無法建立使用者，請確認所有欄位與 setup code 都正確",
+};
 const SETUP_PATH: &str = "/setup";
 const SETUP_KEY: u64 = 0;
 
@@ -312,7 +322,7 @@ enum SetupRejection {
 }
 
 impl SetupRejection {
-    fn message(&self) -> &'static str {
+    fn message(&self) -> Text {
         match self {
             Self::Invalid => SETUP_FAILED,
             Self::WeakPassword(problem) => problem.message(),
@@ -521,11 +531,25 @@ pub(crate) fn retry_seconds(wait: Duration) -> u64 {
     wait.as_secs() + u64::from(wait.subsec_nanos() > 0)
 }
 
-pub(crate) fn wait_message(seconds: u64) -> String {
+pub(crate) fn wait_message(seconds: u64, lang: Lang) -> String {
     if seconds < 60 {
-        return format!("嘗試次數過多，請在 {seconds} 秒後再試");
+        return wait_seconds_message(seconds, lang);
     }
-    format!("嘗試次數過多，請在 {} 分鐘後再試", seconds.div_ceil(60))
+    wait_minutes_message(seconds.div_ceil(60), lang)
+}
+
+fn wait_seconds_message(seconds: u64, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("Too many attempts. Try again in {seconds} sec."),
+        Lang::ZhHant => format!("嘗試次數過多，請在 {seconds} 秒後再試"),
+    }
+}
+
+fn wait_minutes_message(minutes: u64, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("Too many attempts. Try again in {minutes} min."),
+        Lang::ZhHant => format!("嘗試次數過多，請在 {minutes} 分鐘後再試"),
+    }
 }
 
 fn too_many_attempts(seconds: u64, page: Html<String>) -> Response {
@@ -548,29 +572,36 @@ fn setup_closed(state: &Auth, method: &Method, peer: SocketAddr) -> Response {
     not_found()
 }
 
-fn setup_throttled(state: &Auth, peer: SocketAddr, username: &str, wait: Duration) -> Response {
-    setup_denied(state, Reason::SetupThrottled, &Method::POST, peer);
-    let seconds = retry_seconds(wait);
-    too_many_attempts(
-        seconds,
-        pages::setup_page(Some(&wait_message(seconds)), username),
-    )
+struct SetupAttempt<'a> {
+    username: &'a str,
+    peer: SocketAddr,
+    lang: Lang,
 }
 
-fn setup_bad_request(message: &str, username: &str) -> Response {
-    let page = pages::secured(pages::setup_page(Some(message), username));
+fn setup_throttled(state: &Auth, attempt: &SetupAttempt, wait: Duration) -> Response {
+    setup_denied(state, Reason::SetupThrottled, &Method::POST, attempt.peer);
+    let seconds = retry_seconds(wait);
+    let message = wait_message(seconds, attempt.lang);
+    let page = pages::setup_page(Some(&message), attempt.username, attempt.lang);
+    too_many_attempts(seconds, page)
+}
+
+fn setup_bad_request(message: Text, attempt: &SetupAttempt) -> Response {
+    let alert = Some(message.get(attempt.lang));
+    let page = pages::secured(pages::setup_page(alert, attempt.username, attempt.lang));
     (StatusCode::BAD_REQUEST, page).into_response()
 }
 
-fn setup_rejected(state: &Auth, peer: SocketAddr, username: &str) -> Response {
-    setup_denied(state, Reason::SetupRejected, &Method::POST, peer);
-    setup_bad_request(SETUP_FAILED, username)
+fn setup_rejected(state: &Auth, attempt: &SetupAttempt) -> Response {
+    setup_denied(state, Reason::SetupRejected, &Method::POST, attempt.peer);
+    setup_bad_request(SETUP_FAILED, attempt)
 }
 
 async fn setup_form(
     State(state): State<Auth>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
+    lang: Lang,
 ) -> Result<Response, ServerError> {
     if current_identity(&state, &headers, peer)?.is_some() {
         return Ok(Redirect::to("/").into_response());
@@ -578,13 +609,14 @@ async fn setup_form(
     if !setup_is_open(&state)? {
         return Ok(setup_closed(&state, &Method::GET, peer));
     }
-    Ok(pages::secured(pages::setup_page(None, "")))
+    Ok(pages::secured(pages::setup_page(None, "", lang)))
 }
 
 async fn setup_submit(
     State(state): State<Auth>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
+    lang: Lang,
     Form(fields): Form<FormFields>,
 ) -> Result<Response, ServerError> {
     if current_identity(&state, &headers, peer)?.is_some() {
@@ -593,20 +625,24 @@ async fn setup_submit(
     if !setup_is_open(&state)? {
         return Ok(setup_closed(&state, &Method::POST, peer));
     }
-    let username = field(&fields, "username").trim();
-    let attempt = state
+    let attempt = SetupAttempt {
+        username: field(&fields, "username").trim(),
+        peer,
+        lang,
+    };
+    let claimed = state
         .setup_throttle
         .claim(SETUP_KEY, Room::Reserved, state.now());
-    if let Err(wait) = attempt {
-        return Ok(setup_throttled(&state, peer, username, wait));
+    if let Err(wait) = claimed {
+        return Ok(setup_throttled(&state, &attempt, wait));
     }
     if !state.setup_code_matches(field(&fields, "setup_code")) {
-        return Ok(setup_rejected(&state, peer, username));
+        return Ok(setup_rejected(&state, &attempt));
     }
     state.setup_throttle.forgive(SETUP_KEY);
     let credentials = match setup_credentials(&state, &fields) {
         Ok(credentials) => credentials,
-        Err(rejection) => return Ok(setup_bad_request(rejection.message(), username)),
+        Err(rejection) => return Ok(setup_bad_request(rejection.message(), &attempt)),
     };
     let password_hash = hash_password(&state, credentials.password).await?;
     let device = device_label(&headers);
@@ -626,11 +662,12 @@ async fn login_form(
     State(state): State<Auth>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
+    lang: Lang,
 ) -> Result<Response, ServerError> {
     if current_identity(&state, &headers, peer)?.is_some() {
         return Ok(Redirect::to("/").into_response());
     }
-    Ok(pages::secured(pages::login_page(None, "")))
+    Ok(pages::secured(pages::login_page(None, "", lang)))
 }
 
 fn device_label(headers: &HeaderMap) -> String {
@@ -644,6 +681,7 @@ struct LoginAttempt<'a> {
     username: &'a str,
     peer: IpAddr,
     device: &'a str,
+    lang: Lang,
 }
 
 impl LoginAttempt<'_> {
@@ -660,12 +698,18 @@ fn login_throttled(state: &Auth, attempt: &LoginAttempt, known: bool, wait: Dura
         retry_after: seconds,
         peer: attempt.peer,
     });
-    let message = wait_message(seconds);
-    too_many_attempts(seconds, pages::login_page(Some(&message), attempt.username))
+    let message = wait_message(seconds, attempt.lang);
+    let page = pages::login_page(Some(&message), attempt.username, attempt.lang);
+    too_many_attempts(seconds, page)
 }
 
 fn login_failed_response(attempt: &LoginAttempt) -> Response {
-    let page = pages::secured(pages::login_page(Some(LOGIN_FAILED), attempt.username));
+    login_rejection(LOGIN_FAILED, attempt)
+}
+
+fn login_rejection(message: Text, attempt: &LoginAttempt) -> Response {
+    let alert = Some(message.get(attempt.lang));
+    let page = pages::secured(pages::login_page(alert, attempt.username, attempt.lang));
     (StatusCode::UNAUTHORIZED, page).into_response()
 }
 
@@ -697,11 +741,7 @@ fn temp_password_rejected(
         reason,
         peer: attempt.peer,
     });
-    let page = pages::secured(pages::login_page(
-        Some(TEMP_PASSWORD_REJECTED),
-        attempt.username,
-    ));
-    (StatusCode::UNAUTHORIZED, page).into_response()
+    login_rejection(TEMP_PASSWORD_REJECTED, attempt)
 }
 
 fn login_succeeded(
@@ -729,6 +769,7 @@ async fn login_submit(
     State(state): State<Auth>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
+    lang: Lang,
     Form(fields): Form<FormFields>,
 ) -> Result<Response, ServerError> {
     let username = field(&fields, "username").trim();
@@ -741,6 +782,7 @@ async fn login_submit(
         username,
         peer: peer.ip(),
         device: &device,
+        lang,
     };
     if let Err(wait) = state.login_throttle.claim(key, room, state.now()) {
         return Ok(login_throttled(&state, &attempt, known, wait));
@@ -785,8 +827,8 @@ pub(crate) mod tests {
     use axum::extract::connect_info::MockConnectInfo;
     use axum::http::Request;
     use axum::http::header::{
-        CACHE_CONTROL, CONTENT_LENGTH, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, HOST,
-        LOCATION, ORIGIN, RETRY_AFTER, SET_COOKIE, USER_AGENT,
+        ACCEPT_LANGUAGE, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_SECURITY_POLICY, CONTENT_TYPE,
+        COOKIE, HOST, LOCATION, ORIGIN, RETRY_AFTER, SET_COOKIE, USER_AGENT,
     };
     use axum::http::request::Builder;
     use axum::response::Html;
@@ -857,6 +899,7 @@ pub(crate) mod tests {
             .viewer
             .can_log_out
             .then_some(crate::ACCOUNT_LINK)
+            .map(|(href, label)| (href, label.get(current.viewer.lang)))
             .map(|(href, label)| format!(r#"<a href="{href}">{label}</a>"#))
             .unwrap_or_default();
         Html(format!(
@@ -918,17 +961,28 @@ pub(crate) mod tests {
         viewer: crate::Viewer,
         body: &str,
     ) -> Html<String> {
-        let links: Vec<(&str, &str)> = [("/", "首頁")]
+        let home = Text {
+            en: "Home",
+            zh: "首頁",
+        };
+        let links: Vec<(&str, &str)> = [("/", home.get(viewer.lang))]
             .into_iter()
             .chain(crate::nav_links(viewer))
             .collect();
         let header = ui::header(&ui::Header {
+            lang: viewer.lang,
             app: "test-app",
             links: &links,
             current,
-            logout: crate::logout_form(viewer.can_log_out),
+            logout: crate::logout_form(viewer.can_log_out, viewer.lang),
         });
-        ui::page(title, &header, body, "")
+        ui::page(&ui::Page {
+            lang: viewer.lang,
+            title,
+            header: &header,
+            body,
+            footer: "",
+        })
     }
 
     pub(crate) struct TestApp {
@@ -1158,22 +1212,43 @@ pub(crate) mod tests {
         ConnectInfo(peer.parse().unwrap())
     }
 
+    fn accept_language(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "en",
+            Lang::ZhHant => "zh-TW",
+        }
+    }
+
     pub(crate) fn get_request(uri: &str) -> Builder {
+        get_request_in(uri, Lang::ZhHant)
+    }
+
+    pub(crate) fn get_request_in(uri: &str, lang: Lang) -> Builder {
         Request::builder()
             .method("GET")
             .uri(uri)
+            .header(ACCEPT_LANGUAGE, accept_language(lang))
             .extension(connect_info(OTHER_PEER))
     }
 
     pub(crate) fn post_request(uri: &str) -> Builder {
-        bare_post_request(uri).header("sec-fetch-site", "same-origin")
+        post_request_in(uri, Lang::ZhHant)
+    }
+
+    pub(crate) fn post_request_in(uri: &str, lang: Lang) -> Builder {
+        bare_post_request_in(uri, lang).header("sec-fetch-site", "same-origin")
     }
 
     pub(crate) fn bare_post_request(uri: &str) -> Builder {
+        bare_post_request_in(uri, Lang::ZhHant)
+    }
+
+    pub(crate) fn bare_post_request_in(uri: &str, lang: Lang) -> Builder {
         Request::builder()
             .method("POST")
             .uri(uri)
             .header(CONTENT_TYPE, FORM)
+            .header(ACCEPT_LANGUAGE, accept_language(lang))
             .extension(connect_info(OTHER_PEER))
     }
 
@@ -1343,7 +1418,7 @@ pub(crate) mod tests {
         let body = setup_body("alice", VALID_PASSWORD, "different", SETUP_CODE);
         let reply = app.send(post_request("/setup"), &body).await;
         assert_eq!(reply.status, StatusCode::BAD_REQUEST);
-        assert!(reply.body.contains(SETUP_FAILED));
+        assert!(reply.body.contains(SETUP_FAILED.zh));
         assert_secured_page(&reply);
     }
 
@@ -1414,7 +1489,7 @@ pub(crate) mod tests {
         let body = setup_body("alice", VALID_PASSWORD, VALID_PASSWORD, "ZZZZ2222");
         let reply = app.send(post_request("/setup"), &body).await;
         assert_eq!(reply.status, StatusCode::BAD_REQUEST);
-        assert!(reply.body.contains(SETUP_FAILED));
+        assert!(reply.body.contains(SETUP_FAILED.zh));
         assert!(reply.set_cookie().is_none());
         assert_eq!(app.user_count(), 0);
         assert_eq!(app.session_count(), 0);
@@ -1426,7 +1501,7 @@ pub(crate) mod tests {
         let body = setup_body("alice", VALID_PASSWORD, "different", SETUP_CODE);
         let reply = app.send(post_request("/setup"), &body).await;
         assert_eq!(reply.status, StatusCode::BAD_REQUEST);
-        assert!(reply.body.contains(SETUP_FAILED));
+        assert!(reply.body.contains(SETUP_FAILED.zh));
         assert_eq!(app.user_count(), 0);
     }
 
@@ -1444,7 +1519,7 @@ pub(crate) mod tests {
             let app = TestApp::awaiting_setup();
             let reply = app.send(post_request("/setup"), &body).await;
             assert_eq!(reply.status, StatusCode::BAD_REQUEST, "body: {body}");
-            assert!(reply.body.contains(SETUP_FAILED));
+            assert!(reply.body.contains(SETUP_FAILED.zh));
             assert_eq!(app.user_count(), 0, "body: {body}");
         }
     }
@@ -1466,7 +1541,7 @@ pub(crate) mod tests {
             let body = setup_body(username, password, password, SETUP_CODE);
             let reply = app.send(post_request("/setup"), &body).await;
             assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{password}");
-            assert!(reply.body.contains(problem.message()), "{password}");
+            assert!(reply.body.contains(problem.message().zh), "{password}");
             assert!(!reply.body.contains(password), "{password}");
             assert!(!reply.body.contains(SETUP_CODE), "{password}");
             assert!(reply.set_cookie().is_none(), "{password}");
@@ -1495,9 +1570,9 @@ pub(crate) mod tests {
         for body in bodies {
             let reply = app.send(post_request("/setup"), &body).await;
             assert_eq!(reply.status, StatusCode::BAD_REQUEST, "body: {body}");
-            assert!(reply.body.contains(SETUP_FAILED), "body: {body}");
+            assert!(reply.body.contains(SETUP_FAILED.zh), "body: {body}");
             for problem in &policy_problems {
-                assert!(!reply.body.contains(problem.message()), "body: {body}");
+                assert!(!reply.body.contains(problem.message().zh), "body: {body}");
             }
         }
         assert_eq!(app.user_count(), 0);
@@ -1553,7 +1628,7 @@ pub(crate) mod tests {
             .send(post_request("/login"), &login_body("alice", "wrong"))
             .await;
         assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
-        assert!(reply.body.contains(LOGIN_FAILED));
+        assert!(reply.body.contains(LOGIN_FAILED.zh));
         assert_secured_page(&reply);
     }
 
@@ -1606,7 +1681,7 @@ pub(crate) mod tests {
         for (typed, reply) in &failures {
             assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
             assert_eq!(without_echo(reply, typed), expected);
-            assert!(reply.body.contains(LOGIN_FAILED));
+            assert!(reply.body.contains(LOGIN_FAILED.zh));
             assert!(reply.set_cookie().is_none());
             assert!(reply.header(RETRY_AFTER).is_none());
         }
@@ -2380,7 +2455,7 @@ pub(crate) mod tests {
         for _ in 0..2 {
             let reply = submit_setup(&app, &body).await;
             assert_eq!(reply.status, StatusCode::BAD_REQUEST);
-            assert!(reply.body.contains(PasswordProblem::Common.message()));
+            assert!(reply.body.contains(PasswordProblem::Common.message().zh));
         }
     }
 
@@ -2417,7 +2492,7 @@ pub(crate) mod tests {
         let weak = setup_body("alice", "password", "password", SETUP_CODE);
         let rejected = submit_setup(&app, &weak).await;
         assert_eq!(rejected.status, StatusCode::BAD_REQUEST);
-        assert!(rejected.body.contains(PasswordProblem::Common.message()));
+        assert!(rejected.body.contains(PasswordProblem::Common.message().zh));
         let accepted = setup_as(&app, "alice").await;
         assert_redirect(&accepted, "/");
     }
@@ -2533,6 +2608,7 @@ pub(crate) mod tests {
             username: &user.username,
             peer: OTHER_PEER.parse::<SocketAddr>().unwrap().ip(),
             device: "",
+            lang: Lang::ZhHant,
         };
         login_succeeded(&app.state, key, user, &attempt)
             .ok()
@@ -2565,7 +2641,7 @@ pub(crate) mod tests {
         let reply = into_reply(finish_login(&app, key, &verified)).await;
 
         assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
-        assert!(reply.body.contains(LOGIN_FAILED));
+        assert!(reply.body.contains(LOGIN_FAILED.zh));
         assert!(reply.set_cookie().is_none());
         assert_secured_page(&reply);
         assert_eq!(app.session_count(), 0);
@@ -2821,7 +2897,7 @@ pub(crate) mod tests {
             let body = password_change_body(current, new, new);
             let reply = change_password(&app, &cookie, &body).await;
             assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{new}");
-            assert_alert(&reply, problem.message());
+            assert_alert(&reply, problem.message().zh);
             assert!(!reply.body.contains(WRONG_CURRENT), "{new}");
             assert!(!reply.body.contains(new), "{new}");
             assert_account_response(&reply);
@@ -3361,7 +3437,7 @@ pub(crate) mod tests {
 
     fn assert_login_failed_page(reply: &Reply) {
         assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
-        assert!(reply.body.contains(LOGIN_FAILED));
+        assert!(reply.body.contains(LOGIN_FAILED.zh));
         assert!(reply.set_cookie().is_none());
         assert_secured_page(reply);
     }
@@ -3369,7 +3445,7 @@ pub(crate) mod tests {
     fn assert_temp_rejected_page(reply: &Reply) {
         assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
         assert_alert(reply, TEMP_REJECTED);
-        assert!(!reply.body.contains(LOGIN_FAILED));
+        assert!(!reply.body.contains(LOGIN_FAILED.zh));
         assert!(reply.set_cookie().is_none());
         assert_secured_page(reply);
     }
@@ -3553,7 +3629,7 @@ pub(crate) mod tests {
                 .body
                 .contains(r#"<form method="post" action="/account/set-password">"#)
         );
-        assert!(reply.body.contains(crate::logout_form(true)));
+        assert!(reply.body.contains(crate::logout_form(true, Lang::ZhHant)));
     }
 
     #[tokio::test]
@@ -3608,7 +3684,7 @@ pub(crate) mod tests {
         for (new, problem) in attempts {
             let reply = set_password(&app, &cookie, &set_password_body(new, new)).await;
             assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{new}");
-            assert_alert(&reply, problem.message());
+            assert_alert(&reply, problem.message().zh);
             assert_account_response(&reply);
         }
         assert_eq!(app.password_hash_of("bob"), before);

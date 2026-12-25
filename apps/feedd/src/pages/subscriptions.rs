@@ -1,11 +1,83 @@
 use crate::html::{self, feed_display_name};
 use crate::level::Level;
+use crate::net::FetchError;
 use crate::store::subscriptions::Subscription;
 use auth::Viewer;
 use axum::response::Html;
-use ui::{escape, fallback_icon, icon_label, image_icon, relative_time_element};
+use ui::{Lang, Text, escape, fallback_icon, icon_label, image_icon, relative_time_element};
 
-const LEVEL_HELP: &str = r#"<p class="meta">立即：每一批都有，超過 30 個時輪流。正常：輪流出現。較少：輪流出現，篇數約是正常的 1/7。只收藏：不出現在首頁。自動：平常是正常；訂閱滿 28 天，而且最近 28 天的文章都沒打開過，就變成較少；打開 1 篇就恢復。</p>"#;
+const SUBSCRIPTIONS: Text = Text {
+    en: "Subscriptions",
+    zh: "管理訂閱",
+};
+const SUBSCRIBE: Text = Text {
+    en: "Subscribe",
+    zh: "訂閱",
+};
+const SUBSCRIPTION_LIST: Text = Text {
+    en: "Your subscriptions",
+    zh: "訂閱清單",
+};
+const EXPORT_OPML: Text = Text {
+    en: "Export OPML",
+    zh: "匯出 OPML",
+};
+const OPML_FILE: Text = Text {
+    en: "OPML file",
+    zh: "OPML 檔",
+};
+const IMPORT: Text = Text {
+    en: "Import",
+    zh: "匯入",
+};
+const URL_LABEL: Text = Text {
+    en: "Website or feed URL",
+    zh: "網站或 feed 網址",
+};
+const URL_HELP: Text = Text {
+    en: "Paste a website or feed URL. For a website, the first RSS or Atom feed on the page is used.",
+    zh: "貼上網站網址或 feed 網址都可以。貼的是網站網址時，會從頁面找出第一個 RSS 或 Atom feed。",
+};
+const LEVEL_HELP: Text = Text {
+    en: "Always: in every batch; sites take turns when there are more than 30. Normal: takes turns. Less: takes turns, with about 1/7 as many articles as Normal. Archive: never on the home page. Auto: Normal at first; becomes Less when you have been subscribed for 28 days and opened none of the articles from the last 28 days; opening one brings it back.",
+    zh: "立即：每一批都有，超過 30 個時輪流。正常：輪流出現。較少：輪流出現，篇數約是正常的 1/7。只收藏：不出現在首頁。自動：平常是正常；訂閱滿 28 天，而且最近 28 天的文章都沒打開過，就變成較少；打開 1 篇就恢復。",
+};
+const LEVEL_PREFIX: Text = Text {
+    en: "Level: ",
+    zh: "層級：",
+};
+const NO_SUBSCRIPTIONS: Text = Text {
+    en: "No subscriptions yet.",
+    zh: "還沒有任何訂閱。",
+};
+const UNSUBSCRIBE: Text = Text {
+    en: "Unsubscribe",
+    zh: "取消訂閱",
+};
+const UNSUBSCRIBE_NOTE: Text = Text {
+    en: "Articles from this website will disappear from your lists.",
+    zh: "取消後，這個網站的文章會從你的列表消失。",
+};
+const BACK: Text = Text {
+    en: "Back",
+    zh: "返回",
+};
+const FETCH_OK: Text = Text {
+    en: "OK",
+    zh: "正常",
+};
+const WAITING_FOR_FIRST_CHECK: Text = Text {
+    en: "Waiting for the first check",
+    zh: "等待第一次抓取",
+};
+const FAILED: Text = Text {
+    en: "Failed",
+    zh: "失敗",
+};
+const NO_ARTICLES_YET: Text = Text {
+    en: "no articles yet",
+    zh: "還沒有文章",
+};
 
 pub struct SubscriptionRow {
     pub subscription: Subscription,
@@ -36,37 +108,70 @@ pub fn manage_page(
     messages: &Messages,
     now: i64,
 ) -> Html<String> {
+    let lang = viewer.lang;
+    let body = manage_body(rows, messages, now, lang);
+    html::page(SUBSCRIPTIONS.get(lang), "/subscriptions", viewer, &body)
+}
+
+fn manage_body(rows: &[SubscriptionRow], messages: &Messages, now: i64, lang: Lang) -> String {
     let notice = messages
         .import_summary
-        .map(import_notice)
+        .map(|summary| import_notice(summary, lang))
         .unwrap_or_default();
     let subscribe_error = alert(messages.subscribe_error);
-    let subscribe_form = subscribe_form(messages.subscribe_url);
+    let subscribe_form = subscribe_form(messages.subscribe_url, lang);
     let import_error = alert(messages.import_error);
-    let list = subscription_list(rows, now);
-    let body = format!(
-        r#"<h1>管理訂閱</h1>{notice}<h2>訂閱</h2>{subscribe_error}{subscribe_form}<h2>OPML</h2>{import_error}{IMPORT_FORM}<p><a href="/subscriptions/export" download="subscriptions.opml">匯出 OPML</a></p><h2>訂閱清單</h2>{LEVEL_HELP}{list}"#
-    );
-    html::page("管理訂閱", "/subscriptions", viewer, &body)
+    let list = subscription_list(rows, now, lang);
+    format!(
+        r#"<h1>{}</h1>{notice}<h2>{}</h2>{subscribe_error}{subscribe_form}<h2>OPML</h2>{import_error}{}<p><a href="/subscriptions/export" download="subscriptions.opml">{}</a></p><h2>{}</h2>{}{list}"#,
+        SUBSCRIPTIONS.get(lang),
+        SUBSCRIBE.get(lang),
+        import_form(lang),
+        EXPORT_OPML.get(lang),
+        SUBSCRIPTION_LIST.get(lang),
+        level_help(lang),
+    )
+}
+
+fn level_help(lang: Lang) -> String {
+    format!(r#"<p class="meta">{}</p>"#, LEVEL_HELP.get(lang))
 }
 
 pub fn unsubscribe_page(viewer: Viewer, row: &SubscriptionRow) -> Html<String> {
+    let lang = viewer.lang;
+    let body = unsubscribe_body(row, lang);
+    html::page(UNSUBSCRIBE.get(lang), "", viewer, &body)
+}
+
+fn unsubscribe_body(row: &SubscriptionRow, lang: Lang) -> String {
     let subscription = &row.subscription;
     let label = row_label(row);
     let feed_url = escape(&subscription.feed_url);
     let action = format!("/subscriptions/{}/delete", subscription.feed_id);
-    let body = format!(
-        r#"<h1>取消訂閱</h1><p><strong>{label}</strong></p><p class="meta">{feed_url}</p><p>取消後，這個網站的文章會從你的列表消失。</p><form method="post" action="{action}"><button type="submit">取消訂閱</button></form><p><a href="/subscriptions">返回</a></p>"#
-    );
-    html::page("取消訂閱", "", viewer, &body)
+    format!(
+        r#"<h1>{title}</h1><p><strong>{label}</strong></p><p class="meta">{feed_url}</p><p>{note}</p><form method="post" action="{action}"><button type="submit">{submit}</button></form><p><a href="/subscriptions">{back}</a></p>"#,
+        title = UNSUBSCRIBE.get(lang),
+        note = UNSUBSCRIBE_NOTE.get(lang),
+        submit = UNSUBSCRIBE.get(lang),
+        back = BACK.get(lang),
+    )
 }
 
-const IMPORT_FORM: &str = r#"<form method="post" action="/subscriptions/import" enctype="multipart/form-data"><label>OPML 檔<input type="file" name="file" accept=".opml,.xml,text/x-opml,application/xml" required></label><button type="submit">匯入</button></form>"#;
+fn import_form(lang: Lang) -> String {
+    format!(
+        r#"<form method="post" action="/subscriptions/import" enctype="multipart/form-data"><label>{}<input type="file" name="file" accept=".opml,.xml,text/x-opml,application/xml" required></label><button type="submit">{}</button></form>"#,
+        OPML_FILE.get(lang),
+        IMPORT.get(lang),
+    )
+}
 
-fn subscribe_form(url: &str) -> String {
+fn subscribe_form(url: &str, lang: Lang) -> String {
     let url = escape(url);
     format!(
-        r#"<form method="post" action="/subscriptions"><label>網站或 feed 網址<input type="text" inputmode="url" autocapitalize="off" autocorrect="off" spellcheck="false" aria-describedby="url-help" name="url" required value="{url}" placeholder="https://example.com"></label><p class="meta" id="url-help">貼上網站網址或 feed 網址都可以。貼的是網站網址時，會從頁面找出第一個 RSS 或 Atom feed。</p><button type="submit">訂閱</button></form>"#
+        r#"<form method="post" action="/subscriptions"><label>{}<input type="text" inputmode="url" autocapitalize="off" autocorrect="off" spellcheck="false" aria-describedby="url-help" name="url" required value="{url}" placeholder="https://example.com"></label><p class="meta" id="url-help">{}</p><button type="submit">{}</button></form>"#,
+        URL_LABEL.get(lang),
+        URL_HELP.get(lang),
+        SUBSCRIBE.get(lang),
     )
 }
 
@@ -77,33 +182,42 @@ fn alert(message: Option<&str>) -> String {
     }
 }
 
-fn import_notice(summary: ImportSummary) -> String {
-    let skipped = match summary.skipped {
-        0 => String::new(),
-        count => format!("，略過 {count} 個（網址無效、檔案內重複或已經訂閱）"),
-    };
-    format!(
-        r#"<p role="status">已匯入 {} 個訂閱{skipped}。</p>"#,
-        summary.imported
-    )
+fn import_notice(summary: ImportSummary, lang: Lang) -> String {
+    format!(r#"<p role="status">{}</p>"#, import_sentence(summary, lang))
 }
 
-fn subscription_list(rows: &[SubscriptionRow], now: i64) -> String {
-    if rows.is_empty() {
-        return "<p>還沒有任何訂閱。</p>".to_owned();
+fn import_sentence(summary: ImportSummary, lang: Lang) -> String {
+    match (lang, summary.skipped) {
+        (Lang::En, 0) => format!("Subscriptions imported: {}.", summary.imported),
+        (Lang::En, skipped) => format!(
+            "Subscriptions imported: {}. Skipped: {skipped} (invalid URL, duplicate in the file, or already subscribed).",
+            summary.imported
+        ),
+        (Lang::ZhHant, 0) => format!("已匯入 {} 個訂閱。", summary.imported),
+        (Lang::ZhHant, skipped) => format!(
+            "已匯入 {} 個訂閱，略過 {skipped} 個（網址無效、檔案內重複或已經訂閱）。",
+            summary.imported
+        ),
     }
-    let items: String = rows.iter().map(|row| list_item(row, now)).collect();
+}
+
+fn subscription_list(rows: &[SubscriptionRow], now: i64, lang: Lang) -> String {
+    if rows.is_empty() {
+        return format!("<p>{}</p>", NO_SUBSCRIPTIONS.get(lang));
+    }
+    let items: String = rows.iter().map(|row| list_item(row, now, lang)).collect();
     format!(r#"<ul class="list cells">{items}</ul>"#)
 }
 
-fn list_item(row: &SubscriptionRow, now: i64) -> String {
+fn list_item(row: &SubscriptionRow, now: i64, lang: Lang) -> String {
     let subscription = &row.subscription;
     let feed_id = subscription.feed_id;
     let name = name_cell(row);
-    let state = state_cell(subscription, now);
-    let form = level_form(subscription);
+    let state = state_cell(subscription, now, lang);
+    let form = level_form(subscription, lang);
     format!(
-        r#"<li id="feed-{feed_id}">{name}{state}<a href="/subscriptions/{feed_id}/delete">取消訂閱</a>{form}</li>"#
+        r#"<li id="feed-{feed_id}">{name}{state}<a href="/subscriptions/{feed_id}/delete">{}</a>{form}</li>"#,
+        UNSUBSCRIBE.get(lang),
     )
 }
 
@@ -117,33 +231,53 @@ fn name_cell(row: &SubscriptionRow) -> String {
     )
 }
 
-fn state_cell(subscription: &Subscription, now: i64) -> String {
-    let line = state_line(subscription, now);
-    let level = level_line(subscription);
+fn state_cell(subscription: &Subscription, now: i64, lang: Lang) -> String {
+    let line = state_line(subscription, now, lang);
+    let level = level_line(subscription, lang);
     format!(r#"<div class="meta"><div>{line}</div>{level}</div>"#)
 }
 
-fn state_line(subscription: &Subscription, now: i64) -> String {
+fn state_line(subscription: &Subscription, now: i64, lang: Lang) -> String {
     let checked = subscription
         .checked_at
-        .map(|time| format!("{}檢查", relative_time_element(time, now)));
+        .map(|time| checked_text(&relative_time_element(time, now, lang), lang));
     let updated = match subscription.last_published_at {
-        Some(time) => Some(format!("{}更新", relative_time_element(time, now))),
-        None => checked.is_some().then(|| "還沒有文章".to_owned()),
+        Some(time) => Some(updated_text(&relative_time_element(time, now, lang), lang)),
+        None => checked
+            .is_some()
+            .then(|| NO_ARTICLES_YET.get(lang).to_owned()),
     };
-    [Some(status(subscription)), checked, updated]
+    [Some(status(subscription, lang)), checked, updated]
         .into_iter()
         .flatten()
         .collect::<Vec<_>>()
         .join(" · ")
 }
 
-fn level_line(subscription: &Subscription) -> String {
-    format!("<div>層級：{}</div>", level_text(subscription))
+fn checked_text(age: &str, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("checked {age}"),
+        Lang::ZhHant => format!("{age}檢查"),
+    }
 }
 
-fn level_text(subscription: &Subscription) -> String {
-    let label = subscription.level.label();
+fn updated_text(age: &str, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("updated {age}"),
+        Lang::ZhHant => format!("{age}更新"),
+    }
+}
+
+fn level_line(subscription: &Subscription, lang: Lang) -> String {
+    format!(
+        "<div>{}{}</div>",
+        LEVEL_PREFIX.get(lang),
+        level_text(subscription, lang)
+    )
+}
+
+fn level_text(subscription: &Subscription, lang: Lang) -> String {
+    let label = subscription.level.label().get(lang);
     if subscription.level != Level::Auto {
         return label.to_owned();
     }
@@ -152,27 +286,43 @@ fn level_text(subscription: &Subscription) -> String {
     } else {
         Level::Normal
     };
-    format!("{label}（目前是{}）", acting.label())
+    automatic_text(label, acting.label().get(lang), lang)
 }
 
-fn level_form(subscription: &Subscription) -> String {
+fn automatic_text(label: &str, acting: &str, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("{label} (now {acting})"),
+        Lang::ZhHant => format!("{label}（目前是{acting}）"),
+    }
+}
+
+fn level_form(subscription: &Subscription, lang: Lang) -> String {
     let name = escape(&display_name(subscription));
     let buttons: String = Level::ALL
         .into_iter()
-        .map(|level| level_button(level, level == subscription.level, &name))
+        .map(|level| level_button(level, level == subscription.level, &name, lang))
         .collect();
+    let legend = format!("{}{name}", LEVEL_PREFIX.get(lang));
     format!(
-        r#"<form method="post" action="/subscriptions/{}/level"><fieldset class="group"><legend class="visually-hidden">層級：{name}</legend>{buttons}</fieldset></form>"#,
+        r#"<form method="post" action="/subscriptions/{}/level"><fieldset class="group"><legend class="visually-hidden">{legend}</legend>{buttons}</fieldset></form>"#,
         subscription.feed_id
     )
 }
 
-fn level_button(level: Level, pressed: bool, name: &str) -> String {
+fn level_button(level: Level, pressed: bool, name: &str, lang: Lang) -> String {
     format!(
-        r#"<button type="submit" name="level" value="{}" aria-pressed="{pressed}">{}<span class="visually-hidden">：{name}</span></button>"#,
+        r#"<button type="submit" name="level" value="{}" aria-pressed="{pressed}">{}<span class="visually-hidden">{}</span></button>"#,
         level.as_str(),
-        level.label()
+        level.label().get(lang),
+        name_label(name, lang)
     )
+}
+
+fn name_label(name: &str, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!(": {name}"),
+        Lang::ZhHant => format!("：{name}"),
+    }
 }
 
 fn row_label(row: &SubscriptionRow) -> String {
@@ -189,29 +339,41 @@ fn icon(row: &SubscriptionRow) -> String {
     }
 }
 
-fn status(subscription: &Subscription) -> String {
+fn status(subscription: &Subscription, lang: Lang) -> String {
     match subscription.fetch_status.as_str() {
-        "ok" => "正常".to_owned(),
-        "failed" => failure(subscription.fetch_error.as_deref()),
-        _ => "等待第一次抓取".to_owned(),
+        "ok" => FETCH_OK.get(lang).to_owned(),
+        "failed" => failure(subscription.fetch_error.as_deref(), lang),
+        _ => WAITING_FOR_FIRST_CHECK.get(lang).to_owned(),
     }
 }
 
-fn failure(reason: Option<&str>) -> String {
+fn failure(code: Option<&str>, lang: Lang) -> String {
+    let reason = code
+        .and_then(FetchError::from_code)
+        .map(|error| error.message(lang));
     let text = match reason {
-        Some(reason) => format!("失敗：{}", escape(reason)),
-        None => "失敗".to_owned(),
+        Some(reason) => failed_with_reason(&escape(&reason), lang),
+        None => FAILED.get(lang).to_owned(),
     };
     format!(r#"<span class="error">{text}</span>"#)
+}
+
+fn failed_with_reason(reason: &str, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("Failed: {reason}"),
+        Lang::ZhHant => format!("失敗：{reason}"),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ui::Lang;
 
     const SIGNED_IN: Viewer = Viewer {
         can_log_out: true,
         is_admin: false,
+        lang: Lang::ZhHant,
     };
     const NOW: i64 = 1_700_000_000;
     const MINUTE: i64 = 60;
@@ -264,8 +426,8 @@ mod tests {
         let html = render(&[updated], &Messages::default());
         let expected = format!(
             r#"<div class="meta"><div>正常 · {}檢查 · {}更新</div>"#,
-            relative_time_element(NOW - 27 * MINUTE, NOW),
-            relative_time_element(NOW - 2 * HOUR, NOW),
+            relative_time_element(NOW - 27 * MINUTE, NOW, Lang::ZhHant),
+            relative_time_element(NOW - 2 * HOUR, NOW, Lang::ZhHant),
         );
         assert!(html.contains(&expected), "{html}");
     }
@@ -283,19 +445,19 @@ mod tests {
         let html = render(&[updated], &Messages::default());
         assert!(html.contains(&format!(
             r#"<div class="meta"><div>正常 · {}更新</div>"#,
-            relative_time_element(NOW - 2 * HOUR, NOW),
+            relative_time_element(NOW - 2 * HOUR, NOW, Lang::ZhHant),
         )));
     }
 
     #[test]
     fn failed_feed_still_shows_both_times() {
-        let mut failed = checked_row(2, "failed", Some("伺服器回應 HTTP 503"));
+        let mut failed = checked_row(2, "failed", Some("status-503"));
         failed.subscription.last_published_at = Some(NOW - 2 * HOUR);
         let html = render(&[failed], &Messages::default());
         assert!(html.contains(&format!(
             r#"<div class="meta"><div><span class="error">失敗：伺服器回應 HTTP 503</span> · {}檢查 · {}更新</div>"#,
-            relative_time_element(NOW - 27 * MINUTE, NOW),
-            relative_time_element(NOW - 2 * HOUR, NOW),
+            relative_time_element(NOW - 27 * MINUTE, NOW, Lang::ZhHant),
+            relative_time_element(NOW - 2 * HOUR, NOW, Lang::ZhHant),
         )));
     }
 
@@ -303,7 +465,7 @@ mod tests {
     fn list_item_shows_three_fetch_states() {
         let rows = [
             row(1, "ok", None),
-            row(2, "failed", Some("伺服器回應 HTTP 503")),
+            row(2, "failed", Some("status-503")),
             row(3, "pending", None),
         ];
         let html = render(&rows, &Messages::default());
@@ -448,7 +610,7 @@ mod tests {
         for raw in ["<script>", "<img src=x", "\"><b>", "\"><i>"] {
             assert!(!html.contains(raw), "{raw}");
         }
-        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(html.contains(r#"<span class="error">失敗</span>"#));
     }
 
     #[test]
@@ -561,7 +723,7 @@ mod tests {
             skipped: 0,
         };
         assert_eq!(
-            import_notice(clean),
+            import_notice(clean, Lang::ZhHant),
             r#"<p role="status">已匯入 2 個訂閱。</p>"#
         );
     }

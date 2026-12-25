@@ -35,6 +35,24 @@ pub fn assert_contract(html: &str) {
     );
 }
 
+pub fn assert_no_chinese(html: &str) {
+    let found = html.lines().find(|line| line.chars().any(is_chinese));
+    if let Some(line) = found {
+        let text: String = line.chars().filter(|&c| is_chinese(c)).collect();
+        panic!("Chinese text {text:?} in {line}");
+    }
+}
+
+fn is_chinese(character: char) -> bool {
+    matches!(
+        character,
+        '\u{3000}'..='\u{303f}'
+            | '\u{3400}'..='\u{9fff}'
+            | '\u{f900}'..='\u{faff}'
+            | '\u{ff00}'..='\u{ffef}'
+    )
+}
+
 fn violations(html: &str) -> Vec<String> {
     let mut found = Vec::new();
     let mut tags = Vec::new();
@@ -275,7 +293,7 @@ fn target_violation(tags: &[Tag], invoker: &Tag, target: &str) -> Option<String>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{bare_page, page};
+    use crate::{Lang, Page, bare_page, page};
 
     fn accepted(html: &str) {
         let found = violations(html);
@@ -633,23 +651,39 @@ mod tests {
         assert_contract(r#"<p class="meta">y</p>"#);
     }
 
+    fn shell_page(title: &str, body: &str) -> String {
+        page(&Page {
+            lang: Lang::ZhHant,
+            title,
+            header: r#"<header><a href="/">app</a></header>"#,
+            body,
+            footer: "",
+        })
+        .0
+    }
+
     #[test]
     fn both_shells_satisfy_the_contract() {
-        assert_contract(
-            &page(
-                "首頁",
-                r#"<header><a href="/">app</a></header>"#,
-                "<h1>x</h1>",
-                "",
-            )
-            .0,
-        );
-        assert_contract(&bare_page("登入", "<h1>x</h1>").0);
+        assert_contract(&shell_page("首頁", "<h1>x</h1>"));
+        assert_contract(&bare_page(Lang::ZhHant, "登入", "<h1>x</h1>").0);
     }
 
     #[test]
     fn a_page_with_footnote_popovers_satisfies_the_contract() {
         let body = r#"<article><p>a<sup><button type="button" popovertarget="note-7-1"><span class="visually-hidden">註腳 </span>1</button></sup></p></article><div popover id="note-7-1"><p>x</p></div>"#;
-        assert_contract(&page("文章", r#"<header><a href="/">app</a></header>"#, body, "").0);
+        assert_contract(&shell_page("文章", body));
+    }
+
+    #[test]
+    fn text_without_chinese_passes() {
+        assert_no_chinese("<p>Feeds · 1/7 — éàü [Image]</p>");
+    }
+
+    #[test]
+    fn chinese_characters_and_full_width_punctuation_are_rejected() {
+        for text in ["帳", "。", "：", "（", "〔", "\u{3000}", "\u{f900}"] {
+            let checked = std::panic::catch_unwind(|| assert_no_chinese(text));
+            assert!(checked.is_err(), "{text}");
+        }
     }
 }

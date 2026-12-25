@@ -1,4 +1,5 @@
 use std::sync::LazyLock;
+use ui::Text;
 
 const MIN_PASSWORD_LENGTH: usize = 8;
 const MIN_USERNAME_LENGTH_TO_CHECK: usize = 3;
@@ -14,11 +15,20 @@ pub(crate) enum PasswordProblem {
 }
 
 impl PasswordProblem {
-    pub(crate) fn message(&self) -> &'static str {
+    pub(crate) fn message(&self) -> Text {
         match self {
-            Self::TooShort => "密碼至少需要 8 個字元",
-            Self::ContainsUsername => "密碼不能包含使用者名稱",
-            Self::Common => "這個密碼太常見，請換一個",
+            Self::TooShort => Text {
+                en: "The password needs at least 8 characters",
+                zh: "密碼至少需要 8 個字元",
+            },
+            Self::ContainsUsername => Text {
+                en: "The password cannot contain the username",
+                zh: "密碼不能包含使用者名稱",
+            },
+            Self::Common => Text {
+                en: "This password is too common. Choose another one.",
+                zh: "這個密碼太常見，請換一個",
+            },
         }
     }
 }
@@ -132,13 +142,16 @@ mod tests {
 
     #[test]
     fn messages_tell_which_rule_failed() {
-        assert_eq!(PasswordProblem::TooShort.message(), "密碼至少需要 8 個字元");
         assert_eq!(
-            PasswordProblem::ContainsUsername.message(),
+            PasswordProblem::TooShort.message().zh,
+            "密碼至少需要 8 個字元"
+        );
+        assert_eq!(
+            PasswordProblem::ContainsUsername.message().zh,
             "密碼不能包含使用者名稱"
         );
         assert_eq!(
-            PasswordProblem::Common.message(),
+            PasswordProblem::Common.message().zh,
             "這個密碼太常見，請換一個"
         );
     }

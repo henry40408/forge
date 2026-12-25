@@ -1,6 +1,6 @@
 use crate::favicon::{self, Found, Lookup};
 use crate::ingest::{self, FeedToFetch, FetchOutcome, SaveOutcome};
-use crate::net::{Conditional, Fetcher};
+use crate::net::{Conditional, FetchError, Fetcher};
 use crate::state::lock_db;
 use crate::store::favicons::{self, DueFavicon, Icon};
 use crate::store::feeds::{self, FetchResult};
@@ -14,7 +14,6 @@ use url::Url;
 
 const FULL_PASS_INTERVAL_SECONDS: i64 = 60 * 60;
 const FAILED: &str = "failed";
-const INTERNAL_ERROR: &str = "處理 feed 時發生內部錯誤";
 
 type FeedLister = fn(&Connection) -> rusqlite::Result<Vec<FeedToFetch>>;
 
@@ -206,9 +205,10 @@ fn record_internal_error(
     clock: fn() -> i64,
 ) -> rusqlite::Result<()> {
     let mut conn = lock_db(db);
+    let code = FetchError::Internal.code();
     let result = FetchResult {
         status: FAILED,
-        error: Some(INTERNAL_ERROR),
+        error: Some(&code),
         checked_at: clock(),
     };
     let tx = conn.transaction()?;
@@ -689,7 +689,7 @@ mod tests {
         assert!(is_ok(&db, ids[0]));
         assert_eq!(
             status(&db, ids[1]),
-            ("failed".to_owned(), Some(INTERNAL_ERROR.to_owned()))
+            ("failed".to_owned(), Some(FetchError::Internal.code()))
         );
         assert_eq!(feed_checked_at(&db, ids[1]), Some(START));
         assert!(is_ok(&db, ids[2]));
@@ -937,7 +937,7 @@ mod tests {
         full_pass(&context);
         failing.store(true, Ordering::SeqCst);
         full_pass(&context);
-        let reason = Some("伺服器回應 HTTP 500".to_owned());
+        let reason = Some("status-500".to_owned());
         for feed in [alice, bob] {
             assert_eq!(status(&db, feed), ("failed".to_owned(), reason.clone()));
             assert_eq!(article_ids(&db, feed).len(), 2);
@@ -1028,7 +1028,7 @@ mod tests {
         let (alice, bob) = add_copies(&db, FEED_URL);
         let groups = group_by_url(feeds::all_feeds(&lock_db(&db)).unwrap());
         run_pass(&db, &groups, |_| panic!("boom"), fixed_clock);
-        let failed = ("failed".to_owned(), Some(INTERNAL_ERROR.to_owned()));
+        let failed = ("failed".to_owned(), Some(FetchError::Internal.code()));
         assert_eq!(status(&db, alice), failed);
         assert_eq!(status(&db, bob), failed);
     }

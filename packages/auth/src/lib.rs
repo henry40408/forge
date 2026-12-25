@@ -21,7 +21,11 @@ mod temp_password;
 mod throttle;
 mod users;
 
+#[cfg(test)]
+mod english;
+
 use axum::response::Html;
+use ui::{Lang, Text};
 
 pub use current_user::CurrentUser;
 pub use routes::{Auth, require_same_origin};
@@ -30,13 +34,26 @@ pub use routes::{Auth, require_same_origin};
 pub struct Viewer {
     pub can_log_out: bool,
     pub is_admin: bool,
+    pub lang: Lang,
 }
 
 pub type PageShell = fn(title: &str, current: &str, viewer: Viewer, body: &str) -> Html<String>;
 
-pub const ACCOUNT_LINK: (&str, &str) = ("/account", "帳號");
+pub const ACCOUNT_LINK: (&str, Text) = (
+    "/account",
+    Text {
+        en: "Account",
+        zh: "帳號",
+    },
+);
 
-pub const USERS_LINK: (&str, &str) = ("/account/users", "使用者");
+pub const USERS_LINK: (&str, Text) = (
+    "/account/users",
+    Text {
+        en: "Users",
+        zh: "使用者",
+    },
+);
 
 pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_users_and_sessions.sql"),
@@ -49,14 +66,25 @@ pub const PAGE_CSP: &str = "default-src 'none'; style-src 'self'; img-src 'self'
 pub fn nav_links(viewer: Viewer) -> Vec<(&'static str, &'static str)> {
     let account = viewer.can_log_out.then_some(ACCOUNT_LINK);
     let users = authz::can_manage_users(viewer).then_some(USERS_LINK);
-    account.into_iter().chain(users).collect()
+    account
+        .into_iter()
+        .chain(users)
+        .map(|(href, label)| (href, label.get(viewer.lang)))
+        .collect()
 }
 
-pub fn logout_form(can_log_out: bool) -> &'static str {
+pub fn logout_form(can_log_out: bool, lang: Lang) -> &'static str {
     if !can_log_out {
         return "";
     }
-    r#"<form method="post" action="/logout"><button type="submit">登出</button></form>"#
+    match lang {
+        Lang::En => {
+            r#"<form method="post" action="/logout"><button type="submit">Sign out</button></form>"#
+        }
+        Lang::ZhHant => {
+            r#"<form method="post" action="/logout"><button type="submit">登出</button></form>"#
+        }
+    }
 }
 
 #[cfg(test)]
@@ -67,20 +95,21 @@ mod tests {
     #[test]
     fn logout_form_posts_to_logout_when_the_user_can_log_out() {
         assert_eq!(
-            logout_form(true),
+            logout_form(true, Lang::ZhHant),
             r#"<form method="post" action="/logout"><button type="submit">登出</button></form>"#
         );
     }
 
     #[test]
     fn logout_form_is_empty_when_the_user_cannot_log_out() {
-        assert_eq!(logout_form(false), "");
+        assert_eq!(logout_form(false, Lang::ZhHant), "");
     }
 
     fn viewer(can_log_out: bool, is_admin: bool) -> Viewer {
         Viewer {
             can_log_out,
             is_admin,
+            lang: Lang::ZhHant,
         }
     }
 

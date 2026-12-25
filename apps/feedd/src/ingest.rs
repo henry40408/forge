@@ -82,7 +82,7 @@ fn apply_outcome(tx: &Connection, save: &SaveOutcome<'_>) -> rusqlite::Result<()
             Ok(())
         }
         FetchOutcome::Failed(error) => {
-            let reason = error.to_string();
+            let reason = error.code();
             set_result(tx, save, FAILED, Some(&reason))?;
             Ok(())
         }
@@ -327,7 +327,7 @@ mod tests {
         assert_eq!(article_count(&conn), 2);
         assert_eq!(
             feed_state(&conn, id),
-            ("failed".to_owned(), Some("伺服器回應 HTTP 500".to_owned()))
+            ("failed".to_owned(), Some("status-500".to_owned()))
         );
         assert_eq!(checked_at(&conn, id), Some(NOW));
         let before = conn.total_changes();
