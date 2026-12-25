@@ -52,6 +52,7 @@
 - Every command has a time limit; after two failures, skip it and report it unverified.
 - Each round starts a fresh agent; agents hand off through files, not by resuming.
 - Performance experiments use release builds.
+- Database experiments start with a cold cache and count the pages read.
 - Build time compares rebuilds of the changed crates on an idle machine.
 
 ## Shortcuts

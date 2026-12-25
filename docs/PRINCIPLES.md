@@ -33,6 +33,7 @@
 
 ## Database
 
+- Design for slow storage: reading few pages over fast queries on a warm cache
 - SQLite over Database servers
 - Plain SQL migrations over Migration DSL
 - Forward-only migrations
