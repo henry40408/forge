@@ -1,6 +1,7 @@
 mod articles;
 mod favicons;
 mod images;
+mod search;
 mod sites;
 pub(crate) mod subscriptions;
 
@@ -20,6 +21,7 @@ pub fn router(state: AppState) -> Router {
     let app = Router::new()
         .merge(articles::router())
         .merge(sites::router())
+        .merge(search::router())
         .merge(subscriptions::router())
         .merge(favicons::router())
         .merge(images::router())
