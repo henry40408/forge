@@ -74,6 +74,7 @@ fn the_guard_sees_the_shipped_stylesheet_and_script() {
         "local-time.js",
         "reading-position.js",
         "refresh-on-return.js",
+        "pick-rows.js",
     ] {
         let expected = Path::new(UI_STATIC).join(shipped);
         assert!(files.contains(&expected), "{}", expected.display());

@@ -17,4 +17,7 @@
   };
 
   document.querySelectorAll("time[datetime]").forEach(localize);
+  document.querySelectorAll("input[data-utc-offset]").forEach((input) => {
+    input.value = String(-new Date().getTimezoneOffset());
+  });
 })();
