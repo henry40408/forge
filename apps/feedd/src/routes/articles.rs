@@ -120,8 +120,8 @@ fn load_article(
     else {
         return Ok(None);
     };
-    if mark_read && !article.is_read {
-        read_marks::mark(&conn, user_id, article_id, now()).map_err(internal)?;
+    if mark_read {
+        read_marks::open(&conn, user_id, article_id, now()).map_err(internal)?;
     }
     let icon =
         favicons::find_for_user(&conn, user_id, article.summary.feed_id).map_err(internal)?;
@@ -392,7 +392,7 @@ mod tests {
             .await;
         let body = text(response).await;
         assert!(!body.contains("alert(1)"));
-        assert_eq!(body.matches("<script").count(), 3);
+        assert_eq!(body.matches("<script").count(), 4);
         assert!(body.contains(r#"<script src="/ui/local-time.js?v="#));
         assert!(body.contains(r#"<script src="/ui/reading-position.js?v="#));
         assert_eq!(body.matches("<article data-remember-position>").count(), 1);
@@ -731,11 +731,11 @@ mod tests {
             .get_with_cookie(&format!("/articles/{article}"), &cookie)
             .await;
         let after = now();
-        let read_at: i64 = harness
+        let opened_at: i64 = harness
             .conn()
-            .query_row("SELECT read_at FROM read_articles", [], |row| row.get(0))
+            .query_row("SELECT opened_at FROM read_articles", [], |row| row.get(0))
             .unwrap();
-        assert!((before..=after).contains(&read_at));
+        assert!((before..=after).contains(&opened_at));
     }
 
     #[tokio::test]
@@ -973,8 +973,8 @@ mod tests {
         let article = number(&app, "SELECT min(id) FROM articles WHERE title = 'Opened'");
         app.send(get("alice", &format!("/articles/{article}")))
             .await;
-        let read_at = number(&app, "SELECT read_at FROM read_articles");
-        let same_batch = rotation::batch_start(read_at) + rotation::BATCH_SECONDS - 1;
+        let opened_at = number(&app, "SELECT opened_at FROM read_articles");
+        let same_batch = rotation::batch_start(opened_at) + rotation::BATCH_SECONDS - 1;
         let next_batch = same_batch + 1;
         let batch_after = next_batch + rotation::BATCH_SECONDS;
         let muted = format!(r#"<li class="muted"><h2><a href="/articles/{article}">"#);

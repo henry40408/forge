@@ -1,10 +1,12 @@
 use crate::html::{self, feed_display_name, site_icon};
 use crate::pages::articles::{ItemView, article_item, no_articles};
+use crate::query;
 use crate::store::articles::{Cursor, FeedArticle};
 use crate::store::sites::Site;
 use auth::Viewer;
 use axum::response::Html;
 use ui::{Lang, Text, escape, icon_label};
+use url::form_urlencoded::Serializer;
 
 const WEBSITE: Text = Text {
     en: "Website",
@@ -13,6 +15,10 @@ const WEBSITE: Text = Text {
 const MANAGE: Text = Text {
     en: "Subscriptions",
     zh: "管理訂閱",
+};
+const SEARCH_SITE: Text = Text {
+    en: "Search this site",
+    zh: "搜尋這個網站",
 };
 const PAGES: Text = Text {
     en: "Pages",
@@ -43,11 +49,25 @@ pub fn site_page(viewer: Viewer, page: &SitePage) -> Html<String> {
         .unwrap_or_default();
     let website = WEBSITE.get(lang);
     let manage = MANAGE.get(lang);
+    let search = search_link(&name, lang);
     let body = format!(
-        r#"<h1>{}</h1><p class="meta"><a href="{site_url}" target="_blank" rel="noopener noreferrer">{website}</a> · <a href="/subscriptions#feed-{feed_id}">{manage}</a></p>{articles}{older}"#,
+        r#"<h1>{}</h1><p class="meta"><a href="{site_url}" target="_blank" rel="noopener noreferrer">{website}</a>{search} · <a href="/subscriptions#feed-{feed_id}">{manage}</a></p>{articles}{older}"#,
         icon_label(&icon, &name),
     );
     html::page(&name, "", viewer, &body)
+}
+
+fn search_link(site_name: &str, lang: Lang) -> String {
+    let Some(condition) = query::site_condition(site_name) else {
+        return String::new();
+    };
+    let query = Serializer::new(String::new())
+        .append_pair("q", &condition)
+        .finish();
+    format!(
+        r#" · <a href="/search?{query}">{}</a>"#,
+        SEARCH_SITE.get(lang)
+    )
 }
 
 fn article_list(articles: &[FeedArticle], lang: Lang) -> String {
@@ -70,10 +90,9 @@ fn item(article: &FeedArticle, lang: Lang) -> String {
 
 fn older_link(feed_id: i64, cursor: &Cursor, lang: Lang) -> String {
     format!(
-        r#"<nav aria-label="{}"><a href="/sites/{feed_id}?before={}.{}">{}</a></nav>"#,
+        r#"<nav aria-label="{}"><a href="/sites/{feed_id}?before={}">{}</a></nav>"#,
         PAGES.get(lang),
-        cursor.published_at,
-        cursor.id,
+        cursor.to_param(),
         OLDER.get(lang)
     )
 }
@@ -139,7 +158,7 @@ mod tests {
         assert!(html.contains(
             r#"<h1><span><span class="icon" aria-hidden="true">小</span><span>小明的技術筆記</span></span></h1>"#
         ));
-        assert!(html.contains(r#"<p class="meta"><a href="https://example.com/" target="_blank" rel="noopener noreferrer">網站</a> · <a href="/subscriptions#feed-3">管理訂閱</a></p>"#));
+        assert!(html.contains(r#"<p class="meta"><a href="https://example.com/" target="_blank" rel="noopener noreferrer">網站</a> · <a href="/search?q=site%3A%22%E5%B0%8F%E6%98%8E%E7%9A%84%E6%8A%80%E8%A1%93%E7%AD%86%E8%A8%98%22">搜尋這個網站</a> · <a href="/subscriptions#feed-3">管理訂閱</a></p>"#));
         assert!(html.contains("<title>小明的技術筆記</title>"));
     }
 

@@ -36,6 +36,8 @@
   --gutter: clamp(1rem, 4vw, 3rem);
   --label-column: minmax(0, 1fr);
   --content-column: minmax(0, 3fr);
+  --aside-column: 22rem;
+  --fill-track: minmax(0, 1fr);
   --card-columns: repeat(12, minmax(0, 1fr));
   --rule-hair: 1px;
   --rule-strong: 2px;
@@ -534,6 +536,16 @@ input[type="file"] {
   padding: var(--space-1);
 }
 
+input[type="checkbox"] {
+  flex: none;
+  width: var(--space-5);
+  height: var(--space-5);
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  accent-color: var(--color-text);
+}
+
 button,
 input::file-selector-button {
   min-height: var(--control-height);
@@ -584,6 +596,117 @@ input::file-selector-button:hover {
   color: var(--color-bg);
   text-decoration: underline;
   text-decoration-thickness: var(--rule-strong);
+}
+
+form:has(> .bar) {
+  max-width: none;
+}
+
+.bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-4);
+  padding: var(--space-2) 0;
+  border-top: var(--rule-strong) solid var(--color-text);
+  border-bottom: var(--rule-hair) solid var(--color-rule);
+  background: var(--color-bg);
+}
+
+.bar .group {
+  margin: 0;
+}
+
+.bar button {
+  min-height: 0;
+  padding: var(--space-1) var(--space-3);
+}
+
+@media (min-height: 30rem) {
+  html:has(.bar) {
+    scroll-padding-top: calc(2 * var(--space-8));
+  }
+
+  .bar {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+  }
+}
+
+.picks {
+  margin: 0 0 var(--space-5);
+  padding: 0;
+  list-style: none;
+}
+
+.picks > li {
+  display: grid;
+  grid-template-columns: auto var(--fill-track);
+  gap: 0 var(--space-3);
+  align-items: start;
+  padding: var(--space-2) 0;
+  border-bottom: var(--rule-hair) solid var(--color-rule);
+}
+
+.picks > li > input {
+  margin-top: calc(var(--space-1) / 2);
+}
+
+.picks > li > .meta {
+  grid-column: 2;
+}
+
+.picks > li > p {
+  grid-column: 2;
+  margin: 0;
+  font-size: var(--text-sm);
+}
+
+.picks a {
+  text-decoration: none;
+}
+
+.picks a:hover {
+  text-decoration: underline;
+}
+
+@media (min-width: 64rem) {
+  .picks > li {
+    grid-template-columns: auto var(--fill-track) var(--aside-column);
+    grid-template-rows: auto var(--fill-track);
+  }
+
+  .picks > li > .meta {
+    grid-column: 3;
+    grid-row: 1 / span 2;
+  }
+
+  .picks > li > p {
+    grid-row: 2;
+  }
+}
+
+mark {
+  background: none;
+  color: var(--color-text);
+  font-weight: var(--weight-bold);
+}
+
+main > details {
+  max-width: var(--measure);
+  margin: 0 0 var(--space-5);
+  font-size: var(--text-sm);
+}
+
+main > details > summary {
+  padding: var(--space-1) 0;
+  cursor: pointer;
+}
+
+main > details > .list {
+  margin: var(--space-2) 0 0;
+  border-top: var(--rule-hair) solid var(--color-rule);
 }
 
 article {

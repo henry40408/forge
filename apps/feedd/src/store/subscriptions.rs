@@ -65,7 +65,7 @@ pub fn list_for_user(
 mod tests {
     use super::*;
     use crate::html::feed_display_name;
-    use crate::store::articles::{NewArticle, find_for_user, insert_new};
+    use crate::store::articles::{NewArticle, insert_new};
     use crate::store::read_marks;
     use crate::store::test_support::{add_feed, add_user, open};
 
@@ -102,9 +102,9 @@ mod tests {
     }
 
     fn is_read(conn: &Connection, user_id: i64, article_id: i64) -> bool {
-        find_for_user(conn, user_id, article_id)
+        let sql = "SELECT EXISTS (SELECT 1 FROM read_articles r JOIN articles a ON a.id = r.article_id JOIN feeds f ON f.id = a.feed_id WHERE f.user_id = ?1 AND a.id = ?2)";
+        conn.query_row(sql, [user_id, article_id], |row| row.get(0))
             .unwrap()
-            .is_some_and(|article| article.is_read)
     }
 
     fn read_mark_articles(conn: &Connection) -> Vec<i64> {
@@ -239,7 +239,7 @@ mod tests {
         let in_kept = add_article(&conn, kept);
         let in_bobs = add_article(&conn, bobs);
         for (user, article) in [(alice, in_removed), (alice, in_kept), (bob, in_bobs)] {
-            read_marks::mark(&conn, user, article, 1).unwrap();
+            read_marks::open(&conn, user, article, 1).unwrap();
         }
         assert_eq!(read_mark_articles(&conn).len(), 3);
         assert!(unsubscribe(&conn, alice, removed).unwrap());
@@ -252,7 +252,7 @@ mod tests {
         let alice = add_user(&conn, "alice");
         let feed = add_feed(&conn, alice, URL);
         let article = add_article(&conn, feed);
-        read_marks::mark(&conn, alice, article, 1).unwrap();
+        read_marks::open(&conn, alice, article, 1).unwrap();
         assert!(is_read(&conn, alice, article));
         assert!(unsubscribe(&conn, alice, feed).unwrap());
         let resubscribed = add_feed(&conn, alice, URL);
@@ -269,7 +269,7 @@ mod tests {
         let alice = add_user(&conn, "alice");
         let feed = add_feed(&conn, alice, URL);
         let article = add_article(&conn, feed);
-        read_marks::mark(&conn, alice, article, 1).unwrap();
+        read_marks::open(&conn, alice, article, 1).unwrap();
         assert_eq!(count(&conn, "read_articles"), 1);
         assert!(unsubscribe(&conn, alice, feed).unwrap());
         assert_eq!(count(&conn, "read_articles"), 0);
@@ -281,7 +281,7 @@ mod tests {
         let alice = add_user(&conn, "alice");
         let feed = add_feed(&conn, alice, URL);
         let article = add_article(&conn, feed);
-        read_marks::mark(&conn, alice, article, 1).unwrap();
+        read_marks::open(&conn, alice, article, 1).unwrap();
         let tx = conn.transaction().unwrap();
         assert!(unsubscribe(&tx, alice, feed).unwrap());
         drop(tx);

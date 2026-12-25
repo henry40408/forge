@@ -54,6 +54,11 @@ const ALLOWED_LITERALS: &[Allowed] = &[
         literal: "64rem",
     },
     Allowed {
+        selector: "",
+        property: "@media",
+        literal: "30rem",
+    },
+    Allowed {
         selector: ".visually-hidden",
         property: "width",
         literal: "1px",

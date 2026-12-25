@@ -3,7 +3,7 @@ use rusqlite::{Connection, Row, named_params, params};
 
 macro_rules! is_less {
     () => {
-        "(f.level = 'less' OR (f.level = 'auto' AND coalesce(f.counting_since, :start) <= :start - 28 * 86400 AND NOT EXISTS (SELECT 1 FROM articles o JOIN read_articles r ON r.article_id = o.id WHERE o.feed_id = f.id AND o.published_at >= :start - 28 * 86400 AND r.read_at < :start)))"
+        "(f.level = 'less' OR (f.level = 'auto' AND coalesce(f.counting_since, :start) <= :start - 28 * 86400 AND NOT EXISTS (SELECT 1 FROM articles o JOIN read_articles r ON r.article_id = o.id WHERE o.feed_id = f.id AND o.published_at >= :start - 28 * 86400 AND r.opened_at < :start)))"
     };
 }
 
@@ -12,10 +12,10 @@ pub(crate) use is_less;
 const CANDIDATES_SQL: &str = concat!(
     "WITH sites AS MATERIALIZED (SELECT f.id, row_number() OVER (ORDER BY f.id) - 1 AS rank, f.counting_since, f.level = 'now' AS is_now, ",
     is_less!(),
-    " AS is_less FROM feeds f WHERE f.user_id = :user AND f.level <> 'saved') SELECT a.id, a.feed_id, s.rank, s.is_now, s.is_less FROM sites s JOIN articles a ON a.id IN (SELECT x.id FROM articles x LEFT JOIN read_articles r ON r.article_id = x.id WHERE x.feed_id = s.id AND x.published_at >= :start - 14 * 86400 AND (x.fetched_at < :start OR x.fetched_at <= s.counting_since) AND (r.read_at IS NULL OR r.read_at >= :start) ORDER BY x.published_at DESC, x.id DESC LIMIT 30) ORDER BY a.feed_id, a.published_at DESC, a.id DESC"
+    " AS is_less FROM feeds f WHERE f.user_id = :user AND f.level <> 'saved') SELECT a.id, a.feed_id, s.rank, s.is_now, s.is_less FROM sites s JOIN articles a ON a.id IN (SELECT x.id FROM articles x LEFT JOIN read_articles r ON r.article_id = x.id WHERE x.feed_id = s.id AND x.published_at >= :start - 14 * 86400 AND (x.fetched_at < :start OR x.fetched_at <= s.counting_since) AND (r.article_id IS NULL OR r.opened_at >= :start) ORDER BY x.published_at DESC, x.id DESC LIMIT 30) ORDER BY a.feed_id, a.published_at DESC, a.id DESC"
 );
 
-const KEPT_SQL: &str = "SELECT a.id, a.feed_id FROM read_articles r JOIN articles a ON a.id = r.article_id JOIN feeds f ON f.id = a.feed_id WHERE f.user_id = :user AND f.level <> 'saved' AND r.read_at >= :start - 600 AND r.read_at < :start AND a.published_at >= :start - 14 * 86400 ORDER BY a.published_at DESC, a.id DESC LIMIT 30";
+const KEPT_SQL: &str = "SELECT a.id, a.feed_id FROM read_articles r JOIN articles a ON a.id = r.article_id JOIN feeds f ON f.id = a.feed_id WHERE f.user_id = :user AND f.level <> 'saved' AND r.opened_at >= :start - 600 AND r.opened_at < :start AND a.published_at >= :start - 14 * 86400 ORDER BY a.published_at DESC, a.id DESC LIMIT 30";
 
 const CARDS_SQL: &str = "SELECT a.id, a.feed_id, f.title, f.url, v.version, a.title, a.published_at, substr(a.content, 1, 65536), r.article_id IS NOT NULL FROM articles a CROSS JOIN feeds f ON f.id = a.feed_id LEFT JOIN favicons v ON v.feed_id = f.id LEFT JOIN read_articles r ON r.article_id = a.id WHERE f.user_id = ?1 AND a.id IN (SELECT value FROM json_each(?2)) ORDER BY a.published_at DESC, a.id DESC";
 
@@ -71,7 +71,7 @@ pub fn has_shown_sites(conn: &Connection, user_id: i64) -> rusqlite::Result<bool
     conn.query_row(HAS_SHOWN_SITES_SQL, [user_id], |row| row.get(0))
 }
 
-fn json_array(ids: &[i64]) -> String {
+pub(super) fn json_array(ids: &[i64]) -> String {
     let ids: Vec<String> = ids.iter().map(i64::to_string).collect();
     format!("[{}]", ids.join(","))
 }
@@ -198,7 +198,7 @@ mod tests {
             body: &[1],
         };
         favicons::store(&conn, alices_feed, icon, 9).unwrap();
-        read_marks::mark(&conn, alice, alices, 1).unwrap();
+        read_marks::open(&conn, alice, alices, 1).unwrap();
         let card = &cards(&conn, alice, &[alices]).unwrap()[0];
         assert_eq!(card.icon_version, Some(9));
         assert!(card.is_read);
@@ -322,7 +322,7 @@ mod tests {
         for (offset, shown) in AROUND.into_iter().zip([false, true, true]) {
             let (conn, user, _) = lone_site("normal", None);
             let article = candidate_ids(&conn, user)[0];
-            read_marks::mark(&conn, user, article, START + offset).unwrap();
+            read_marks::open(&conn, user, article, START + offset).unwrap();
             assert_eq!(candidate_ids(&conn, user).len() == 1, shown, "{offset}");
         }
     }
@@ -332,7 +332,7 @@ mod tests {
         let (conn, user, feed) = lone_site("auto", Some(START - AUTO_WINDOW - DAY));
         let before = candidate_ids(&conn, user);
         assert!(only_is_less(&conn, user));
-        read_marks::mark(&conn, user, before[0], START + 1).unwrap();
+        read_marks::open(&conn, user, before[0], START + 1).unwrap();
         add_dated(&conn, feed, START - 50, START + 1);
         assert_eq!(candidate_ids(&conn, user), before);
         assert!(only_is_less(&conn, user));
@@ -357,7 +357,7 @@ mod tests {
         for (offset, less) in AROUND.into_iter().zip([true, false, false]) {
             let (conn, user, feed) = lone_site("auto", Some(START - 2 * AUTO_WINDOW));
             let opened = add_dated(&conn, feed, START - AUTO_WINDOW + offset, START - DAY);
-            read_marks::mark(&conn, user, opened, START - DAY).unwrap();
+            read_marks::open(&conn, user, opened, START - DAY).unwrap();
             assert_eq!(only_is_less(&conn, user), less, "{offset}");
         }
     }
@@ -367,7 +367,7 @@ mod tests {
         for (offset, less) in AROUND.into_iter().zip([false, true, true]) {
             let (conn, user, feed) = lone_site("auto", Some(START - 2 * AUTO_WINDOW));
             let opened = add_dated(&conn, feed, START - SHOWN_WINDOW - DAY, START - DAY);
-            read_marks::mark(&conn, user, opened, START + offset).unwrap();
+            read_marks::open(&conn, user, opened, START + offset).unwrap();
             assert_eq!(only_is_less(&conn, user), less, "{offset}");
         }
     }
@@ -398,7 +398,7 @@ mod tests {
         ] {
             let (conn, user, _) = lone_site("normal", None);
             let article = candidate_ids(&conn, user)[0];
-            read_marks::mark(&conn, user, article, read_at).unwrap();
+            read_marks::open(&conn, user, article, read_at).unwrap();
             assert_eq!(kept_ids(&conn, user).len() == 1, stays, "{read_at}");
         }
     }
@@ -410,7 +410,7 @@ mod tests {
             let user = add_user(&conn, "alice");
             let feed = add_feed(&conn, user, URL);
             let article = add_dated(&conn, feed, START - SHOWN_WINDOW + offset, START - DAY);
-            read_marks::mark(&conn, user, article, START - 1).unwrap();
+            read_marks::open(&conn, user, article, START - 1).unwrap();
             assert_eq!(kept_ids(&conn, user).len() == 1, stays, "{offset}");
         }
     }
@@ -420,7 +420,7 @@ mod tests {
         let (conn, alice, feed) = lone_site("normal", None);
         let bob = add_user(&conn, "bob");
         let article = candidate_ids(&conn, alice)[0];
-        read_marks::mark(&conn, alice, article, START - 1).unwrap();
+        read_marks::open(&conn, alice, article, START - 1).unwrap();
         assert_eq!(kept_ids(&conn, alice), [article]);
         assert!(kept_ids(&conn, bob).is_empty());
         set_level(&conn, feed, "saved");

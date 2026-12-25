@@ -1,6 +1,6 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -26,13 +26,15 @@ struct Server {
 
 impl Server {
     fn start(test: &str) -> Self {
-        let directory =
-            std::env::temp_dir().join(format!("feedd-shutdown-{}-{test}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&directory);
-        std::fs::create_dir_all(&directory).expect("create temporary directory");
+        let directory = fresh_directory(test);
+        let database = directory.join("feedd.sqlite3");
+        Self::start_with(directory, &database)
+    }
+
+    fn start_with(directory: PathBuf, database: &Path) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_feedd"))
             .env("FEEDD_ADDR", "127.0.0.1:0")
-            .env("FEEDD_DATABASE", directory.join("feedd.sqlite3"))
+            .env("FEEDD_DATABASE", database)
             .env_remove("FEEDD_TRUSTED_PROXIES")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -129,6 +131,14 @@ impl Drop for Server {
         self.join_reader();
         let _ = std::fs::remove_dir_all(&self.directory);
     }
+}
+
+fn fresh_directory(test: &str) -> PathBuf {
+    let directory =
+        std::env::temp_dir().join(format!("feedd-shutdown-{}-{test}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).expect("create temporary directory");
+    directory
 }
 
 fn collect_lines(stderr: ChildStderr, log: Arc<Mutex<Vec<String>>>) -> JoinHandle<()> {
@@ -285,4 +295,22 @@ fn request_that_never_finishes_hits_the_limit() {
         (LIMIT_MIN..DOCKER_STOP_TIMEOUT).contains(&waited),
         "exited after {waited:?}"
     );
+}
+
+#[test]
+fn texts_missing_from_the_database_are_stored_before_the_server_listens() {
+    let first = Server::start("texts-first");
+    let database = first.directory.join("feedd.sqlite3");
+    let conn = rusqlite::Connection::open(&database).expect("open database");
+    conn.execute_batch(
+        "INSERT INTO users (id, username, password_hash, is_admin) VALUES (1, 'alice', 'hash', 1);
+         INSERT INTO feeds (id, user_id, url, title, site_url) VALUES (1, 1, 'http://127.0.0.1:1/', 'Blog', 'http://127.0.0.1:1/');
+         INSERT INTO articles (id, feed_id, dedup_key, title, published_at, fetched_at, content) VALUES (1, 1, 'a', 'a', 0, 0, '<p>old  body</p>');",
+    )
+    .expect("insert an article without text");
+    let _second = Server::start_with(fresh_directory("texts-second"), &database);
+    let text: String = conn
+        .query_row("SELECT text FROM article_texts", [], |row| row.get(0))
+        .expect("stored text");
+    assert_eq!(text, "old body");
 }

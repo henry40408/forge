@@ -21,6 +21,36 @@ pub fn fallback_icon(name: &str) -> String {
     )
 }
 
+pub fn mark(text: &str, terms: &[String]) -> String {
+    let folded = text.to_ascii_lowercase();
+    let mut html = String::new();
+    let mut plain_from = 0;
+    let mut at = 0;
+    while let Some(next) = folded[at..].chars().next() {
+        let Some(length) = longest_match(&folded[at..], terms) else {
+            at += next.len_utf8();
+            continue;
+        };
+        let end = at + length;
+        html.push_str(&escape(&text[plain_from..at]));
+        html.push_str("<mark>");
+        html.push_str(&escape(&text[at..end]));
+        html.push_str("</mark>");
+        at = end;
+        plain_from = end;
+    }
+    html.push_str(&escape(&text[plain_from..]));
+    html
+}
+
+fn longest_match(text: &str, terms: &[String]) -> Option<usize> {
+    terms
+        .iter()
+        .filter(|term| !term.is_empty() && text.starts_with(term.as_str()))
+        .map(String::len)
+        .max()
+}
+
 pub fn time_element(unix: i64) -> String {
     format!(
         r#"<time datetime="{}">{} UTC</time>"#,

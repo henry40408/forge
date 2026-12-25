@@ -1,3 +1,4 @@
+use crate::query::collapse;
 use html5ever::tendril::StrTendril;
 use html5ever::tokenizer::states::{RawKind, Rawtext, ScriptData};
 use html5ever::tokenizer::{
@@ -22,6 +23,7 @@ const SKIPPED_ELEMENTS: &[&str] = &[
     "svg",
     "noscript",
 ];
+const UNSEARCHED_ELEMENTS: &[&str] = &["script", "style", "iframe", "noscript", "svg"];
 const BLOCK_ELEMENTS: &[&str] = &[
     "address",
     "article",
@@ -81,14 +83,25 @@ const WIDE_CHARS: &[RangeInclusive<char>] = &[
     '\u{20000}'..='\u{3FFFD}',
 ];
 pub fn excerpt(content: &str, title: &str) -> Option<String> {
-    let text = collapse_blocks(&visible_text(content));
+    let text = collapse_blocks(&visible_text(content, SKIPPED_ELEMENTS));
     let body = without_title(&text, &collapse(title)).replace(BLOCK_BREAK, " ");
     let body = without_truncation_mark(body.trim());
     (width(body) >= MIN_WIDTH).then(|| shortened(body))
 }
 
-fn visible_text(content: &str) -> String {
-    let tokenizer = Tokenizer::new(TextSink::default(), TokenizerOpts::default());
+pub fn searchable_text(content: &str) -> String {
+    collapse(&visible_text(content, UNSEARCHED_ELEMENTS))
+}
+
+fn visible_text(content: &str, skipped_elements: &'static [&'static str]) -> String {
+    let state = TextState {
+        skipped_elements,
+        ..TextState::default()
+    };
+    let sink = TextSink {
+        state: RefCell::new(state),
+    };
+    let tokenizer = Tokenizer::new(sink, TokenizerOpts::default());
     let queue = BufferQueue::default();
     queue.push_back(StrTendril::from_slice(content));
     let _ = tokenizer.feed(&queue);
@@ -96,7 +109,6 @@ fn visible_text(content: &str) -> String {
     tokenizer.sink.state.into_inner().text
 }
 
-#[derive(Default)]
 struct TextSink {
     state: RefCell<TextState>,
 }
@@ -118,6 +130,7 @@ impl TokenSink for TextSink {
 struct TextState {
     text: String,
     skipped: Vec<String>,
+    skipped_elements: &'static [&'static str],
 }
 
 impl TextState {
@@ -134,7 +147,7 @@ impl TextState {
     }
 
     fn open(&mut self, name: &str) -> TokenSinkResult<()> {
-        if SKIPPED_ELEMENTS.contains(&name) {
+        if self.skipped_elements.contains(&name) {
             self.skipped.push(name.to_owned());
         }
         match raw_kind(name) {
@@ -166,10 +179,6 @@ fn raw_kind(name: &str) -> Option<RawKind> {
         "style" | "iframe" | "noscript" => Some(Rawtext),
         _ => None,
     }
-}
-
-fn collapse(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn collapse_blocks(text: &str) -> String {

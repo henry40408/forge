@@ -359,7 +359,7 @@ async fn home_with_nothing_due_says_so() {
     let (user, feed) = alice_feed(&app);
     let current = now();
     let old = store_article(&app, feed, &new_article("old", "Old Post", current - HOUR));
-    read_marks::mark(&app.state.lock_db(), user, old, current - 3 * HOUR).unwrap();
+    read_marks::open(&app.state.lock_db(), user, old, current - 3 * HOUR).unwrap();
     let page = english_page(&app, "/").await;
     assert!(page.contains(
         "Nothing to show right now. New subscriptions appear once they are fetched. For other articles, open a site in <a href=\"/subscriptions\">Subscriptions</a>."
@@ -384,7 +384,7 @@ async fn site_without_articles_says_so_and_links_its_manage_page() {
     let page = english_page(&app, &format!("/sites/{feed}")).await;
     assert!(page.contains("No articles yet."));
     assert!(page.contains(&format!(
-        r#">Website</a> · <a href="/subscriptions#feed-{feed}">Subscriptions</a>"#
+        r#">Search this site</a> · <a href="/subscriptions#feed-{feed}">Subscriptions</a>"#
     )));
     assert!(!page.contains("Older articles"));
 }

@@ -4,8 +4,14 @@ pub mod feeds;
 pub mod home;
 pub mod levels;
 pub mod read_marks;
+#[cfg(test)]
+mod read_state_tests;
+pub mod search;
+#[cfg(test)]
+mod search_tests;
 pub mod sites;
 pub mod subscriptions;
+pub mod texts;
 
 #[cfg(test)]
 pub mod test_support {

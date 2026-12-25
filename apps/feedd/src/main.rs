@@ -11,9 +11,14 @@ mod html_links;
 mod image_type;
 mod ingest;
 mod level;
+#[cfg(test)]
+mod migration_tests;
 mod net;
 mod opml;
 mod pages;
+mod query;
+#[cfg(test)]
+mod query_tests;
 mod rotation;
 mod routes;
 mod sanitize;
@@ -50,6 +55,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0005_read_times.sql"),
     include_str!("../migrations/0006_five_levels.sql"),
     include_str!("../migrations/0007_feed_times.sql"),
+    include_str!("../migrations/0008_search.sql"),
 ];
 
 #[tokio::main]
@@ -67,7 +73,9 @@ async fn main() -> ExitCode {
 async fn run() -> Result<(), String> {
     forge_log::log!("{APP_NAME} {VERSION}");
     let config = config::from_env()?;
-    let conn = db_migrate::open(&config.database_path, MIGRATIONS)?;
+    let mut conn = db_migrate::open(&config.database_path, MIGRATIONS)?;
+    store::texts::fill_missing(&mut conn)
+        .map_err(|error| format!("cannot store article texts: {error}"))?;
     let state = build_state(conn, config.trusted_proxies, Fetcher::new())?;
     serve(config.addr, routes::router(state)).await
 }
@@ -187,12 +195,12 @@ mod tests {
     }
 
     #[test]
-    fn migrations_end_at_version_ten_with_read_marks_and_no_flat_list_index() {
+    fn migrations_end_at_version_eleven_with_read_marks_and_no_flat_list_index() {
         let conn = db_migrate::open_in_memory(MIGRATIONS).unwrap();
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 10);
+        assert_eq!(version, 11);
         let read_marks: i64 = conn
             .query_row(
                 "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'read_articles'",
@@ -258,7 +266,7 @@ mod tests {
             INSERT_USER,
             INSERT_FEED,
             INSERT_ARTICLE,
-            "INSERT INTO read_articles (article_id, read_at) VALUES (1, 1)",
+            "INSERT INTO read_articles (article_id, opened_at) VALUES (1, 1)",
         ];
         conn.execute_batch(&setup.join(";")).unwrap();
         conn.execute("DELETE FROM users WHERE id = 1", []).unwrap();
@@ -270,7 +278,7 @@ mod tests {
 
     #[test]
     fn deleting_article_or_feed_cascades_to_read_marks() {
-        let read_mark = "INSERT INTO read_articles (article_id, read_at) VALUES (1, 1)";
+        let read_mark = "INSERT INTO read_articles (article_id, opened_at) VALUES (1, 1)";
         for delete in [
             "DELETE FROM articles WHERE id = 1",
             "DELETE FROM feeds WHERE id = 1",
@@ -330,7 +338,7 @@ mod tests {
             INSERT_USER,
             INSERT_FEED,
             INSERT_ARTICLE,
-            "INSERT INTO read_articles (article_id, read_at) VALUES (1, 1)",
+            "INSERT INTO read_articles (article_id, opened_at) VALUES (1, 1)",
             favicon.as_str(),
         ];
         conn.execute_batch(&setup.join(";")).unwrap();
@@ -367,7 +375,7 @@ mod tests {
             "INSERT INTO users (id, username) VALUES (1, 'alice'), (2, 'bob')",
             "INSERT INTO feeds (id, user_id, url, title, site_url) VALUES (1, 1, 'https://example.com/feed', 'A', 'https://example.com'), (2, 2, 'https://example.com/feed', 'B', 'https://example.com')",
             "INSERT INTO articles (id, feed_id, dedup_key, title, published_at, fetched_at, content) VALUES (1, 1, 'a', 'A', 0, 0, ''), (2, 2, 'a', 'A', 0, 0, '')",
-            "INSERT INTO read_articles (article_id, read_at) VALUES (1, 1), (2, 1)",
+            "INSERT INTO read_articles (article_id, opened_at) VALUES (1, 1), (2, 1)",
             "INSERT INTO favicons (feed_id, content_type, body, version) VALUES (1, 'image/png', x'00', 1), (2, 'image/png', x'00', 1)",
         ];
         conn.execute_batch(&setup.join(";")).unwrap();
@@ -433,7 +441,7 @@ mod tests {
 
     #[test]
     fn released_migrations_keep_their_positions() {
-        assert_eq!(MIGRATIONS.len(), 10);
+        assert_eq!(MIGRATIONS.len(), 11);
         assert_eq!(MIGRATIONS[5], auth::MIGRATIONS[1]);
         assert_eq!(MIGRATIONS[6], auth::MIGRATIONS[2]);
     }
@@ -476,7 +484,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 10);
+        assert_eq!(version, 11);
         let admins: Vec<String> = conn
             .prepare("SELECT username FROM users WHERE is_admin = 1")
             .unwrap()
@@ -504,15 +512,13 @@ mod tests {
         db_migrate::migrate(&mut conn, MIGRATIONS).unwrap();
 
         let marks: Vec<(i64, i64)> = conn
-            .prepare("SELECT article_id, read_at FROM read_articles")
+            .prepare("SELECT article_id, opened_at FROM read_articles")
             .unwrap()
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
             .unwrap()
             .map(Result::unwrap)
             .collect();
         assert_eq!(marks, [(1, 0)]);
-        let without_time = "INSERT INTO read_articles (article_id) VALUES (2)";
-        assert!(conn.execute(without_time, []).is_err());
         conn.execute("DELETE FROM articles WHERE id = 1", [])
             .unwrap();
         assert_eq!(count_rows(&conn, "SELECT count(*) FROM read_articles"), 0);
@@ -535,7 +541,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 10);
+        assert_eq!(version, 11);
         for (column, expected) in [("updated_at", 0), ("checked_at", 1)] {
             let sql =
                 format!("SELECT count(*) FROM pragma_table_info('feeds') WHERE name = '{column}'");
@@ -548,7 +554,10 @@ mod tests {
         assert_eq!(count_rows(&conn, "SELECT count(*) FROM feeds"), 1);
         assert_eq!(count_rows(&conn, "SELECT count(*) FROM articles"), 1);
         assert_eq!(count_rows(&conn, "SELECT count(*) FROM favicons"), 1);
-        assert_eq!(count_rows(&conn, "SELECT read_at FROM read_articles"), 600);
+        assert_eq!(
+            count_rows(&conn, "SELECT opened_at FROM read_articles"),
+            600
+        );
         let mut violations = conn.prepare("PRAGMA foreign_key_check").unwrap();
         assert!(!violations.exists([]).unwrap());
     }
@@ -580,7 +589,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 10);
+        assert_eq!(version, 11);
         for (table, expected) in [
             ("feeds", 2),
             ("articles", 2),
@@ -1102,7 +1111,7 @@ mod tests {
     #[test]
     fn migrating_from_version_eight_keeps_chosen_levels_and_makes_the_rest_automatic() {
         let conn = migrated_from_version_eight();
-        assert_eq!(count_rows(&conn, "PRAGMA user_version"), 10);
+        assert_eq!(count_rows(&conn, "PRAGMA user_version"), 11);
         assert_eq!(
             texts(&conn, "SELECT level FROM feeds ORDER BY id"),
             ["auto", "auto", "now", "less", "saved"]
@@ -1129,7 +1138,7 @@ mod tests {
         assert_eq!(
             texts(
                 &conn,
-                "SELECT concat_ws(' ', article_id, read_at) FROM read_articles ORDER BY article_id"
+                "SELECT concat_ws(' ', article_id, opened_at) FROM read_articles ORDER BY article_id"
             ),
             ["40 0", "41 1234"]
         );

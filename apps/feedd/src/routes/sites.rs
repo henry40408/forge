@@ -27,17 +27,9 @@ async fn show(
     let Ok(Path(feed_id)) = path else {
         return Err(StatusCode::NOT_FOUND);
     };
-    let before = params.get(BEFORE).and_then(|raw| parse_cursor(raw));
+    let before = params.get(BEFORE).and_then(|raw| Cursor::parse(raw));
     let page = load_page(&state, current.id, feed_id, before)?.ok_or(StatusCode::NOT_FOUND)?;
     Ok(site_page(current.viewer, &page))
-}
-
-fn parse_cursor(raw: &str) -> Option<Cursor> {
-    let (published_at, id) = raw.split_once('.')?;
-    Some(Cursor {
-        published_at: published_at.parse().ok()?,
-        id: id.parse().ok()?,
-    })
 }
 
 fn load_page(
@@ -242,7 +234,7 @@ mod tests {
         let read = add_article(&app, feed, "read", 10);
         add_article(&app, bobs_feed, "unread", 20);
         add_article(&app, bobs_feed, "read", 10);
-        read_marks::mark(&app.state.lock_db(), alice, read, 1).unwrap();
+        read_marks::open(&app.state.lock_db(), alice, read, 1).unwrap();
         let uri = format!("/sites/{feed}");
         let for_alice = text(app.send(get("alice", &uri)).await).await;
         assert!(for_alice.contains(&format!(r#"<li><a href="/articles/{unread}">unread</a>"#)));
@@ -277,7 +269,7 @@ mod tests {
             r#"<a href="/subscriptions#feed-{feed}">管理訂閱</a></p>"#
         )));
         assert!(body.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
-        assert_eq!(body.matches("<script").count(), 3);
+        assert_eq!(body.matches("<script").count(), 4);
     }
 
     #[tokio::test]
@@ -355,9 +347,9 @@ mod tests {
 
     #[test]
     fn cursor_parses_published_and_id() {
-        let cursor = parse_cursor("12.34").unwrap();
+        let cursor = Cursor::parse("12.34").unwrap();
         assert_eq!((cursor.published_at, cursor.id), (12, 34));
-        assert!(parse_cursor("12").is_none());
-        assert!(parse_cursor("x.1").is_none());
+        assert!(Cursor::parse("12").is_none());
+        assert!(Cursor::parse("x.1").is_none());
     }
 }

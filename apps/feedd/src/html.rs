@@ -12,6 +12,13 @@ const NAV_LINKS: &[(&str, Text)] = &[
         },
     ),
     (
+        "/search",
+        Text {
+            en: "Search",
+            zh: "搜尋",
+        },
+    ),
+    (
         "/subscriptions",
         Text {
             en: "Subscriptions",
@@ -89,10 +96,10 @@ mod tests {
     }
 
     #[test]
-    fn header_names_the_app_and_links_home_and_subscriptions() {
+    fn header_names_the_app_and_links_home_search_and_subscriptions() {
         let html = checked_page("", false);
         assert!(html.contains(
-            r#"<header><a href="/">feedd</a><nav aria-label="主要"><a href="/">首頁</a><a href="/subscriptions">管理訂閱</a></nav></header>"#
+            r#"<header><a href="/">feedd</a><nav aria-label="主要"><a href="/">首頁</a><a href="/search">搜尋</a><a href="/subscriptions">管理訂閱</a></nav></header>"#
         ));
     }
 
@@ -118,6 +125,7 @@ mod tests {
         ui::assert_contract(&html);
         let positions: Vec<usize> = [
             r#"<a href="/" aria-current="page">首頁</a>"#,
+            r#"<a href="/search">搜尋</a>"#,
             r#"<a href="/subscriptions">管理訂閱</a>"#,
             r#"<a href="/account">帳號</a>"#,
             r#"<a href="/account/users">使用者</a>"#,
@@ -192,7 +200,9 @@ mod tests {
             ui::refresh_on_return_href()
         );
         assert!(html.contains(&refresh_on_return));
-        assert_eq!(html.matches("<script").count(), 3);
+        let pick_rows = format!(r#"<script src="{}" defer></script>"#, ui::pick_rows_href());
+        assert!(html.contains(&pick_rows));
+        assert_eq!(html.matches("<script").count(), 4);
         assert!(!html.contains("<style"));
         assert!(!html.contains("style="));
         assert!(!html.contains("<script>"));

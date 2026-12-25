@@ -3,12 +3,15 @@ mod components;
 #[cfg(feature = "contract")]
 mod contract;
 mod lang;
+#[cfg(test)]
+mod mark_tests;
 mod shell;
 
 pub use assets::{
-    local_time_href, reading_position_href, refresh_on_return_href, router, style_href,
+    local_time_href, pick_rows_href, reading_position_href, refresh_on_return_href, router,
+    style_href,
 };
-pub use components::{fallback_icon, image_icon, relative_time_element, time_element};
+pub use components::{fallback_icon, image_icon, mark, relative_time_element, time_element};
 #[cfg(feature = "contract")]
 pub use contract::{assert_contract, assert_no_chinese};
 pub use lang::{Lang, Text};
@@ -27,5 +30,7 @@ pub const CLASSES: &[&str] = &[
     "split",
     "cards",
     "cells",
+    "picks",
+    "bar",
     "visually-hidden",
 ];
