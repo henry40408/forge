@@ -89,6 +89,7 @@ body > header {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
+  justify-content: space-between;
   gap: var(--space-2) var(--space-6);
   padding: 0 max(var(--gutter), (100% - var(--page)) / 2 + var(--gutter));
   border-bottom: var(--rule-strong) solid var(--color-text);
@@ -141,7 +142,7 @@ body > header > nav button:hover {
 
 body > header > button[popovertarget] {
   min-height: var(--control-height);
-  margin: 0 calc(-1 * var(--space-2)) 0 auto;
+  margin: 0 calc(-1 * var(--space-2));
   padding: 0 var(--space-2);
   font-weight: var(--weight-bold);
   text-decoration: none;
