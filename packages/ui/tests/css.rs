@@ -688,6 +688,16 @@ fn the_first_six_cards_are_larger_under_a_strong_rule() {
 }
 
 #[test]
+fn only_a_muted_card_has_a_regular_weight_title() {
+    assert_declared(
+        ".cards > .muted h2",
+        None,
+        &[("font-weight", "var(--weight-regular)")],
+    );
+    assert!(values_of(CARD_TITLE, "font-weight").is_empty());
+}
+
+#[test]
 fn card_titles_and_text_are_clamped_to_three_lines() {
     for selector in [CARD_TITLE, CARD_TEXT] {
         assert_declared(

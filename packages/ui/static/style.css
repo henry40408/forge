@@ -410,6 +410,10 @@ span:has(> .icon:first-child) > :not(.icon) {
   -webkit-line-clamp: 3;
 }
 
+.cards > .muted h2 {
+  font-weight: var(--weight-regular);
+}
+
 .cards h2 a {
   text-decoration: none;
   text-underline-offset: var(--underline-offset-tight);
