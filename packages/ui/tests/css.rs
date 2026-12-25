@@ -166,10 +166,7 @@ fn matching_brace(text: &str, open: usize) -> usize {
 fn rule(prelude: &str, body: &str, media: Option<&str>) -> Rule {
     Rule {
         media: media.map(str::to_owned),
-        selectors: prelude
-            .split(',')
-            .map(|selector| selector.trim().to_owned())
-            .collect(),
+        selectors: selector_list(prelude),
         declarations: body
             .split(';')
             .filter_map(|part| part.split_once(':'))
@@ -179,6 +176,27 @@ fn rule(prelude: &str, body: &str, media: Option<&str>) -> Rule {
             })
             .collect(),
     }
+}
+
+fn selector_list(prelude: &str) -> Vec<String> {
+    let mut selectors = vec![String::new()];
+    let mut depth = 0;
+    for character in prelude.chars() {
+        match character {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ',' if depth == 0 => {
+                selectors.push(String::new());
+                continue;
+            }
+            _ => {}
+        }
+        selectors.last_mut().unwrap().push(character);
+    }
+    selectors
+        .iter()
+        .map(|selector| selector.trim().to_owned())
+        .collect()
 }
 
 fn is_root(rule: &Rule) -> bool {
@@ -1097,4 +1115,65 @@ fn nothing_has_a_shadow_a_gradient_or_a_rounded_corner() {
             }
         }
     }
+}
+
+const MENU_BUTTON: &str = "body > header > button[popovertarget]";
+const CLOSED_MENU: &str = "body > header > nav[popover]:not(:popover-open)";
+const OPEN_MENU: &str = "body > header > nav[popover]:popover-open";
+const MENU_ROWS: &str = "body > header > nav:popover-open :is(a, button)";
+
+#[test]
+fn a_comma_inside_parentheses_does_not_split_a_selector() {
+    let parsed = parse("nav :is(a, button), p { margin: 0; }", None);
+    assert_eq!(parsed[0].selectors, ["nav :is(a, button)", "p"]);
+}
+
+#[test]
+fn menu_button_is_hidden_only_from_the_medium_query() {
+    assert_declared(MENU_BUTTON, Some(MEDIUM_QUERY), &[("display", "none")]);
+    for (media, value) in values_of(MENU_BUTTON, "display") {
+        assert!(
+            media.is_some() || value != "none",
+            "hidden on narrow screens"
+        );
+    }
+}
+
+#[test]
+fn closed_menu_is_hidden_below_the_medium_query_and_inline_from_it() {
+    assert_declared(CLOSED_MENU, None, &[("display", "none")]);
+    assert_declared(CLOSED_MENU, Some(MEDIUM_QUERY), &[("display", "flex")]);
+    let all = rules();
+    let narrow = position_in(&all, CLOSED_MENU, None);
+    let wide = position_in(&all, CLOSED_MENU, Some(MEDIUM_QUERY));
+    assert!(narrow < wide, "the wide rule must come last");
+}
+
+#[test]
+fn inline_menu_stays_on_the_baseline() {
+    assert_declared(CLOSED_MENU, Some(MEDIUM_QUERY), &[("align-self", "auto")]);
+}
+
+#[test]
+fn open_menu_does_not_clip_the_focus_ring() {
+    assert_declared(OPEN_MENU, None, &[("overflow", "visible")]);
+}
+
+#[test]
+fn menu_button_and_open_menu_rows_are_at_least_the_control_height() {
+    for selector in [MENU_BUTTON, MENU_ROWS] {
+        assert_declared(selector, None, &[("min-height", "var(--control-height)")]);
+    }
+}
+
+#[test]
+fn open_menu_starts_below_the_bar_and_the_one_row_header() {
+    assert_declared(
+        OPEN_MENU,
+        None,
+        &[
+            ("position", "absolute"),
+            ("inset", "calc(var(--bar) + var(--control-height)) 0 auto 0"),
+        ],
+    );
 }
