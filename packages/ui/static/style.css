@@ -100,7 +100,6 @@ body > header > a {
 }
 
 body > header > nav {
-  display: flex;
   flex: 1 1 auto;
   flex-wrap: wrap;
   align-items: baseline;
@@ -114,6 +113,7 @@ body > header > nav a {
 }
 
 body > header > a:hover,
+body > header > button[popovertarget]:hover,
 body > header > nav a:hover,
 body > header > nav a[aria-current="page"] {
   text-decoration: underline;
@@ -141,16 +141,20 @@ body > header > nav button:hover {
 
 body > header > button[popovertarget] {
   min-height: var(--control-height);
-  margin-left: auto;
-  padding: 0;
+  margin: 0 calc(-1 * var(--space-2)) 0 auto;
+  padding: 0 var(--space-2);
   font-weight: var(--weight-bold);
   text-decoration: none;
   white-space: nowrap;
+  outline-offset: calc(-1 * var(--focus-width));
 }
 
-body > header > button[popovertarget]:hover {
-  text-decoration: underline;
-  text-decoration-thickness: var(--rule-strong);
+body > header > nav[popover] {
+  width: auto;
+  max-height: none;
+  margin: 0;
+  overflow: visible;
+  font-size: var(--text-base);
 }
 
 body > header > nav[popover]:not(:popover-open) {
@@ -162,13 +166,8 @@ body > header > nav[popover]:popover-open {
   position: absolute;
   inset: calc(var(--bar) + var(--control-height)) 0 auto 0;
   justify-self: stretch;
-  width: auto;
-  max-height: none;
-  margin: 0;
   padding: 0 var(--gutter);
-  overflow: visible;
   border-width: var(--rule-strong) 0;
-  font-size: var(--text-base);
 }
 
 body > header > nav:popover-open :is(a, button) {
@@ -179,6 +178,7 @@ body > header > nav:popover-open :is(a, button) {
 }
 
 body > header > nav:popover-open > form {
+  max-width: none;
   margin: 0;
 }
 
@@ -201,13 +201,8 @@ body > header > nav:popover-open > * + * {
     display: flex;
     position: static;
     align-self: auto;
-    width: auto;
-    max-height: none;
-    margin: 0;
     padding: 0;
-    overflow: visible;
     border: 0;
-    font-size: var(--text-base);
   }
 }
 

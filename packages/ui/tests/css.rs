@@ -1156,7 +1156,29 @@ fn inline_menu_stays_on_the_baseline() {
 
 #[test]
 fn open_menu_does_not_clip_the_focus_ring() {
-    assert_declared(OPEN_MENU, None, &[("overflow", "visible")]);
+    assert_declared(
+        "body > header > nav[popover]",
+        None,
+        &[("overflow", "visible")],
+    );
+}
+
+#[test]
+fn menu_button_draws_its_focus_ring_inside_away_from_the_bar_and_the_open_menu() {
+    assert_declared(
+        MENU_BUTTON,
+        None,
+        &[("outline-offset", "calc(-1 * var(--focus-width))")],
+    );
+}
+
+#[test]
+fn sign_out_row_is_as_wide_as_the_other_rows_of_the_open_menu() {
+    assert_declared(
+        "body > header > nav:popover-open > form",
+        None,
+        &[("max-width", "none")],
+    );
 }
 
 #[test]
