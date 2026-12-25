@@ -1,3 +1,4 @@
+use crate::built_size;
 use crate::net::{Conditional, FEED_LIMIT, FetchError, Fetched, Fetcher};
 use dom_smoothie::Readability;
 use encoding_rs::{Encoding, UTF_8};
@@ -6,6 +7,7 @@ use ui::{Lang, Text};
 use url::Url;
 
 const TAG_LIMIT: usize = 10_000;
+const BUILT_LIMIT: usize = 25_000;
 const CHARSET_SCAN: usize = 4096;
 const EXTRACT_STACK: usize = 16 * 1024 * 1024;
 const PAGE_TYPES: [&str; 2] = ["text/html", "application/xhtml+xml"];
@@ -107,7 +109,7 @@ fn extract_here(page: &Page) -> Result<String, FullTextError> {
         return Err(FullTextError::NotPage);
     }
     let html = decode(&page.bytes, content_type);
-    if count_tags(&html) > TAG_LIMIT {
+    if count_tags(&html) > TAG_LIMIT || built_size::exceeds(&html, BUILT_LIMIT) {
         return Err(FullTextError::TooComplex);
     }
     readable(html, &page.final_url)

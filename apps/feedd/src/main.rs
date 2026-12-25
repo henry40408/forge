@@ -1,3 +1,6 @@
+mod built_size;
+#[cfg(test)]
+mod built_size_tests;
 mod config;
 mod discover;
 #[cfg(test)]
