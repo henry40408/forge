@@ -2,8 +2,10 @@ use crate::MIGRATIONS;
 use crate::excerpt::{excerpt, searchable_text};
 use crate::store::texts::fill_missing;
 use rusqlite::Connection;
+use rusqlite::types::Value;
 
 const BEFORE_SEARCH: usize = 10;
+const BEFORE_FULL_TEXT: usize = 11;
 
 const SETUP: &[&str] = &[
     "INSERT INTO users (id, username) VALUES (1, 'alice')",
@@ -20,8 +22,42 @@ fn version_ten() -> Connection {
 
 fn migrated() -> Connection {
     let mut conn = version_ten();
+    db_migrate::migrate(&mut conn, &MIGRATIONS[..BEFORE_FULL_TEXT]).unwrap();
+    conn
+}
+
+const BEFORE_UPGRADE: &str = "INSERT INTO article_texts (article_id, text) VALUES (1, 'first body'), (2, ''), (3, 'code'); INSERT INTO favicons (feed_id, content_type, body, version) VALUES (1, 'image/png', x'00', 1)";
+
+const KEPT_TABLES: [&str; 6] = [
+    "users",
+    "feeds",
+    "articles",
+    "article_texts",
+    "read_articles",
+    "favicons",
+];
+
+fn version_eleven() -> Connection {
+    let conn = migrated();
+    conn.execute_batch(BEFORE_UPGRADE).unwrap();
+    conn
+}
+
+fn upgraded() -> Connection {
+    let mut conn = version_eleven();
     db_migrate::migrate(&mut conn, MIGRATIONS).unwrap();
     conn
+}
+
+fn rows(conn: &Connection, table: &str) -> Vec<Vec<Value>> {
+    let sql = format!("SELECT * FROM {table} ORDER BY rowid");
+    let mut statement = conn.prepare(&sql).unwrap();
+    let columns = statement.column_count();
+    statement
+        .query_map([], |row| (0..columns).map(|index| row.get(index)).collect())
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
 }
 
 fn number(conn: &Connection, sql: &str) -> i64 {
@@ -157,5 +193,63 @@ fn excerpts_still_leave_out_code_and_tables() {
         format!("<figure>{long}</figure>"),
     ] {
         assert_eq!(excerpt(&content, "title"), None, "{content}");
+    }
+}
+
+#[test]
+fn the_full_text_migration_takes_version_eleven_to_twelve() {
+    assert_eq!(version(&version_eleven()), 11);
+    assert_eq!(version(&upgraded()), 12);
+}
+
+#[test]
+fn the_full_text_migration_keeps_every_row() {
+    let before = version_eleven();
+    let after = upgraded();
+    for table in KEPT_TABLES {
+        let kept = rows(&before, table);
+        assert!(!kept.is_empty(), "{table}");
+        assert_eq!(rows(&after, table), kept, "{table}");
+    }
+    assert_eq!(number(&after, "SELECT count(*) FROM full_texts"), 0);
+}
+
+#[test]
+fn each_article_has_at_most_one_full_text_with_content_and_time() {
+    let conn = upgraded();
+    let insert = "INSERT INTO full_texts (article_id, content, fetched_at) VALUES";
+    conn.execute_batch(&format!("{insert} (1, 'one', 1)"))
+        .unwrap();
+    for values in [
+        "(1, 'two', 2)",
+        "(2, NULL, 2)",
+        "(2, x'00', 2)",
+        "(2, 'two', NULL)",
+        "(2, 'two', 'soon')",
+        "(99, 'no article', 2)",
+    ] {
+        let sql = format!("{insert} {values}");
+        assert!(conn.execute_batch(&sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn full_texts_are_deleted_with_their_article_feed_or_user() {
+    for delete in [
+        "DELETE FROM articles WHERE id = 1",
+        "DELETE FROM feeds WHERE id = 1",
+        "DELETE FROM users WHERE id = 1",
+    ] {
+        let conn = upgraded();
+        conn.execute_batch(
+            "INSERT INTO full_texts (article_id, content, fetched_at) VALUES (1, 'one', 1)",
+        )
+        .unwrap();
+        conn.execute_batch(delete).unwrap();
+        assert_eq!(
+            number(&conn, "SELECT count(*) FROM full_texts"),
+            0,
+            "{delete}"
+        );
     }
 }

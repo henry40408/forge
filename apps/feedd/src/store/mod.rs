@@ -2,6 +2,8 @@ pub mod articles;
 pub mod favicons;
 pub mod feeds;
 pub mod full_texts;
+#[cfg(test)]
+mod full_texts_tests;
 pub mod home;
 pub mod levels;
 pub mod read_marks;
