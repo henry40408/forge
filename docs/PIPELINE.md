@@ -31,7 +31,8 @@
 4. Review (High)
    - Review starts when the code is done; it does not wait for the tests.
    - Separate High models review the result adversarially against the design, user stories, and principles.
-   - Return to Implement when findings exist. After 2 failed rounds, stop and ask the owner.
+   - Return to Implement when must-fix findings exist. After 2 such rounds, stop and ask the owner.
+   - When a round has no must-fix findings, fix the rest, run the affected checks again, and deliver without another round.
    - Fixes that only touch tests skip the next round when breaking the rule makes them fail.
 5. Deliver (Medium)
    - Report the result to the owner.
