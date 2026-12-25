@@ -14,7 +14,6 @@ mod level;
 mod net;
 mod opml;
 mod pages;
-#[allow(dead_code)]
 mod query;
 mod rotation;
 mod routes;

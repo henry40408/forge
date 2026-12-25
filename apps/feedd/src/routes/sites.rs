@@ -269,7 +269,7 @@ mod tests {
             r#"<a href="/subscriptions#feed-{feed}">管理訂閱</a></p>"#
         )));
         assert!(body.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
-        assert_eq!(body.matches("<script").count(), 3);
+        assert_eq!(body.matches("<script").count(), 4);
     }
 
     #[tokio::test]

@@ -29,7 +29,6 @@ pub fn open(
     Ok(())
 }
 
-#[allow(dead_code)]
 pub fn mark(conn: &Connection, user_id: i64, ids: &[i64], read: bool) -> rusqlite::Result<usize> {
     let sql = if read { MARK_READ_SQL } else { MARK_UNREAD_SQL };
     conn.execute(sql, params![user_id, json_array(ids)])

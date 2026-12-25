@@ -392,7 +392,7 @@ mod tests {
             .await;
         let body = text(response).await;
         assert!(!body.contains("alert(1)"));
-        assert_eq!(body.matches("<script").count(), 3);
+        assert_eq!(body.matches("<script").count(), 4);
         assert!(body.contains(r#"<script src="/ui/local-time.js?v="#));
         assert!(body.contains(r#"<script src="/ui/reading-position.js?v="#));
         assert_eq!(body.matches("<article data-remember-position>").count(), 1);

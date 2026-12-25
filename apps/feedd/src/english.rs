@@ -384,7 +384,7 @@ async fn site_without_articles_says_so_and_links_its_manage_page() {
     let page = english_page(&app, &format!("/sites/{feed}")).await;
     assert!(page.contains("No articles yet."));
     assert!(page.contains(&format!(
-        r#">Website</a> · <a href="/subscriptions#feed-{feed}">Subscriptions</a>"#
+        r#">Search this site</a> · <a href="/subscriptions#feed-{feed}">Subscriptions</a>"#
     )));
     assert!(!page.contains("Older articles"));
 }
