@@ -7,6 +7,7 @@
   --color-rule: #cfcfcf;
   --color-accent: #da291c;
   --color-focus: var(--color-accent);
+  --color-icon: #ffffff;
   --font-sans: "Helvetica Neue", Helvetica, "Nimbus Sans", "Liberation Sans", Arial, "PingFang TC", "Noto Sans CJK TC", "Noto Sans TC", "Microsoft JhengHei", sans-serif;
   --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
   --text-sm: 0.875rem;
@@ -313,6 +314,11 @@ time {
   text-align: center;
   vertical-align: middle;
   object-fit: contain;
+}
+
+img.icon {
+  background: var(--color-icon);
+  color-scheme: light;
 }
 
 span:has(> .icon:first-child) {
