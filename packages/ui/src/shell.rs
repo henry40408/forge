@@ -8,6 +8,10 @@ const NAV_LABEL: Text = Text {
     en: "Main",
     zh: "主要",
 };
+const MENU_LABEL: Text = Text {
+    en: "Menu",
+    zh: "選單",
+};
 
 pub struct Header<'a> {
     pub lang: Lang,
@@ -75,8 +79,9 @@ pub fn header(header: &Header) -> String {
         .collect();
     let logout = header.logout;
     let label = NAV_LABEL.get(header.lang);
+    let menu = MENU_LABEL.get(header.lang);
     format!(
-        r#"<header><a href="/">{app}</a><nav aria-label="{label}">{links}{logout}</nav></header>"#
+        r#"<header><a href="/">{app}</a><button type="button" popovertarget="site-menu">{menu}</button><nav id="site-menu" aria-label="{label}" popover>{links}{logout}</nav></header>"#
     )
 }
 
