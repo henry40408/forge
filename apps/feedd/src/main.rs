@@ -11,10 +11,14 @@ mod html_links;
 mod image_type;
 mod ingest;
 mod level;
+#[cfg(test)]
+mod migration_tests;
 mod net;
 mod opml;
 mod pages;
 mod query;
+#[cfg(test)]
+mod query_tests;
 mod rotation;
 mod routes;
 mod sanitize;

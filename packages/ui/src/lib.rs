@@ -3,6 +3,8 @@ mod components;
 #[cfg(feature = "contract")]
 mod contract;
 mod lang;
+#[cfg(test)]
+mod mark_tests;
 mod shell;
 
 pub use assets::{
