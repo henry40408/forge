@@ -1,10 +1,27 @@
 use crate::html::{self, feed_display_name, site_icon};
-use crate::pages::articles::{ItemView, NO_ARTICLES, article_item};
+use crate::pages::articles::{ItemView, article_item, no_articles};
 use crate::store::articles::{Cursor, FeedArticle};
 use crate::store::sites::Site;
 use auth::Viewer;
 use axum::response::Html;
-use ui::{escape, icon_label};
+use ui::{Lang, Text, escape, icon_label};
+
+const WEBSITE: Text = Text {
+    en: "Website",
+    zh: "網站",
+};
+const MANAGE: Text = Text {
+    en: "Subscriptions",
+    zh: "管理訂閱",
+};
+const PAGES: Text = Text {
+    en: "Pages",
+    zh: "分頁",
+};
+const OLDER: Text = Text {
+    en: "Older articles",
+    zh: "較舊的文章",
+};
 
 pub struct SitePage {
     pub site: Site,
@@ -17,54 +34,64 @@ pub fn site_page(viewer: Viewer, page: &SitePage) -> Html<String> {
     let icon = site_icon(page.site.id, page.site.icon_version, &name);
     let site_url = escape(&page.site.site_url);
     let feed_id = page.site.id;
-    let articles = article_list(&page.articles);
+    let lang = viewer.lang;
+    let articles = article_list(&page.articles, lang);
     let older = page
         .older
         .as_ref()
-        .map(|cursor| older_link(page.site.id, cursor))
+        .map(|cursor| older_link(page.site.id, cursor, lang))
         .unwrap_or_default();
+    let website = WEBSITE.get(lang);
+    let manage = MANAGE.get(lang);
     let body = format!(
-        r#"<h1>{}</h1><p class="meta"><a href="{site_url}" target="_blank" rel="noopener noreferrer">網站</a> · <a href="/subscriptions#feed-{feed_id}">管理訂閱</a></p>{articles}{older}"#,
+        r#"<h1>{}</h1><p class="meta"><a href="{site_url}" target="_blank" rel="noopener noreferrer">{website}</a> · <a href="/subscriptions#feed-{feed_id}">{manage}</a></p>{articles}{older}"#,
         icon_label(&icon, &name),
     );
     html::page(&name, "", viewer, &body)
 }
 
-fn article_list(articles: &[FeedArticle]) -> String {
+fn article_list(articles: &[FeedArticle], lang: Lang) -> String {
     if articles.is_empty() {
-        return NO_ARTICLES.to_owned();
+        return no_articles(lang);
     }
-    let items: String = articles.iter().map(item).collect();
+    let items: String = articles.iter().map(|article| item(article, lang)).collect();
     format!(r#"<ul class="list">{items}</ul>"#)
 }
 
-fn item(article: &FeedArticle) -> String {
-    article_item(&ItemView {
+fn item(article: &FeedArticle, lang: Lang) -> String {
+    let view = ItemView {
         id: article.id,
         title: &article.title,
         published_at: article.published_at,
         is_read: article.is_read,
-    })
+    };
+    article_item(&view, lang)
 }
 
-fn older_link(feed_id: i64, cursor: &Cursor) -> String {
+fn older_link(feed_id: i64, cursor: &Cursor, lang: Lang) -> String {
     format!(
-        r#"<nav aria-label="分頁"><a href="/sites/{feed_id}?before={}.{}">較舊的文章</a></nav>"#,
-        cursor.published_at, cursor.id
+        r#"<nav aria-label="{}"><a href="/sites/{feed_id}?before={}.{}">{}</a></nav>"#,
+        PAGES.get(lang),
+        cursor.published_at,
+        cursor.id,
+        OLDER.get(lang)
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ui::Lang;
 
     const SIGNED_IN: Viewer = Viewer {
         can_log_out: true,
         is_admin: false,
+        lang: Lang::ZhHant,
     };
     const SIGNED_OUT: Viewer = Viewer {
         can_log_out: false,
         is_admin: false,
+        lang: Lang::ZhHant,
     };
 
     fn site(title: &str) -> Site {

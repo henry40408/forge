@@ -73,7 +73,7 @@ fn throttled(auth: &Auth, request: &ReauthRequest<'_>, wait: Duration) -> Reject
     });
     Rejection {
         status: StatusCode::TOO_MANY_REQUESTS,
-        alert: wait_message(seconds),
+        alert: wait_message(seconds, request.admin.lang),
         retry_after: Some(seconds),
     }
 }
@@ -87,7 +87,7 @@ fn wrong_password(auth: &Auth, request: &ReauthRequest<'_>) -> Rejection {
     });
     Rejection {
         status: StatusCode::BAD_REQUEST,
-        alert: WRONG_ADMIN_PASSWORD.to_owned(),
+        alert: WRONG_ADMIN_PASSWORD.get(request.admin.lang).to_owned(),
         retry_after: None,
     }
 }

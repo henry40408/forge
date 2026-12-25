@@ -9,6 +9,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use ui::{Lang, Text};
 use url::Url;
 
 const VOID_ELEMENTS: &[&str] = &[
@@ -43,7 +44,10 @@ const BLOCK_ELEMENTS: &[&str] = &[
     "table",
     "ul",
 ];
-const SPOKEN_PREFIX: &str = "註腳 ";
+const SPOKEN_PREFIX: Text = Text {
+    en: "Footnote ",
+    zh: "註腳 ",
+};
 
 enum Piece {
     Open(OpenTag),
@@ -126,6 +130,7 @@ struct Rewriter<'a> {
     document: &'a Document,
     notes: &'a Notes,
     article_id: i64,
+    lang: Lang,
     emitter: Emitter,
     open: OpenElements,
     open_sups: usize,
@@ -143,10 +148,15 @@ struct PieceSink {
     pieces: RefCell<Vec<Piece>>,
 }
 
-pub(crate) fn attach_popovers_to_clean(html: &str, base: Option<&Url>, article_id: i64) -> String {
+pub(crate) fn attach_popovers_to_clean(
+    html: &str,
+    base: Option<&Url>,
+    article_id: i64,
+    lang: Lang,
+) -> String {
     let document = Document::new(html, base);
     let notes = document.find_notes(&document.index());
-    let rewritten = Rewriter::new(&document, &notes, article_id).run();
+    let rewritten = Rewriter::new(&document, &notes, article_id, lang).run();
     let popovers = render_popovers(&document, &notes, &rewritten, article_id);
     rewritten.body + &popovers
 }
@@ -460,11 +470,12 @@ impl OpenElements {
 }
 
 impl<'a> Rewriter<'a> {
-    fn new(document: &'a Document, notes: &'a Notes, article_id: i64) -> Self {
+    fn new(document: &'a Document, notes: &'a Notes, article_id: i64, lang: Lang) -> Self {
         Self {
             document,
             notes,
             article_id,
+            lang,
             emitter: Emitter::new(),
             open: OpenElements::default(),
             open_sups: 0,
@@ -541,7 +552,7 @@ impl<'a> Rewriter<'a> {
         let text = self.document.text_within(position + 1..reference.close);
         let label = label_or_number(&text, number);
         let target = target_id(self.article_id, number);
-        for piece in button_pieces(&target, &label, self.open_sups == 0) {
+        for piece in button_pieces(&target, &label, self.open_sups == 0, self.lang) {
             self.emitter.piece(&piece);
         }
     }
@@ -569,11 +580,11 @@ fn label_or_number(text: &str, number: usize) -> String {
     text.to_owned()
 }
 
-fn button_pieces(target: &str, label: &str, wrap_in_sup: bool) -> Vec<Piece> {
+fn button_pieces(target: &str, label: &str, wrap_in_sup: bool, lang: Lang) -> Vec<Piece> {
     let mut pieces = vec![
         generated_open("button", &[("type", "button"), ("popovertarget", target)]),
         generated_open("span", &[("class", "visually-hidden")]),
-        Piece::Text(SPOKEN_PREFIX.to_owned()),
+        Piece::Text(SPOKEN_PREFIX.get(lang).to_owned()),
         generated_close("span"),
         Piece::Text(label.to_owned()),
         generated_close("button"),
@@ -652,6 +663,7 @@ fn html_name(name: &LocalName) -> QualName {
 mod tests {
     use super::*;
     use ammonia::{Builder, UrlRelative};
+    use ui::Lang;
 
     const ARTICLE_ID: i64 = 7;
     const POST: &str = "https://example.com/post/";
@@ -675,7 +687,12 @@ mod tests {
 
     fn footnoted_at(base: &str, html: &str) -> String {
         let base = url(base);
-        attach_popovers_to_clean(&clean_with_ids(html, &base), Some(&base), ARTICLE_ID)
+        attach_popovers_to_clean(
+            &clean_with_ids(html, &base),
+            Some(&base),
+            ARTICLE_ID,
+            Lang::ZhHant,
+        )
     }
 
     fn footnoted(html: &str) -> String {
@@ -1088,7 +1105,7 @@ mod tests {
         let base = url(POST);
         let cleaned = clean_with_ids(html, &base);
         assert_eq!(
-            attach_popovers_to_clean(&cleaned, Some(&base), ARTICLE_ID),
+            attach_popovers_to_clean(&cleaned, Some(&base), ARTICLE_ID, Lang::ZhHant),
             cleaned
         );
     }
@@ -1096,7 +1113,7 @@ mod tests {
     #[test]
     fn without_a_base_nothing_is_recognized_and_ids_still_go() {
         let html = r##"<p id="a"><a href="https://example.com/post/#n">1</a></p><ol><li id="n">note</li></ol>"##;
-        let output = attach_popovers_to_clean(html, None, ARTICLE_ID);
+        let output = attach_popovers_to_clean(html, None, ARTICLE_ID, Lang::ZhHant);
         assert_eq!(
             output,
             r#"<p><a href="https://example.com/post/#n">1</a></p><ol><li>note</li></ol>"#
@@ -1105,7 +1122,12 @@ mod tests {
 
     #[test]
     fn unbalanced_end_tags_do_not_panic() {
-        let output = attach_popovers_to_clean("</p></div><p>x</span></p></p>", None, ARTICLE_ID);
+        let output = attach_popovers_to_clean(
+            "</p></div><p>x</span></p></p>",
+            None,
+            ARTICLE_ID,
+            Lang::ZhHant,
+        );
         assert!(output.contains("x"));
     }
 
@@ -1169,7 +1191,8 @@ mod tests {
     #[test]
     fn nested_notes_copy_only_the_outermost() {
         let input = nested_notes_input(DEEP);
-        let output = attach_popovers_to_clean(&input, Some(&url("https://a.b/")), ARTICLE_ID);
+        let output =
+            attach_popovers_to_clean(&input, Some(&url("https://a.b/")), ARTICLE_ID, Lang::ZhHant);
         assert_eq!(popovers(&output), 1);
         assert_eq!(buttons(&output), 1);
         assert_eq!(output.matches("<a href").count(), 2 * DEEP);
@@ -1193,7 +1216,8 @@ mod tests {
         input.push_str(&r#"<a href="https://a.b/#n">1</a>"#.repeat(DEEP));
         input.push_str(&"</span>".repeat(DEEP));
         input.push_str(r#"<ol><li id="n">note</li></ol>"#);
-        let output = attach_popovers_to_clean(&input, Some(&url("https://a.b/")), ARTICLE_ID);
+        let output =
+            attach_popovers_to_clean(&input, Some(&url("https://a.b/")), ARTICLE_ID, Lang::ZhHant);
         assert_eq!(buttons(&output), DEEP);
         assert_eq!(popovers(&output), 1);
         assert!(!output.contains(r#"id="s"#));

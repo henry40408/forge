@@ -1,8 +1,8 @@
 use super::guard::{BlockedAddress, GuardedResolver};
 use super::nat64::Nat64Prefixes;
-use std::fmt;
 use std::io::Read;
 use std::time::Duration;
+use ui::{Lang, Text};
 use ureq::config::Config;
 use ureq::unversioned::resolver::Resolver;
 use ureq::unversioned::transport::DefaultConnector;
@@ -57,27 +57,111 @@ pub enum FetchError {
     NotFeed,
     InvalidXml,
     NoFeedFound,
+    Internal,
 }
 
-impl fmt::Display for FetchError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            FetchError::Blocked => formatter.write_str("位址不允許（私有或本機網路）"),
-            FetchError::Timeout => formatter.write_str("連線逾時"),
-            FetchError::Connect => formatter.write_str("無法連線"),
-            FetchError::HostNotFound => formatter.write_str("找不到主機"),
-            FetchError::TooManyRedirects => formatter.write_str("重新導向次數過多"),
-            FetchError::Tls => formatter.write_str("TLS 錯誤"),
-            FetchError::Status(code) => write!(formatter, "伺服器回應 HTTP {code}"),
-            FetchError::TooLarge => formatter.write_str("內容超過大小上限"),
-            FetchError::NotFeed => formatter.write_str("不是 RSS 或 Atom feed"),
-            FetchError::InvalidXml => formatter.write_str("無法解析 XML"),
-            FetchError::NoFeedFound => formatter.write_str("網頁裡找不到 RSS 或 Atom feed"),
+const STATUS_PREFIX: &str = "status-";
+
+const WITHOUT_STATUS: [FetchError; 11] = [
+    FetchError::Blocked,
+    FetchError::Timeout,
+    FetchError::Connect,
+    FetchError::HostNotFound,
+    FetchError::TooManyRedirects,
+    FetchError::Tls,
+    FetchError::TooLarge,
+    FetchError::NotFeed,
+    FetchError::InvalidXml,
+    FetchError::NoFeedFound,
+    FetchError::Internal,
+];
+
+impl FetchError {
+    pub fn code(&self) -> String {
+        let code = match self {
+            FetchError::Status(status) => return format!("{STATUS_PREFIX}{status}"),
+            FetchError::Blocked => "blocked",
+            FetchError::Timeout => "timeout",
+            FetchError::Connect => "connect",
+            FetchError::HostNotFound => "host-not-found",
+            FetchError::TooManyRedirects => "too-many-redirects",
+            FetchError::Tls => "tls",
+            FetchError::TooLarge => "too-large",
+            FetchError::NotFeed => "not-feed",
+            FetchError::InvalidXml => "invalid-xml",
+            FetchError::NoFeedFound => "no-feed-found",
+            FetchError::Internal => "internal",
+        };
+        code.to_owned()
+    }
+
+    pub fn from_code(code: &str) -> Option<Self> {
+        if let Some(status) = code.strip_prefix(STATUS_PREFIX) {
+            return status.parse().ok().map(FetchError::Status);
         }
+        WITHOUT_STATUS
+            .into_iter()
+            .find(|error| error.code() == code)
+    }
+
+    pub fn message(&self, lang: Lang) -> String {
+        let text = match self {
+            FetchError::Blocked => Text {
+                en: "Address not allowed (private or local network)",
+                zh: "位址不允許（私有或本機網路）",
+            },
+            FetchError::Timeout => Text {
+                en: "Connection timed out",
+                zh: "連線逾時",
+            },
+            FetchError::Connect => Text {
+                en: "Could not connect",
+                zh: "無法連線",
+            },
+            FetchError::HostNotFound => Text {
+                en: "Host not found",
+                zh: "找不到主機",
+            },
+            FetchError::TooManyRedirects => Text {
+                en: "Too many redirects",
+                zh: "重新導向次數過多",
+            },
+            FetchError::Tls => Text {
+                en: "TLS error",
+                zh: "TLS 錯誤",
+            },
+            FetchError::Status(status) => return status_message(*status, lang),
+            FetchError::TooLarge => Text {
+                en: "The content is too large",
+                zh: "內容超過大小上限",
+            },
+            FetchError::NotFeed => Text {
+                en: "Not an RSS or Atom feed",
+                zh: "不是 RSS 或 Atom feed",
+            },
+            FetchError::InvalidXml => Text {
+                en: "Could not parse the XML",
+                zh: "無法解析 XML",
+            },
+            FetchError::NoFeedFound => Text {
+                en: "No RSS or Atom feed found on the page",
+                zh: "網頁裡找不到 RSS 或 Atom feed",
+            },
+            FetchError::Internal => Text {
+                en: "Internal error while processing the feed",
+                zh: "處理 feed 時發生內部錯誤",
+            },
+        };
+        text.get(lang).to_owned()
     }
 }
 
-impl std::error::Error for FetchError {}
+fn status_message(status: u16, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("The server answered HTTP {status}"),
+        Lang::ZhHant => format!("伺服器回應 HTTP {status}"),
+    }
+}
 
 impl From<ureq::Error> for FetchError {
     fn from(error: ureq::Error) -> Self {
@@ -871,7 +955,22 @@ mod tests {
             (FetchError::NoFeedFound, "網頁裡找不到 RSS 或 Atom feed"),
         ];
         for (error, expected) in cases {
-            assert_eq!(error.to_string(), expected);
+            assert_eq!(error.message(Lang::ZhHant), expected);
+        }
+    }
+
+    #[test]
+    fn every_fetch_error_survives_its_code() {
+        let errors = WITHOUT_STATUS.into_iter().chain([FetchError::Status(404)]);
+        for error in errors {
+            assert_eq!(FetchError::from_code(&error.code()), Some(error));
+        }
+    }
+
+    #[test]
+    fn an_old_sentence_or_a_bad_status_is_not_a_code() {
+        for stored in ["找不到主機", "status-", "status-x", ""] {
+            assert_eq!(FetchError::from_code(stored), None, "{stored}");
         }
     }
 }

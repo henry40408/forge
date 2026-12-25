@@ -1,3 +1,4 @@
+use crate::lang::Lang;
 use crate::shell::escape;
 use forge_log::{utc_clock, utc_date, utc_timestamp};
 
@@ -28,23 +29,45 @@ pub fn time_element(unix: i64) -> String {
     )
 }
 
-pub fn relative_time_element(unix: i64, now: i64) -> String {
+pub fn relative_time_element(unix: i64, now: i64, lang: Lang) -> String {
     format!(
         r#"<time datetime="{}" title="{} UTC" data-relative>{}</time>"#,
         utc_timestamp(unix),
         format_time(unix),
-        format_age(now.saturating_sub(unix)),
+        format_age(now.saturating_sub(unix), lang),
     )
 }
 
-fn format_age(seconds: i64) -> String {
+fn format_age(seconds: i64, lang: Lang) -> String {
     if seconds < HOUR {
-        return format!("{} 分鐘前", (seconds / MINUTE).max(1));
+        return minutes_ago((seconds / MINUTE).max(1), lang);
     }
     if seconds < DAY {
-        return format!("{} 小時前", seconds / HOUR);
+        return hours_ago(seconds / HOUR, lang);
     }
-    format!("{} 天前", seconds / DAY)
+    days_ago(seconds / DAY, lang)
+}
+
+fn minutes_ago(minutes: i64, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("{minutes} min ago"),
+        Lang::ZhHant => format!("{minutes} 分鐘前"),
+    }
+}
+
+fn hours_ago(hours: i64, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("{hours} hr ago"),
+        Lang::ZhHant => format!("{hours} 小時前"),
+    }
+}
+
+fn days_ago(days: i64, lang: Lang) -> String {
+    match lang {
+        Lang::En if days == 1 => "1 day ago".to_owned(),
+        Lang::En => format!("{days} days ago"),
+        Lang::ZhHant => format!("{days} 天前"),
+    }
 }
 
 fn format_time(unix: i64) -> String {
@@ -127,7 +150,7 @@ mod tests {
     const NOW: i64 = 1_700_000_000;
 
     fn assert_age(seconds: i64, expected: &str) {
-        let html = relative_time_element(NOW - seconds, NOW);
+        let html = relative_time_element(NOW - seconds, NOW, Lang::ZhHant);
         assert!(
             html.ends_with(&format!(" data-relative>{expected}</time>")),
             "{seconds}: {html}"
@@ -137,7 +160,7 @@ mod tests {
     #[test]
     fn relative_time_element_keeps_the_instant_in_datetime_and_title() {
         assert_eq!(
-            relative_time_element(NOW, NOW + 3 * HOUR),
+            relative_time_element(NOW, NOW + 3 * HOUR, Lang::ZhHant),
             r#"<time datetime="2023-11-14T22:13:20Z" title="2023-11-14 22:13 UTC" data-relative>3 小時前</time>"#
         );
     }
@@ -171,7 +194,22 @@ mod tests {
     fn relative_time_of_a_future_instant_is_one_minute_ago() {
         assert_age(-1, "1 分鐘前");
         assert_age(-30 * DAY, "1 分鐘前");
-        let html = relative_time_element(i64::MAX, i64::MIN);
+        let html = relative_time_element(i64::MAX, i64::MIN, Lang::ZhHant);
         assert!(html.ends_with(">1 分鐘前</time>"), "{html}");
+    }
+
+    #[test]
+    fn relative_time_in_english_uses_short_units_and_a_singular_day() {
+        let table = [
+            (0, "1 min ago"),
+            (27 * MINUTE, "27 min ago"),
+            (2 * HOUR, "2 hr ago"),
+            (DAY, "1 day ago"),
+            (3 * DAY, "3 days ago"),
+        ];
+        for (seconds, expected) in table {
+            let html = relative_time_element(NOW - seconds, NOW, Lang::En);
+            assert!(html.ends_with(&format!(">{expected}</time>")), "{html}");
+        }
     }
 }

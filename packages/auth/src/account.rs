@@ -22,19 +22,30 @@ use axum::response::{Html, IntoResponse, Redirect, Response};
 use rusqlite::Connection;
 use std::net::SocketAddr;
 use std::time::Duration;
+use ui::{Lang, Text};
 
-const WRONG_CURRENT_PASSWORD: &str = "目前的密碼錯誤";
-const PASSWORDS_DIFFER: &str = "兩次輸入的新密碼不一致";
-const SAME_AS_TEMP_PASSWORD: &str = "新密碼不能和臨時密碼相同";
+const WRONG_CURRENT_PASSWORD: Text = Text {
+    en: "Wrong current password",
+    zh: "目前的密碼錯誤",
+};
+const PASSWORDS_DIFFER: Text = Text {
+    en: "The new passwords do not match",
+    zh: "兩次輸入的新密碼不一致",
+};
+const SAME_AS_TEMP_PASSWORD: Text = Text {
+    en: "The new password cannot match the temporary password",
+    zh: "新密碼不能和臨時密碼相同",
+};
 
 pub(crate) struct SessionUser {
     user: User,
     token: String,
+    lang: Lang,
 }
 
 impl SessionUser {
     fn viewer(&self) -> Viewer {
-        authz::viewer_of(&self.user, true)
+        authz::viewer_of(&self.user, true, self.lang)
     }
 
     fn keep(&self) -> Keep<'_> {
@@ -61,7 +72,11 @@ impl FromRequestParts<Auth> for SessionUser {
             return Err(password_change_redirect(state, parts, peer));
         }
         match identity {
-            Some(Identity::Session { user, token }) => Ok(Self { user, token }),
+            Some(Identity::Session { user, token }) => Ok(Self {
+                user,
+                token,
+                lang: Lang::from_headers(&parts.headers),
+            }),
             _ => Err(signed_out_response(state, parts, peer)),
         }
     }
@@ -70,6 +85,7 @@ impl FromRequestParts<Auth> for SessionUser {
 pub(crate) struct PendingUser {
     user: User,
     token: String,
+    lang: Lang,
 }
 
 impl PendingUser {
@@ -100,9 +116,11 @@ impl FromRequestParts<Auth> for PendingUser {
         let identity = current_identity(state, &parts.headers, peer)
             .map_err(|error| ServerError::from(error).into_response())?;
         match identity {
-            Some(Identity::Session { user, token }) if user.must_change_password => {
-                Ok(Self { user, token })
-            }
+            Some(Identity::Session { user, token }) if user.must_change_password => Ok(Self {
+                user,
+                token,
+                lang: Lang::from_headers(&parts.headers),
+            }),
             Some(_) => Err(Redirect::to(ACCOUNT_PATH).into_response()),
             None => Err(signed_out_response(state, parts, peer)),
         }
@@ -196,7 +214,7 @@ impl Context<'_> {
             user: self.username(),
             peer: self.peer.ip(),
         });
-        self.rejected(WRONG_CURRENT_PASSWORD)
+        self.rejected(WRONG_CURRENT_PASSWORD.get(self.session.lang))
     }
 
     fn throttled(&self, wait: Duration) -> Result<Response, ServerError> {
@@ -206,7 +224,8 @@ impl Context<'_> {
             retry_after: seconds,
             peer: self.peer.ip(),
         });
-        let page = self.page(Some(&wait_message(seconds)), None)?;
+        let alert = wait_message(seconds, self.session.lang);
+        let page = self.page(Some(&alert), None)?;
         let mut response = account_response(StatusCode::TOO_MANY_REQUESTS, page);
         response
             .headers_mut()
@@ -267,7 +286,7 @@ struct Submission {
     new_password: String,
 }
 
-fn read_new_password<'a>(fields: &'a FormFields, username: &str) -> Result<&'a str, &'static str> {
+fn read_new_password<'a>(fields: &'a FormFields, username: &str) -> Result<&'a str, Text> {
     let new_password = field(fields, "new_password");
     if new_password != field(fields, "new_password_confirmation") {
         return Err(PASSWORDS_DIFFER);
@@ -276,7 +295,7 @@ fn read_new_password<'a>(fields: &'a FormFields, username: &str) -> Result<&'a s
     Ok(new_password)
 }
 
-fn read_submission(fields: &FormFields, username: &str) -> Result<Submission, &'static str> {
+fn read_submission(fields: &FormFields, username: &str) -> Result<Submission, Text> {
     let new_password = read_new_password(fields, username)?;
     Ok(Submission {
         current_password: field(fields, "current_password").to_owned(),
@@ -284,12 +303,12 @@ fn read_submission(fields: &FormFields, username: &str) -> Result<Submission, &'
     })
 }
 
-fn set_password_response(status: StatusCode, error: Option<&str>) -> Response {
-    account_response(status, set_password_page(error))
+fn set_password_response(status: StatusCode, error: Option<&str>, lang: Lang) -> Response {
+    account_response(status, set_password_page(error, lang))
 }
 
-pub(crate) async fn set_password_form(_pending: PendingUser) -> Response {
-    set_password_response(StatusCode::OK, None)
+pub(crate) async fn set_password_form(pending: PendingUser) -> Response {
+    set_password_response(StatusCode::OK, None, pending.lang)
 }
 
 pub(crate) async fn set_password(
@@ -302,9 +321,11 @@ pub(crate) async fn set_password(
     let new_password = match read_new_password(&fields, &pending.user.username) {
         Ok(new_password) => new_password.to_owned(),
         Err(message) => {
+            let alert = Some(message.get(pending.lang));
             return Ok(set_password_response(
                 StatusCode::BAD_REQUEST,
-                Some(message),
+                alert,
+                pending.lang,
             ));
         }
     };
@@ -312,7 +333,8 @@ pub(crate) async fn set_password(
         return Ok(signed_out_response(&state, &parts, peer));
     };
     if verify_password(&state, new_password.clone(), temp_hash.clone()).await? {
-        let rejected = set_password_response(StatusCode::BAD_REQUEST, Some(SAME_AS_TEMP_PASSWORD));
+        let alert = Some(SAME_AS_TEMP_PASSWORD.get(pending.lang));
+        let rejected = set_password_response(StatusCode::BAD_REQUEST, alert, pending.lang);
         return Ok(rejected);
     }
     let new_hash = hash_password(&state, new_password).await?;
@@ -358,7 +380,7 @@ pub(crate) async fn change_password(
     };
     let submission = match read_submission(&fields, &session.user.username) {
         Ok(submission) => submission,
-        Err(message) => return context.rejected(message),
+        Err(message) => return context.rejected(message.get(session.lang)),
     };
     let key = throttle_key(&session.user.username);
     if let Err(wait) = state.login_throttle.claim(key, Room::Reserved, state.now()) {

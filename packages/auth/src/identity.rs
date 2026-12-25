@@ -7,6 +7,7 @@ use axum::http::{HeaderMap, HeaderName};
 use rusqlite::Connection;
 use std::net::IpAddr;
 use std::sync::{Mutex, PoisonError};
+use ui::Lang;
 
 const REMOTE_USER: HeaderName = HeaderName::from_static("remote-user");
 
@@ -31,8 +32,8 @@ impl Identity {
         matches!(self, Self::Session { user, .. } if user.must_change_password)
     }
 
-    pub fn viewer(&self) -> Viewer {
-        authz::viewer_of(self.user(), self.can_log_out())
+    pub fn viewer(&self, lang: Lang) -> Viewer {
+        authz::viewer_of(self.user(), self.can_log_out(), lang)
     }
 }
 

@@ -9,6 +9,7 @@ use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use std::net::{IpAddr, SocketAddr};
+use ui::Lang;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Denial {
@@ -42,6 +43,7 @@ pub(crate) struct DeniedRequest<'a> {
     pub peer: IpAddr,
     pub method: &'a Method,
     pub path: &'a str,
+    pub lang: Lang,
 }
 
 pub(crate) fn reject(auth: &Auth, cause: Denial, request: &DeniedRequest) -> Response {
@@ -53,7 +55,7 @@ pub(crate) fn reject(auth: &Auth, cause: Denial, request: &DeniedRequest) -> Res
         request.peer,
     ));
     if cause == Denial::DisabledUser {
-        return account_response(StatusCode::FORBIDDEN, account_disabled_page());
+        return account_response(StatusCode::FORBIDDEN, account_disabled_page(request.lang));
     }
     StatusCode::FORBIDDEN.into_response()
 }
@@ -77,6 +79,7 @@ pub(crate) async fn gate(State(auth): State<Auth>, request: Request, next: Next)
                 peer: peer.ip(),
                 method: request.method(),
                 path: request.uri().path(),
+                lang: Lang::from_headers(request.headers()),
             };
             reject(&auth, cause, &denied)
         }

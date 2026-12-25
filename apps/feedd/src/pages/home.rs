@@ -1,15 +1,31 @@
 use crate::excerpt::excerpt;
 use crate::html::{self, feed_display_name, site_icon};
-use crate::pages::articles::{READ_MARKER, display_title};
+use crate::pages::articles::{display_title, read_marker};
 use crate::store::home::Card;
 use auth::Viewer;
 use axum::response::Html;
-use ui::{escape, relative_time_element};
+use ui::{Lang, Text, escape, relative_time_element};
 
-const INTRO: &str = r#"<p class="meta">每 10 分鐘換一批，讀過的 10 到 20 分鐘後移出。其他文章在<a href="/subscriptions">管理訂閱</a>。</p>"#;
-const NOTHING_DUE: &str = r#"<p data-refresh-on-return>目前沒有要顯示的文章。剛訂閱的網站，抓取完成後就會出現。其他文章從<a href="/subscriptions">管理訂閱</a>點進網站看。</p>"#;
-const NO_SUBSCRIPTIONS: &str = r#"<p data-refresh-on-return>還沒有任何訂閱。到<a href="/subscriptions">管理訂閱</a>貼上 feed 網址，或匯入 OPML 檔。</p>"#;
-const ALL_SAVED: &str = r#"<p data-refresh-on-return>所有訂閱都設為只收藏。到<a href="/subscriptions">管理訂閱</a>變更層級。</p>"#;
+const HOME: Text = Text {
+    en: "Home",
+    zh: "首頁",
+};
+const INTRO: Text = Text {
+    en: r#"A new batch every 10 minutes. Read articles leave after 10 to 20 minutes. Find the rest in <a href="/subscriptions">Subscriptions</a>."#,
+    zh: r#"每 10 分鐘換一批，讀過的 10 到 20 分鐘後移出。其他文章在<a href="/subscriptions">管理訂閱</a>。"#,
+};
+const NOTHING_DUE: Text = Text {
+    en: r#"Nothing to show right now. New subscriptions appear once they are fetched. For other articles, open a site in <a href="/subscriptions">Subscriptions</a>."#,
+    zh: r#"目前沒有要顯示的文章。剛訂閱的網站，抓取完成後就會出現。其他文章從<a href="/subscriptions">管理訂閱</a>點進網站看。"#,
+};
+const NO_SUBSCRIPTIONS: Text = Text {
+    en: r#"No subscriptions yet. Paste a feed URL or import an OPML file in <a href="/subscriptions">Subscriptions</a>."#,
+    zh: r#"還沒有任何訂閱。到<a href="/subscriptions">管理訂閱</a>貼上 feed 網址，或匯入 OPML 檔。"#,
+};
+const ALL_SAVED: Text = Text {
+    en: r#"All subscriptions are set to Archive. Change their level in <a href="/subscriptions">Subscriptions</a>."#,
+    zh: r#"所有訂閱都設為只收藏。到<a href="/subscriptions">管理訂閱</a>變更層級。"#,
+};
 
 pub enum HomeView {
     Cards(Vec<Card>),
@@ -19,47 +35,59 @@ pub enum HomeView {
 }
 
 pub fn home_page(viewer: Viewer, view: &HomeView, now: i64) -> Html<String> {
-    let body = format!("<h1>首頁</h1>{}", home_body(view, now));
+    let body = format!(
+        "<h1>{}</h1>{}",
+        HOME.get(viewer.lang),
+        home_body(view, now, viewer.lang)
+    );
     html::page("feedd", "/", viewer, &body)
 }
 
-fn home_body(view: &HomeView, now: i64) -> String {
+fn home_body(view: &HomeView, now: i64, lang: Lang) -> String {
     match view {
-        HomeView::Cards(cards) => card_list(cards, now),
-        HomeView::NothingDue => NOTHING_DUE.to_owned(),
-        HomeView::NoSubscriptions => NO_SUBSCRIPTIONS.to_owned(),
-        HomeView::AllSaved => ALL_SAVED.to_owned(),
+        HomeView::Cards(cards) => card_list(cards, now, lang),
+        HomeView::NothingDue => notice(NOTHING_DUE, lang),
+        HomeView::NoSubscriptions => notice(NO_SUBSCRIPTIONS, lang),
+        HomeView::AllSaved => notice(ALL_SAVED, lang),
     }
 }
 
-fn card_list(cards: &[Card], now: i64) -> String {
-    let items: String = cards.iter().map(|card| card_item(card, now)).collect();
-    format!(r#"{INTRO}<ul class="cards" data-refresh-on-return>{items}</ul>"#)
+fn notice(text: Text, lang: Lang) -> String {
+    format!(r#"<p data-refresh-on-return>{}</p>"#, text.get(lang))
 }
 
-fn card_item(card: &Card, now: i64) -> String {
+fn card_list(cards: &[Card], now: i64, lang: Lang) -> String {
+    let items: String = cards
+        .iter()
+        .map(|card| card_item(card, now, lang))
+        .collect();
+    let intro = format!(r#"<p class="meta">{}</p>"#, INTRO.get(lang));
+    format!(r#"{intro}<ul class="cards" data-refresh-on-return>{items}</ul>"#)
+}
+
+fn card_item(card: &Card, now: i64, lang: Lang) -> String {
     let (class, marker) = if card.is_read {
-        (r#" class="muted""#, READ_MARKER)
+        (r#" class="muted""#, read_marker(lang))
     } else {
-        ("", "")
+        ("", String::new())
     };
     format!(
         r#"<li{class}><h2><a href="/articles/{}">{}{marker}</a></h2>{}{}</li>"#,
         card.article_id,
-        escape(display_title(&card.title)),
-        card_meta(card, now),
+        escape(display_title(&card.title, lang)),
+        card_meta(card, now, lang),
         card_excerpt(card),
     )
 }
 
-fn card_meta(card: &Card, now: i64) -> String {
+fn card_meta(card: &Card, now: i64, lang: Lang) -> String {
     let name = feed_display_name(&card.feed_title, &card.feed_url);
     format!(
         r#"<p class="meta">{}<a href="/sites/{}">{}</a>{}</p>"#,
         site_icon(card.feed_id, card.icon_version, &name),
         card.feed_id,
         escape(&name),
-        relative_time_element(card.published_at, now),
+        relative_time_element(card.published_at, now, lang),
     )
 }
 
@@ -72,10 +100,12 @@ fn card_excerpt(card: &Card) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ui::Lang;
 
     const SIGNED_IN: Viewer = Viewer {
         can_log_out: true,
         is_admin: false,
+        lang: Lang::ZhHant,
     };
     const NOW: i64 = 1_700_000_000;
 

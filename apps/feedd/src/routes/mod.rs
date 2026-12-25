@@ -2,14 +2,14 @@ mod articles;
 mod favicons;
 mod images;
 mod sites;
-mod subscriptions;
+pub(crate) mod subscriptions;
 
 use crate::state::AppState;
 use axum::Router;
 use axum::extract::Request;
 use axum::http::HeaderMap;
 use axum::http::header::{
-    CONTENT_SECURITY_POLICY, CONTENT_TYPE, HeaderName, HeaderValue, REFERRER_POLICY,
+    CONTENT_SECURITY_POLICY, CONTENT_TYPE, HeaderName, HeaderValue, REFERRER_POLICY, VARY,
 };
 use axum::middleware::{self, Next};
 use axum::response::Response;
@@ -33,6 +33,7 @@ async fn page_headers(request: Request, next: Next) -> Response {
     if is_html(response.headers()) {
         set_default(&mut response, CONTENT_SECURITY_POLICY, PAGE_CSP);
         set_default(&mut response, REFERRER_POLICY, "no-referrer");
+        set_default(&mut response, VARY, "Accept-Language");
     }
     response
 }

@@ -26,6 +26,7 @@ use axum::routing::{get, post};
 use rusqlite::Connection;
 use std::collections::{HashMap, HashSet};
 use tokio::task::JoinError;
+use ui::{Lang, Text};
 use url::Url;
 
 const FORM_BODY_LIMIT: usize = 16 * 1024;
@@ -33,8 +34,14 @@ const IMPORT_BODY_LIMIT: usize = 2 * 1024 * 1024;
 const IMPORT_FILE_LIMIT: usize = 1024 * 1024;
 const OPML_FIELD: &str = "file";
 const MANAGE_PATH: &str = "/subscriptions";
-const INVALID_URL: &str = "網址無效，請輸入 http 或 https 網址";
-const ALREADY_SUBSCRIBED: &str = "已經訂閱過這個 feed";
+const INVALID_URL: Text = Text {
+    en: "Invalid URL. Enter an http or https URL.",
+    zh: "網址無效，請輸入 http 或 https 網址",
+};
+const ALREADY_SUBSCRIBED: Text = Text {
+    en: "You already subscribe to this feed",
+    zh: "已經訂閱過這個 feed",
+};
 
 pub fn router() -> Router<AppState> {
     let changes = Router::new()
@@ -143,13 +150,19 @@ enum SubscribeOutcome {
     Rejected(String),
 }
 
+impl SubscribeOutcome {
+    fn rejected(message: Text, lang: Lang) -> Self {
+        Self::Rejected(message.get(lang).to_owned())
+    }
+}
+
 async fn subscribe(
     State(state): State<AppState>,
     current: CurrentUser,
     body: Bytes,
 ) -> Result<Response, ServerError> {
     let raw = form_value(&body, "url");
-    match try_subscribe(&state, current.id, &raw).await? {
+    match try_subscribe(&state, &current, &raw).await? {
         SubscribeOutcome::Subscribed => Ok(Redirect::to(MANAGE_PATH).into_response()),
         SubscribeOutcome::Rejected(reason) => {
             let messages = Messages {
@@ -171,30 +184,32 @@ fn form_value(body: &[u8], name: &str) -> String {
 
 async fn try_subscribe(
     state: &AppState,
-    user_id: i64,
+    current: &CurrentUser,
     raw: &str,
 ) -> Result<SubscribeOutcome, ServerError> {
+    let lang = current.viewer.lang;
     let Some(url) = normalize_user_url(raw) else {
-        return Ok(SubscribeOutcome::Rejected(INVALID_URL.to_owned()));
+        return Ok(SubscribeOutcome::rejected(INVALID_URL, lang));
     };
-    if subscriptions::is_subscribed(&state.lock_db(), user_id, url.as_str())? {
-        return Ok(SubscribeOutcome::Rejected(ALREADY_SUBSCRIBED.to_owned()));
+    if subscriptions::is_subscribed(&state.lock_db(), current.id, url.as_str())? {
+        return Ok(SubscribeOutcome::rejected(ALREADY_SUBSCRIBED, lang));
     }
     match resolve_feed(state.fetcher.clone(), url).await? {
-        Resolved::Rejected(error) => Ok(SubscribeOutcome::Rejected(error.to_string())),
-        Resolved::Feed { url, outcome } => subscribe_to(state, user_id, &url, outcome),
+        Resolved::Rejected(error) => Ok(SubscribeOutcome::Rejected(error.message(lang))),
+        Resolved::Feed { url, outcome } => subscribe_to(state, current, &url, outcome),
     }
 }
 
 fn subscribe_to(
     state: &AppState,
-    user_id: i64,
+    current: &CurrentUser,
     url: &Url,
     outcome: FetchOutcome,
 ) -> Result<SubscribeOutcome, ServerError> {
-    let newly_subscribed = store_subscription(&mut state.lock_db(), user_id, url, outcome)?;
+    let newly_subscribed = store_subscription(&mut state.lock_db(), current.id, url, outcome)?;
     if !newly_subscribed {
-        return Ok(SubscribeOutcome::Rejected(ALREADY_SUBSCRIBED.to_owned()));
+        let lang = current.viewer.lang;
+        return Ok(SubscribeOutcome::rejected(ALREADY_SUBSCRIBED, lang));
     }
     state.worker.wake();
     Ok(SubscribeOutcome::Subscribed)
@@ -289,9 +304,8 @@ fn reject_import(
     current: &CurrentUser,
     error: &OpmlError,
 ) -> Result<Response, ServerError> {
-    let reason = error.to_string();
     let messages = Messages {
-        import_error: Some(&reason),
+        import_error: Some(error.message(current.viewer.lang)),
         ..Messages::default()
     };
     rejected(state, current, &messages)
@@ -484,7 +498,7 @@ fn apply_level(
 }
 
 #[cfg(test)]
-pub(super) mod test_support {
+pub(crate) mod test_support {
     use crate::net::Fetcher;
     use crate::routes;
     use crate::state::AppState;
@@ -495,13 +509,14 @@ pub(super) mod test_support {
     use axum::body::{Body, to_bytes};
     use axum::extract::ConnectInfo;
     use axum::http::Request;
-    use axum::http::header::CONTENT_TYPE;
+    use axum::http::header::{ACCEPT_LANGUAGE, CONTENT_TYPE};
     use axum::http::request::Builder;
     use axum::response::Response;
     use std::net::SocketAddr;
     use std::sync::mpsc::Receiver;
     use std::sync::{Arc, Mutex};
     use tower::ServiceExt;
+    use ui::Lang;
 
     const PROXY: &str = "10.0.0.1:4000";
     const STRANGER: &str = "192.0.2.7:4000";
@@ -549,36 +564,63 @@ pub(super) mod test_support {
         }
     }
 
+    fn accept_language(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "en",
+            Lang::ZhHant => "zh-TW",
+        }
+    }
+
     pub fn request(user: &str, method: &str, uri: &str) -> Builder {
+        request_in(user, method, uri, Lang::ZhHant)
+    }
+
+    pub fn request_in(user: &str, method: &str, uri: &str, lang: Lang) -> Builder {
         let proxy = PROXY.parse::<SocketAddr>().unwrap();
         Request::builder()
             .method(method)
             .uri(uri)
             .header("remote-user", user)
             .header("sec-fetch-site", "same-origin")
+            .header(ACCEPT_LANGUAGE, accept_language(lang))
             .extension(ConnectInfo(proxy))
     }
 
     pub fn anonymous(method: &str, uri: &str) -> Request<Body> {
+        anonymous_in(method, uri, Lang::ZhHant)
+    }
+
+    pub fn anonymous_in(method: &str, uri: &str, lang: Lang) -> Request<Body> {
         let stranger = STRANGER.parse::<SocketAddr>().unwrap();
         Request::builder()
             .method(method)
             .uri(uri)
             .header("sec-fetch-site", "same-origin")
+            .header(ACCEPT_LANGUAGE, accept_language(lang))
             .extension(ConnectInfo(stranger))
             .body(Body::empty())
             .unwrap()
     }
 
     pub fn get(user: &str, uri: &str) -> Request<Body> {
-        request(user, "GET", uri).body(Body::empty()).unwrap()
+        get_in(user, uri, Lang::ZhHant)
+    }
+
+    pub fn get_in(user: &str, uri: &str, lang: Lang) -> Request<Body> {
+        request_in(user, "GET", uri, lang)
+            .body(Body::empty())
+            .unwrap()
     }
 
     pub fn post_form(user: &str, uri: &str, fields: &[(&str, &str)]) -> Request<Body> {
+        form_request(request(user, "POST", uri), fields)
+    }
+
+    pub fn form_request(builder: Builder, fields: &[(&str, &str)]) -> Request<Body> {
         let body = url::form_urlencoded::Serializer::new(String::new())
             .extend_pairs(fields)
             .finish();
-        request(user, "POST", uri)
+        builder
             .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
             .body(Body::from(body))
             .unwrap()
@@ -599,7 +641,7 @@ pub(super) mod test_support {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::test_support::{App, anonymous, get, post_form, request, text};
     use crate::html::feed_display_name;
     use crate::ingest::{self, SaveOutcome};
@@ -629,7 +671,8 @@ mod tests {
     const RSS: &str = r#"<?xml version="1.0"?><rss version="2.0"><channel><title>Example Feed</title><link>https://example.com/</link><item><guid>a</guid><title>First</title><pubDate>Tue, 01 Nov 2022 10:00:00 +0000</pubDate><description>one</description></item><item><guid>b</guid><title>Second</title><pubDate>Wed, 02 Nov 2022 10:00:00 +0000</pubDate><description>two</description></item></channel></rss>"#;
     const RSS_BLANK_TITLE: &str = r#"<?xml version="1.0"?><rss version="2.0"><channel><title>  </title><link>https://example.com/</link><item><guid>a</guid><title>First</title><pubDate>Tue, 01 Nov 2022 10:00:00 +0000</pubDate><description>one</description></item></channel></rss>"#;
     const FETCH_TIME: i64 = 1_700_000_000;
-    const RSS_LINK: &str = r#"<link rel="alternate" type="application/rss+xml" href="/feed.xml">"#;
+    pub(crate) const RSS_LINK: &str =
+        r#"<link rel="alternate" type="application/rss+xml" href="/feed.xml">"#;
     const NESTED_OPML: &str = r#"<?xml version="1.0"?><opml version="2.0"><body>
         <outline text="Tech"><outline text="Programming">
             <outline type="rss" text="Deep Feed" xmlUrl="https://deep.example/feed.xml" htmlUrl="https://deep.example/"/>
@@ -899,7 +942,7 @@ mod tests {
         assert!(app.wakes.try_recv().is_err());
     }
 
-    fn site_with_feed_link(link: &str) -> TestServer {
+    pub(crate) fn site_with_feed_link(link: &str) -> TestServer {
         let home = format!("<!DOCTYPE html><html><head>{link}</head><body>hi</body></html>");
         TestServer::start(move |request| match request.path.as_str() {
             "/" => response("200 OK", &[], home.as_bytes()),
@@ -1255,7 +1298,8 @@ mod tests {
             .unwrap();
         let page = text(app.send(get("alice", &target)).await).await;
         assert!(page.contains("已匯入 4 個訂閱，略過 2 個（網址無效、檔案內重複或已經訂閱）。"));
-        assert!(page.contains(r#"<span class="error">失敗：找不到主機 &lt;b&gt;</span>"#));
+        assert!(page.contains(r#"<span class="error">失敗</span>"#));
+        assert!(!page.contains("找不到主機"));
         assert!(page.contains("等待第一次抓取"));
     }
 

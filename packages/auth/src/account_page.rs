@@ -1,12 +1,54 @@
-use crate::pages::{error_paragraph, labeled_input};
+use crate::pages::{CONFIRM_NEW_PASSWORD, NEW_PASSWORD, error_paragraph, labeled_input};
 use crate::sessions::DeviceSession;
 use crate::{PageShell, Viewer};
 use axum::response::Html;
-use ui::{escape, time_element};
+use ui::{Lang, Text, escape, time_element};
 
 pub(crate) const ACCOUNT_PATH: &str = "/account";
-const TITLE: &str = "帳號";
-const UNKNOWN_DEVICE: &str = "未知裝置";
+const TITLE: Text = Text {
+    en: "Account",
+    zh: "帳號",
+};
+const UNKNOWN_DEVICE: Text = Text {
+    en: "Unknown device",
+    zh: "未知裝置",
+};
+const CURRENT_PASSWORD: Text = Text {
+    en: "Current password",
+    zh: "目前的密碼",
+};
+const CHANGE_PASSWORD: Text = Text {
+    en: "Change password",
+    zh: "更改密碼",
+};
+const PASSWORD_HELP: Text = Text {
+    en: "At least 8 characters. It cannot contain your username or be a common password.",
+    zh: "至少 8 個字元，不能包含使用者名稱，也不能是常見密碼。",
+};
+const CHANGING_SIGNS_OUT: Text = Text {
+    en: "Changing it signs out all other devices.",
+    zh: "更改後，其他裝置會全部登出。",
+};
+const SIGNED_IN_DEVICES: Text = Text {
+    en: "Signed-in devices",
+    zh: "登入中的裝置",
+};
+const THIS_DEVICE: Text = Text {
+    en: "This device",
+    zh: "這個裝置",
+};
+const SIGN_OUT: Text = Text {
+    en: "Sign out",
+    zh: "登出",
+};
+const NO_OTHER_DEVICES: Text = Text {
+    en: "No other devices are signed in.",
+    zh: "沒有其他登入中的裝置。",
+};
+const SIGN_OUT_OTHERS: Text = Text {
+    en: "Sign out all other devices",
+    zh: "登出其他所有裝置",
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Done {
@@ -33,11 +75,20 @@ impl Done {
         }
     }
 
-    fn message(self) -> &'static str {
+    fn message(self) -> Text {
         match self {
-            Self::Password => "密碼已更改，其他裝置都已登出。",
-            Self::Device => "已登出 1 個裝置。",
-            Self::Others => "其他裝置都已登出。",
+            Self::Password => Text {
+                en: "Password changed. All other devices are signed out.",
+                zh: "密碼已更改，其他裝置都已登出。",
+            },
+            Self::Device => Text {
+                en: "1 device signed out.",
+                zh: "已登出 1 個裝置。",
+            },
+            Self::Others => Text {
+                en: "All other devices are signed out.",
+                zh: "其他裝置都已登出。",
+            },
         }
     }
 }
@@ -51,73 +102,105 @@ pub(crate) struct AccountView<'a> {
 }
 
 pub(crate) fn account_page(view: &AccountView) -> Html<String> {
+    let lang = view.viewer.lang;
+    let title = TITLE.get(lang);
     let body = format!(
-        "<h1>{TITLE}</h1>{status}{password}{devices}",
-        status = status_paragraph(view.status),
-        password = password_section(view.alert),
-        devices = devices_section(view.devices),
+        "<h1>{title}</h1>{status}{password}{devices}",
+        status = status_paragraph(view.status, lang),
+        password = password_section(view.alert, lang),
+        devices = devices_section(view.devices, lang),
     );
-    (view.shell)(TITLE, ACCOUNT_PATH, view.viewer, &body)
+    (view.shell)(title, ACCOUNT_PATH, view.viewer, &body)
 }
 
-fn status_paragraph(status: Option<Done>) -> String {
+fn status_paragraph(status: Option<Done>, lang: Lang) -> String {
     match status {
-        Some(done) => format!(r#"<p role="status">{}</p>"#, done.message()),
+        Some(done) => format!(r#"<p role="status">{}</p>"#, done.message().get(lang)),
         None => String::new(),
     }
 }
 
-fn password_section(alert: Option<&str>) -> String {
+fn password_section(alert: Option<&str>, lang: Lang) -> String {
     let fields = [
         labeled_input(
-            "目前的密碼",
+            CURRENT_PASSWORD.get(lang),
             r#"type="password" name="current_password" autocomplete="current-password" required"#,
         ),
         labeled_input(
-            "新密碼",
+            NEW_PASSWORD.get(lang),
             r#"type="password" name="new_password" autocomplete="new-password" required minlength="8" aria-describedby="password-help""#,
         ),
-        r#"<p class="meta" id="password-help">至少 8 個字元，不能包含使用者名稱，也不能是常見密碼。</p>"#
-            .to_owned(),
+        format!(
+            r#"<p class="meta" id="password-help">{}</p>"#,
+            PASSWORD_HELP.get(lang)
+        ),
         labeled_input(
-            "確認新密碼",
+            CONFIRM_NEW_PASSWORD.get(lang),
             r#"type="password" name="new_password_confirmation" autocomplete="new-password" required minlength="8""#,
         ),
-        r#"<p class="meta">更改後，其他裝置會全部登出。</p>"#.to_owned(),
+        format!(
+            r#"<p class="meta">{}</p>"#,
+            CHANGING_SIGNS_OUT.get(lang)
+        ),
     ]
     .concat();
     format!(
-        r#"<section class="split"><h2>更改密碼</h2><div>{alert}<form method="post" action="/account/password">{fields}<button type="submit">更改密碼</button></form></div></section>"#,
+        r#"<section class="split"><h2>{change}</h2><div>{alert}<form method="post" action="/account/password">{fields}<button type="submit">{change}</button></form></div></section>"#,
+        change = CHANGE_PASSWORD.get(lang),
         alert = error_paragraph(alert),
     )
 }
 
-fn devices_section(devices: &[DeviceSession]) -> String {
-    let rows: String = devices.iter().map(device_row).collect();
+fn devices_section(devices: &[DeviceSession], lang: Lang) -> String {
+    let rows: String = devices
+        .iter()
+        .map(|device| device_row(device, lang))
+        .collect();
     format!(
-        r#"<section class="split"><h2>登入中的裝置</h2><div><ul class="list">{rows}</ul>{others}</div></section>"#,
-        others = others_control(devices),
+        r#"<section class="split"><h2>{heading}</h2><div><ul class="list">{rows}</ul>{others}</div></section>"#,
+        heading = SIGNED_IN_DEVICES.get(lang),
+        others = others_control(devices, lang),
     )
 }
 
-fn device_row(device: &DeviceSession) -> String {
-    let label = device_label(&device.device);
-    let current = if device.current {
-        r#"<span class="meta">這個裝置</span>"#
-    } else {
-        ""
-    };
+fn device_row(device: &DeviceSession, lang: Lang) -> String {
+    let label = device_label(&device.device, lang);
     format!(
-        r#"<li><strong>{label}</strong>{current}<div class="meta">登入於 {created}，最近使用 {last_seen}</div><div><form method="post" action="{action}"><button type="submit">登出<span class="visually-hidden">：{label}</span></button></form></div></li>"#,
-        created = time_element(device.created_at),
-        last_seen = time_element(device.last_seen_at),
+        r#"<li><strong>{label}</strong>{current}<div class="meta">{signed_in}</div><div><form method="post" action="{action}"><button type="submit">{sign_out}<span class="visually-hidden">{hidden}</span></button></form></div></li>"#,
+        current = current_marker(device, lang),
+        signed_in = signed_in_line(device, lang),
         action = escape(&logout_action(device)),
+        sign_out = SIGN_OUT.get(lang),
+        hidden = hidden_name(&label, lang),
     )
 }
 
-fn device_label(device: &str) -> String {
+fn current_marker(device: &DeviceSession, lang: Lang) -> String {
+    if !device.current {
+        return String::new();
+    }
+    format!(r#"<span class="meta">{}</span>"#, THIS_DEVICE.get(lang))
+}
+
+fn signed_in_line(device: &DeviceSession, lang: Lang) -> String {
+    let created = time_element(device.created_at);
+    let last_seen = time_element(device.last_seen_at);
+    match lang {
+        Lang::En => format!("Signed in {created}, last used {last_seen}"),
+        Lang::ZhHant => format!("登入於 {created}，最近使用 {last_seen}"),
+    }
+}
+
+fn hidden_name(label: &str, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!(": {label}"),
+        Lang::ZhHant => format!("：{label}"),
+    }
+}
+
+fn device_label(device: &str, lang: Lang) -> String {
     if device.is_empty() {
-        return UNKNOWN_DEVICE.to_owned();
+        return UNKNOWN_DEVICE.get(lang).to_owned();
     }
     escape(device)
 }
@@ -129,11 +212,14 @@ fn logout_action(device: &DeviceSession) -> String {
     format!("/account/sessions/{}/logout", device.public_id)
 }
 
-fn others_control(devices: &[DeviceSession]) -> &'static str {
+fn others_control(devices: &[DeviceSession], lang: Lang) -> String {
     if devices.iter().all(|device| device.current) {
-        return r#"<p class="meta">沒有其他登入中的裝置。</p>"#;
+        return format!(r#"<p class="meta">{}</p>"#, NO_OTHER_DEVICES.get(lang));
     }
-    r#"<form method="post" action="/account/sessions/logout-others"><button type="submit">登出其他所有裝置</button></form>"#
+    format!(
+        r#"<form method="post" action="/account/sessions/logout-others"><button type="submit">{}</button></form>"#,
+        SIGN_OUT_OTHERS.get(lang)
+    )
 }
 
 #[cfg(test)]
@@ -141,6 +227,7 @@ mod tests {
     use super::*;
     use crate::sessions::DeviceSession;
     use axum::response::Html;
+    use ui::Lang;
 
     const NOW: i64 = 1_766_200_000;
     const ERROR_TEXTS: [&str; 7] = [
@@ -157,12 +244,19 @@ mod tests {
     fn test_shell(title: &str, current: &str, viewer: Viewer, body: &str) -> Html<String> {
         let links = [("/account", "帳號")];
         let header = ui::header(&ui::Header {
+            lang: viewer.lang,
             app: "test-app",
             links: &links,
             current,
-            logout: crate::logout_form(viewer.can_log_out),
+            logout: crate::logout_form(viewer.can_log_out, viewer.lang),
         });
-        ui::page(title, &header, body, "")
+        ui::page(&ui::Page {
+            lang: viewer.lang,
+            title,
+            header: &header,
+            body,
+            footer: "",
+        })
     }
 
     fn device(public_id: &str, label: &str, created_at: i64, last_seen_at: i64) -> DeviceSession {
@@ -200,6 +294,7 @@ mod tests {
             viewer: Viewer {
                 can_log_out: true,
                 is_admin: false,
+                lang: Lang::ZhHant,
             },
             alert: None,
             status: None,
@@ -280,7 +375,7 @@ mod tests {
         assert!(html.contains("<h1>帳號</h1>"));
         assert!(html.contains(r#"<a href="/account" aria-current="page">帳號</a>"#));
         assert_eq!(html.matches("aria-current").count(), 1);
-        assert!(html.contains(crate::logout_form(true)));
+        assert!(html.contains(crate::logout_form(true, Lang::ZhHant)));
     }
 
     #[test]

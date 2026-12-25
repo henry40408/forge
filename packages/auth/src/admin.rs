@@ -21,6 +21,7 @@ use axum::routing::get;
 use axum::{Form, Router};
 use rusqlite::Connection;
 use std::net::SocketAddr;
+use ui::Text;
 
 pub(crate) struct Stop(Response);
 
@@ -95,7 +96,8 @@ impl AdminPost {
         if authz::can_act(&actor, self.admin.reauth) {
             return Ok(None);
         }
-        let viewer = authz::viewer_of(&actor, self.admin.viewer().can_log_out);
+        let can_log_out = self.admin.viewer().can_log_out;
+        let viewer = authz::viewer_of(&actor, can_log_out, self.admin.lang);
         Ok(Some(authz::not_admin_response(
             &self.auth,
             &self.parts,
@@ -260,7 +262,7 @@ fn new_user_response(post: &AdminPost, name: &str, alert: &str) -> Response {
     account_response(StatusCode::BAD_REQUEST, new_user_page(&view))
 }
 
-fn name_problem(auth: &Auth, name: &str) -> rusqlite::Result<Option<&'static str>> {
+fn name_problem(auth: &Auth, name: &str) -> rusqlite::Result<Option<Text>> {
     if name.is_empty() {
         return Ok(Some(NAME_REQUIRED));
     }
@@ -294,13 +296,18 @@ fn create_failed(post: &AdminPost, conn: &Connection, name: &str) -> rusqlite::R
     if let Some(forbidden) = post.lost_admin(conn)? {
         return Ok(forbidden);
     }
-    Ok(new_user_response(post, name, NAME_TAKEN))
+    Ok(new_user_response(
+        post,
+        name,
+        NAME_TAKEN.get(post.admin.lang),
+    ))
 }
 
 async fn create(post: AdminPost) -> Result<Response, Stop> {
     let name = field(&post.fields, "username").trim().to_owned();
     if let Some(problem) = name_problem(&post.auth, &name)? {
-        return Ok(new_user_response(&post, &name, problem));
+        let alert = problem.get(post.admin.lang);
+        return Ok(new_user_response(&post, &name, alert));
     }
     post.confirm_create(&name).await?;
     let (plain, temp) = issue_temp(&post.auth, &name).await?;
@@ -968,7 +975,7 @@ pub(crate) mod tests {
             let reply = post_as(&app, &cookie, USERS_PATH, &confirmed(fields)).await;
             assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{fields:?}");
             assert_account_response(&reply);
-            assert_alert(&reply, NAME_REQUIRED);
+            assert_alert(&reply, NAME_REQUIRED.zh);
             assert!(reply.body.contains("<h1>新增使用者</h1>"));
         }
         assert_eq!(app.user_count(), 1);
@@ -984,7 +991,7 @@ pub(crate) mod tests {
             let reply = create_as(&app, &cookie, name).await;
             assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{name}");
             assert_account_response(&reply);
-            assert_alert(&reply, NAME_TAKEN);
+            assert_alert(&reply, NAME_TAKEN.zh);
             assert!(reply.body.contains(&format!(r#"value="{name}""#)), "{name}");
         }
         assert_eq!(app.user_count(), 2);
@@ -999,7 +1006,7 @@ pub(crate) mod tests {
         let wrong = post_as(&app, &cookie, uri, &mistaken("username=bob")).await;
         assert_eq!(wrong.status, StatusCode::BAD_REQUEST);
         assert_account_response(&wrong);
-        assert_alert(&wrong, WRONG_ADMIN_PASSWORD);
+        assert_alert(&wrong, WRONG_ADMIN_PASSWORD.zh);
         assert!(wrong.body.contains(r#"value="bob""#));
         assert!(!wrong.body.contains(WRONG_PASSWORD));
         assert_eq!(app.user_count(), 1);
@@ -1044,7 +1051,7 @@ pub(crate) mod tests {
         let cookie = app.session_cookie_for("alice");
         let reply = post_as(&app, &cookie, USERS_PATH, "username=bob").await;
         assert_eq!(reply.status, StatusCode::BAD_REQUEST);
-        assert_alert(&reply, WRONG_ADMIN_PASSWORD);
+        assert_alert(&reply, WRONG_ADMIN_PASSWORD.zh);
         assert_eq!(app.user_count(), 1);
     }
 
@@ -1057,7 +1064,7 @@ pub(crate) mod tests {
         let reply =
             changed_during_reauth(&app, request, &body, || app.add_passwordless_user("Bob")).await;
         assert_eq!(reply.status, StatusCode::BAD_REQUEST);
-        assert_alert(&reply, NAME_TAKEN);
+        assert_alert(&reply, NAME_TAKEN.zh);
         assert!(reply.body.contains(r#"value="bob""#));
         assert_eq!(app.user_count(), 2);
         assert_audit(&app, &[]);
@@ -1249,7 +1256,7 @@ pub(crate) mod tests {
         assert_eq!(wrong.status, StatusCode::BAD_REQUEST);
         assert_account_response(&wrong);
         assert!(wrong.body.contains("<h1>bob</h1>"));
-        assert_section_alert(&wrong, "重設密碼", WRONG_ADMIN_PASSWORD);
+        assert_section_alert(&wrong, "重設密碼", WRONG_ADMIN_PASSWORD.zh);
         assert!(!wrong.body.contains(WRONG_PASSWORD));
         let failed = audit_line(
             r#"admin_reauth_failed admin="alice" action=reset user="bob""#,

@@ -2,12 +2,25 @@ use crate::html::{self, feed_display_name, site_icon};
 use crate::store::articles::ArticleSummary;
 use auth::Viewer;
 use axum::response::Html;
-use ui::{escape, icon_label, time_element};
+use ui::{Lang, Text, escape, icon_label, time_element};
 use url::Url;
 
-const EMPTY_TITLE: &str = "（無標題）";
-pub const NO_ARTICLES: &str = "<p>還沒有文章。</p>";
-pub const READ_MARKER: &str = r#"<span class="visually-hidden">（已讀）</span>"#;
+const EMPTY_TITLE: Text = Text {
+    en: "(untitled)",
+    zh: "（無標題）",
+};
+const NO_ARTICLES: Text = Text {
+    en: "No articles yet.",
+    zh: "還沒有文章。",
+};
+const READ: Text = Text {
+    en: " (read)",
+    zh: "（已讀）",
+};
+const READ_ORIGINAL: Text = Text {
+    en: "Read the original",
+    zh: "閱讀原文",
+};
 
 pub struct Row {
     pub summary: ArticleSummary,
@@ -28,27 +41,35 @@ pub struct Detail {
 }
 
 pub fn article_page(viewer: Viewer, detail: &Detail) -> Html<String> {
-    let title = display_title(&detail.row.summary.title);
+    let title = display_title(&detail.row.summary.title, viewer.lang);
     let body = format!(
         r#"<article data-remember-position><h1>{}</h1><p class="meta">{}</p>{}{}</article>"#,
         escape(title),
         article_meta(&detail.row),
         detail.body,
-        original_link(detail.original_url.as_ref()),
+        original_link(detail.original_url.as_ref(), viewer.lang),
     );
     html::page(title, "", viewer, &body)
 }
 
-pub fn article_item(item: &ItemView) -> String {
+pub fn no_articles(lang: Lang) -> String {
+    format!("<p>{}</p>", NO_ARTICLES.get(lang))
+}
+
+pub fn read_marker(lang: Lang) -> String {
+    format!(r#"<span class="visually-hidden">{}</span>"#, READ.get(lang))
+}
+
+pub fn article_item(item: &ItemView, lang: Lang) -> String {
     let (class, marker) = if item.is_read {
-        (r#" class="muted""#, READ_MARKER)
+        (r#" class="muted""#, read_marker(lang))
     } else {
-        ("", "")
+        ("", String::new())
     };
     format!(
         r#"<li{class}><a href="/articles/{}">{}{marker}</a> <span class="meta">{}</span></li>"#,
         item.id,
-        escape(display_title(item.title)),
+        escape(display_title(item.title, lang)),
         time_element(item.published_at),
     )
 }
@@ -70,19 +91,20 @@ fn feed_name(row: &Row) -> String {
     feed_display_name(&row.summary.feed_title, &row.summary.feed_url)
 }
 
-fn original_link(url: Option<&Url>) -> String {
+fn original_link(url: Option<&Url>, lang: Lang) -> String {
     url.map(|url| {
         format!(
-            r#"<p><a href="{}" target="_blank" rel="noopener noreferrer">閱讀原文</a></p>"#,
-            escape(url.as_str())
+            r#"<p><a href="{}" target="_blank" rel="noopener noreferrer">{}</a></p>"#,
+            escape(url.as_str()),
+            READ_ORIGINAL.get(lang)
         )
     })
     .unwrap_or_default()
 }
 
-pub fn display_title(title: &str) -> &str {
+pub fn display_title(title: &str, lang: Lang) -> &str {
     if title.trim().is_empty() {
-        return EMPTY_TITLE;
+        return EMPTY_TITLE.get(lang);
     }
     title
 }
@@ -90,10 +112,12 @@ pub fn display_title(title: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ui::Lang;
 
     const SIGNED_IN: Viewer = Viewer {
         can_log_out: true,
         is_admin: false,
+        lang: Lang::ZhHant,
     };
     use crate::sanitize::sanitize_article;
 
@@ -123,12 +147,15 @@ mod tests {
     }
 
     fn item(title: &str, is_read: bool) -> String {
-        article_item(&ItemView {
-            id: 7,
-            title,
-            published_at: 1_700_000_000,
-            is_read,
-        })
+        article_item(
+            &ItemView {
+                id: 7,
+                title,
+                published_at: 1_700_000_000,
+                is_read,
+            },
+            Lang::ZhHant,
+        )
     }
 
     #[test]
@@ -155,7 +182,7 @@ mod tests {
     #[test]
     fn item_title_is_escaped_and_blank_title_gets_placeholder() {
         assert!(item("<b>x</b>", false).contains("&lt;b&gt;x&lt;/b&gt;"));
-        assert!(item("  ", false).contains(EMPTY_TITLE));
+        assert!(item("  ", false).contains(EMPTY_TITLE.zh));
     }
 
     #[test]
@@ -202,7 +229,7 @@ mod tests {
         let base = Url::parse("https://example.com/post").unwrap();
         let detail = Detail {
             row: row("a"),
-            body: sanitize_article(FOOTNOTED_BODY, Some(&base), 7),
+            body: sanitize_article(FOOTNOTED_BODY, Some(&base), 7, Lang::ZhHant),
             original_url: Some(base),
         };
         let html = render(&detail);
@@ -226,6 +253,7 @@ mod tests {
                 "<article data-remember-position><p>b</p></article>",
                 None,
                 7,
+                Lang::ZhHant,
             ),
             original_url: None,
         };
@@ -238,7 +266,7 @@ mod tests {
     fn article_with_a_rich_sanitized_body_satisfies_the_contract() {
         let detail = Detail {
             row: row("a"),
-            body: sanitize_article(RICH_BODY, None, 7),
+            body: sanitize_article(RICH_BODY, None, 7, Lang::ZhHant),
             original_url: None,
         };
         let html = render(&detail);

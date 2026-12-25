@@ -4,13 +4,16 @@ use ammonia::{Builder, UrlRelative};
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ops::Range;
-use ui::escape;
+use ui::{Lang, Text, escape};
 use url::Url;
 
 const LINK_REL: &str = "noopener noreferrer nofollow";
 const IMG_OPEN: &str = "<img";
 const FOCUSABLE_SCROLL_TAGS: [&str; 2] = ["pre", "table"];
-const NO_ALT_PLACEHOLDER: &str = "〔圖片無法顯示〕";
+const NO_ALT_PLACEHOLDER: Text = Text {
+    en: "[Image unavailable]",
+    zh: "〔圖片無法顯示〕",
+};
 const SPOKEN_LABEL_CLASS: &str = "visually-hidden";
 const ATTRIBUTE_ENTITIES: [(&str, &str); 5] = [
     ("&amp;", "&"),
@@ -77,10 +80,10 @@ impl ImgAttributes {
     }
 }
 
-pub fn sanitize_article(html: &str, base: Option<&Url>, article_id: i64) -> String {
+pub fn sanitize_article(html: &str, base: Option<&Url>, article_id: i64, lang: Lang) -> String {
     let cleaned = clean(html, base);
-    let rewritten = rewrite_images(&cleaned, article_id);
-    let footnoted = attach_popovers_to_clean(&rewritten, base, article_id);
+    let rewritten = rewrite_images(&cleaned, article_id, lang);
+    let footnoted = attach_popovers_to_clean(&rewritten, base, article_id, lang);
     restrict_to_proxy(&footnoted, article_id)
 }
 
@@ -144,7 +147,7 @@ fn ends_in_number(value: &str, prefix: &str) -> bool {
         .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn rewrite_images(cleaned: &str, article_id: i64) -> String {
+fn rewrite_images(cleaned: &str, article_id: i64, lang: Lang) -> String {
     let mut output = String::with_capacity(cleaned.len());
     let mut copied = 0;
     let mut proxied_count = 0;
@@ -155,7 +158,7 @@ fn rewrite_images(cleaned: &str, article_id: i64) -> String {
             output.push_str(&proxied_img(article_id, proxied_count, &image.alt));
             proxied_count += 1;
         } else {
-            output.push_str(&placeholder(&image.alt));
+            output.push_str(&placeholder(&image.alt, lang));
         }
     }
     output.push_str(&cleaned[copied..]);
@@ -169,12 +172,15 @@ fn proxied_img(article_id: i64, number: usize, alt: &str) -> String {
     )
 }
 
-fn placeholder(alt: &str) -> String {
+fn placeholder(alt: &str, lang: Lang) -> String {
     let alt = alt.trim();
     if alt.is_empty() {
-        return NO_ALT_PLACEHOLDER.to_owned();
+        return NO_ALT_PLACEHOLDER.get(lang).to_owned();
     }
-    format!("〔圖片：{}〕", escape(alt))
+    match lang {
+        Lang::En => format!("[Image: {}]", escape(alt)),
+        Lang::ZhHant => format!("〔圖片：{}〕", escape(alt)),
+    }
 }
 
 fn scan_all(cleaned: &str) -> Vec<ScannedImage> {
@@ -248,6 +254,7 @@ fn decode_entity(text: &str) -> (&'static str, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ui::Lang;
 
     const ARTICLE_ID: i64 = 7;
     const LINK_ATTRIBUTES: &str = r#"target="_blank" rel="noopener noreferrer nofollow""#;
@@ -257,7 +264,7 @@ mod tests {
     }
 
     fn article(html: &str) -> String {
-        sanitize_article(html, Some(&base()), ARTICLE_ID)
+        sanitize_article(html, Some(&base()), ARTICLE_ID, Lang::ZhHant)
     }
 
     fn img_tags(html: &str) -> Vec<&str> {
@@ -351,7 +358,7 @@ mod tests {
         let input = r#"<pre><img src="https://a.example/a.png"></pre><table><tr><td><img src="https://b.example/b.png"></td></tr></table>"#;
         let sources = scan_images(&clean(input, None));
         assert_eq!(sources.len(), 2);
-        let html = sanitize_article(input, None, ARTICLE_ID);
+        let html = sanitize_article(input, None, ARTICLE_ID, Lang::ZhHant);
         assert!(html.contains("/images/7/0"));
         assert!(html.contains("/images/7/1"));
         assert_only_proxy_images(&html);
@@ -391,6 +398,7 @@ mod tests {
             r#"<a href="/post/1">a</a><a href="https://example.com/">b</a>"#,
             None,
             ARTICLE_ID,
+            Lang::ZhHant,
         );
         assert_eq!(
             html,
@@ -442,7 +450,7 @@ mod tests {
             sources,
             ["https://a.example/a.png", "https://b.example/b.png"]
         );
-        let html = sanitize_article(input, None, 3);
+        let html = sanitize_article(input, None, 3, Lang::ZhHant);
         assert!(html.contains("/images/3/0"));
         assert!(html.contains("/images/3/1"));
         assert!(!html.contains("/images/3/2"));
@@ -465,7 +473,7 @@ mod tests {
     fn scan_and_rewrite_agree_on_numbering() {
         let input = r#"<img src="mailto:a@example.com"><img src="https://a.example/a.png"><img src="data:image/png;base64,AAAA"><img src="https://b.example/b.png"><img>"#;
         let proxied = scan_images(&clean(input, None)).len();
-        let html = sanitize_article(input, None, ARTICLE_ID);
+        let html = sanitize_article(input, None, ARTICLE_ID, Lang::ZhHant);
         assert_eq!(img_tags(&html).len(), proxied);
         assert_eq!(html.matches("〔圖片無法顯示〕").count(), 3);
         assert_only_proxy_images(&html);
@@ -514,7 +522,12 @@ mod tests {
 
     #[test]
     fn relative_image_without_base_becomes_placeholder() {
-        let html = sanitize_article(r#"<img src="/a.png" alt="a">"#, None, ARTICLE_ID);
+        let html = sanitize_article(
+            r#"<img src="/a.png" alt="a">"#,
+            None,
+            ARTICLE_ID,
+            Lang::ZhHant,
+        );
         assert_eq!(html, "〔圖片：a〕");
     }
 
@@ -592,7 +605,10 @@ mod tests {
             r#"<picture><source srcset="https://g.example/g.png"><img src="https://h.example/h.png"></picture>"#,
             r#"<a href="https://i.example/"><img src="https://i.example/i.png"></a>"#,
         );
-        for html in [article(input), sanitize_article(input, None, ARTICLE_ID)] {
+        for html in [
+            article(input),
+            sanitize_article(input, None, ARTICLE_ID, Lang::ZhHant),
+        ] {
             assert_only_proxy_images(&html);
             assert!(!html.contains("srcset"));
         }
@@ -785,7 +801,7 @@ mod tests {
             text.replace(&format!(r#" id="{id}""#), "")
         });
         assert!(cleaned.contains(r#" id="item""#) && !expected.contains(" id="));
-        let output = attach_popovers_to_clean(&cleaned, Some(&base), ARTICLE_ID);
+        let output = attach_popovers_to_clean(&cleaned, Some(&base), ARTICLE_ID, Lang::ZhHant);
         assert_eq!(output, expected);
     }
 }

@@ -2,7 +2,7 @@ use crate::feed::decode::to_utf8;
 use crate::url_input::absolute_http_url;
 use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::{Reader, Writer, XmlVersion};
-use std::fmt;
+use ui::{Lang, Text};
 use url::Url;
 
 const MAX_BYTES: usize = 1024 * 1024;
@@ -23,19 +23,29 @@ pub enum OpmlError {
     Invalid,
 }
 
-impl fmt::Display for OpmlError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let message = match self {
-            Self::TooLarge => "檔案超過 1 MB",
-            Self::TooManyItems => "超過 1000 個項目",
-            Self::Doctype => "OPML 不得包含 DTD",
-            Self::Invalid => "不是有效的 OPML 檔",
+impl OpmlError {
+    pub fn message(&self, lang: Lang) -> &'static str {
+        let text = match self {
+            Self::TooLarge => Text {
+                en: "The file is larger than 1 MB",
+                zh: "檔案超過 1 MB",
+            },
+            Self::TooManyItems => Text {
+                en: "More than 1000 entries",
+                zh: "超過 1000 個項目",
+            },
+            Self::Doctype => Text {
+                en: "OPML must not contain a DTD",
+                zh: "OPML 不得包含 DTD",
+            },
+            Self::Invalid => Text {
+                en: "Not a valid OPML file",
+                zh: "不是有效的 OPML 檔",
+            },
         };
-        formatter.write_str(message)
+        text.get(lang)
     }
 }
-
-impl std::error::Error for OpmlError {}
 
 impl From<quick_xml::errors::Error> for OpmlError {
     fn from(_: quick_xml::errors::Error) -> Self {

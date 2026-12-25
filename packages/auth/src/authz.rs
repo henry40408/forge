@@ -11,10 +11,12 @@ use axum::http::StatusCode;
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 use std::net::SocketAddr;
+use ui::Lang;
 
 pub struct RequireAdmin {
     pub user: User,
     pub reauth: Reauth,
+    pub lang: Lang,
 }
 
 impl RequireAdmin {
@@ -22,6 +24,7 @@ impl RequireAdmin {
         Viewer {
             can_log_out: self.reauth == Reauth::Password,
             is_admin: true,
+            lang: self.lang,
         }
     }
 }
@@ -41,12 +44,19 @@ impl FromRequestParts<Auth> for RequireAdmin {
         if identity.needs_password_change() {
             return Err(password_change_redirect(state, parts, peer));
         }
+        let lang = Lang::from_headers(&parts.headers);
         if !identity.user().is_admin {
-            return Err(not_admin_response(state, parts, peer, identity.viewer()));
+            return Err(not_admin_response(
+                state,
+                parts,
+                peer,
+                identity.viewer(lang),
+            ));
         }
         Ok(Self {
             reauth: reauth_of(&identity),
             user: identity.user().clone(),
+            lang,
         })
     }
 }
@@ -205,10 +215,11 @@ pub(crate) fn can_act(user: &User, reauth: Reauth) -> bool {
     is_admin(user) && (reauth == Reauth::Proxy || !user.must_change_password)
 }
 
-pub(crate) fn viewer_of(user: &User, can_log_out: bool) -> Viewer {
+pub(crate) fn viewer_of(user: &User, can_log_out: bool, lang: Lang) -> Viewer {
     Viewer {
         can_log_out,
         is_admin: is_admin(user),
+        lang,
     }
 }
 
@@ -538,11 +549,13 @@ mod tests {
         for can_log_out in [true, false] {
             assert!(can_manage_users(Viewer {
                 can_log_out,
-                is_admin: true
+                is_admin: true,
+                lang: Lang::ZhHant,
             }));
             assert!(!can_manage_users(Viewer {
                 can_log_out,
-                is_admin: false
+                is_admin: false,
+                lang: Lang::ZhHant,
             }));
         }
     }
@@ -665,6 +678,7 @@ mod extractor_tests {
                 disabled_at: None,
             },
             reauth,
+            lang: Lang::ZhHant,
         }
     }
 
@@ -676,14 +690,16 @@ mod extractor_tests {
             password,
             Viewer {
                 can_log_out: true,
-                is_admin: true
+                is_admin: true,
+                lang: Lang::ZhHant,
             }
         );
         assert_eq!(
             proxy,
             Viewer {
                 can_log_out: false,
-                is_admin: true
+                is_admin: true,
+                lang: Lang::ZhHant,
             }
         );
     }

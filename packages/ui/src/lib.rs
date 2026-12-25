@@ -2,6 +2,7 @@ mod assets;
 mod components;
 #[cfg(feature = "contract")]
 mod contract;
+mod lang;
 mod shell;
 
 pub use assets::{
@@ -9,8 +10,9 @@ pub use assets::{
 };
 pub use components::{fallback_icon, image_icon, relative_time_element, time_element};
 #[cfg(feature = "contract")]
-pub use contract::assert_contract;
-pub use shell::{Header, bare_page, escape, footer, header, icon_label, page};
+pub use contract::{assert_contract, assert_no_chinese};
+pub use lang::{Lang, Text};
+pub use shell::{Header, Page, bare_page, escape, footer, header, icon_label, page};
 
 pub const PAGE_CSP: &str = "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 

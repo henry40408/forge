@@ -1,4 +1,5 @@
 use rusqlite::types::{Assign, FromSql, FromSqlError, FromSqlResult, ToSql, ValueRef};
+use ui::Text;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Level {
@@ -32,13 +33,28 @@ impl Level {
         }
     }
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> Text {
         match self {
-            Level::Auto => "自動",
-            Level::Now => "立即",
-            Level::Normal => "正常",
-            Level::Less => "較少",
-            Level::Saved => "只收藏",
+            Level::Auto => Text {
+                en: "Auto",
+                zh: "自動",
+            },
+            Level::Now => Text {
+                en: "Always",
+                zh: "立即",
+            },
+            Level::Normal => Text {
+                en: "Normal",
+                zh: "正常",
+            },
+            Level::Less => Text {
+                en: "Less",
+                zh: "較少",
+            },
+            Level::Saved => Text {
+                en: "Archive",
+                zh: "只收藏",
+            },
         }
     }
 }
@@ -103,7 +119,7 @@ mod tests {
     fn levels_come_in_page_order_with_their_labels() {
         let shown: Vec<(&str, &str)> = Level::ALL
             .iter()
-            .map(|level| (level.as_str(), level.label()))
+            .map(|level| (level.as_str(), level.label().zh))
             .collect();
         assert_eq!(
             shown,
