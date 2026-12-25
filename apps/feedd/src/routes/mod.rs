@@ -2,6 +2,10 @@ mod articles;
 mod favicons;
 mod images;
 mod search;
+#[cfg(test)]
+mod search_marking_tests;
+#[cfg(test)]
+mod search_tests;
 mod sites;
 pub(crate) mod subscriptions;
 
