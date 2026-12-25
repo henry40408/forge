@@ -808,7 +808,7 @@ article figure {
   margin: 0 0 var(--space-4);
 }
 
-article > :is(form, [role="alert"]) {
+article > :is(form, [role="alert"], .meta:not(h1 + .meta):has(+ form)) {
   margin-top: var(--space-5);
 }
 

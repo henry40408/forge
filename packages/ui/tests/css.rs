@@ -1203,7 +1203,7 @@ fn open_menu_starts_below_the_bar_and_the_one_row_header() {
 #[test]
 fn a_form_or_alert_in_an_article_keeps_a_gap_above() {
     assert!(styles(
-        "article > :is(form, [role=\"alert\"])",
+        "article > :is(form, [role=\"alert\"], .meta:not(h1 + .meta):has(+ form))",
         "margin-top",
         "var(--space-5)"
     ));

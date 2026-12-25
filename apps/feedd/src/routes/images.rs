@@ -103,7 +103,7 @@ fn image_source(
         .map_err(|_| Failure::Internal)?
         .ok_or(Failure::NotFound)?;
     let base = article_url(&article);
-    let content = shown_content(state, request, article)?;
+    let content = requested_content(state, request, article)?;
     let source = nth_image(&content, base.as_ref(), request.number).ok_or(Failure::NotFound)?;
     Ok((source, base.as_ref().map(origin_referer)))
 }
@@ -113,7 +113,7 @@ fn find_article(state: &AppState, request: &ImageRequest) -> rusqlite::Result<Op
     articles::find_for_user(&conn, request.user_id, request.article_id)
 }
 
-fn shown_content(
+fn requested_content(
     state: &AppState,
     request: &ImageRequest,
     article: Article,
