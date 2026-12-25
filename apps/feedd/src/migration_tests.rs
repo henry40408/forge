@@ -6,6 +6,7 @@ use rusqlite::types::Value;
 
 const BEFORE_SEARCH: usize = 10;
 const BEFORE_FULL_TEXT: usize = 11;
+const BEFORE_HOME_INDEX: usize = 12;
 
 const SETUP: &[&str] = &[
     "INSERT INTO users (id, username) VALUES (1, 'alice')",
@@ -45,7 +46,7 @@ fn version_eleven() -> Connection {
 
 fn upgraded() -> Connection {
     let mut conn = version_eleven();
-    db_migrate::migrate(&mut conn, MIGRATIONS).unwrap();
+    db_migrate::migrate(&mut conn, &MIGRATIONS[..BEFORE_HOME_INDEX]).unwrap();
     conn
 }
 
@@ -251,5 +252,16 @@ fn full_texts_are_deleted_with_their_article_feed_or_user() {
             0,
             "{delete}"
         );
+    }
+}
+
+#[test]
+fn the_home_index_migration_takes_version_twelve_to_thirteen_and_keeps_every_row() {
+    let before = upgraded();
+    let mut after = upgraded();
+    db_migrate::migrate(&mut after, MIGRATIONS).unwrap();
+    assert_eq!(version(&after), 13);
+    for table in KEPT_TABLES {
+        assert_eq!(rows(&after, table), rows(&before, table), "{table}");
     }
 }
