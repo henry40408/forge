@@ -15,6 +15,7 @@
 - Black, white, and grays plus Swiss flag red `#da291c`
 - Red marks only the top bar, alerts, errors, and focus
 - A card has a rule on top and no box; its title and text are cut after a few lines; only the title and source are links
+- A muted card has a regular-weight title
 - `.picks` is a list with a checkbox before each row; `.bar` above it holds the actions and stays visible while scrolling
 - `<mark>` shows matched text in bold, without a background
 - No shadows, gradients, rounded corners, or decorative images
