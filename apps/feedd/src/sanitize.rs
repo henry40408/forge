@@ -23,22 +23,32 @@ const ATTRIBUTE_ENTITIES: [(&str, &str); 5] = [
     ("&nbsp;", "\u{a0}"),
 ];
 
+pub struct ArticleHtml<'a> {
+    pub html: &'a str,
+    pub base: Option<&'a Url>,
+    pub article_id: i64,
+    pub full_text_at: Option<i64>,
+    pub lang: Lang,
+}
+
 struct ProxyScope {
     image_prefix: String,
+    image_suffix: String,
     note_prefix: String,
 }
 
 impl ProxyScope {
-    fn new(article_id: i64) -> Self {
+    fn new(article_id: i64, full_text_at: Option<i64>) -> Self {
         ProxyScope {
             image_prefix: format!("/images/{article_id}/"),
+            image_suffix: full_text_at.map_or_else(String::new, |at| format!("?full={at}")),
             note_prefix: format!("note-{article_id}-"),
         }
     }
 
     fn allows(&self, element: &str, attribute: &str, value: &str) -> bool {
         match (element, attribute) {
-            ("img", "src") => ends_in_number(value, &self.image_prefix),
+            ("img", "src") => self.is_image_src(value),
             ("img", "loading") => value == "lazy",
             ("button", "type") => value == "button",
             ("button", "popovertarget") | ("div", "id") => ends_in_number(value, &self.note_prefix),
@@ -47,6 +57,16 @@ impl ProxyScope {
             (_, "href") => Url::parse(value).is_ok(),
             _ => true,
         }
+    }
+
+    fn image_src(&self, number: usize) -> String {
+        format!("{}{number}{}", self.image_prefix, self.image_suffix)
+    }
+
+    fn is_image_src(&self, value: &str) -> bool {
+        value
+            .strip_suffix(&self.image_suffix)
+            .is_some_and(|path| ends_in_number(path, &self.image_prefix))
     }
 }
 
@@ -80,11 +100,13 @@ impl ImgAttributes {
     }
 }
 
-pub fn sanitize_article(html: &str, base: Option<&Url>, article_id: i64, lang: Lang) -> String {
-    let cleaned = clean(html, base);
-    let rewritten = rewrite_images(&cleaned, article_id, lang);
-    let footnoted = attach_popovers_to_clean(&rewritten, base, article_id, lang);
-    restrict_to_proxy(&footnoted, article_id)
+pub fn sanitize_article(article: &ArticleHtml) -> String {
+    let scope = ProxyScope::new(article.article_id, article.full_text_at);
+    let cleaned = clean(article.html, article.base);
+    let rewritten = rewrite_images(&cleaned, &scope, article.lang);
+    let footnoted =
+        attach_popovers_to_clean(&rewritten, article.base, article.article_id, article.lang);
+    restrict_to_proxy(&footnoted, scope)
 }
 
 pub fn clean(html: &str, base: Option<&Url>) -> String {
@@ -122,8 +144,7 @@ fn relative_resolver(
     move |raw| absolute_http_url(raw, base.as_ref()).map(|url| Cow::Owned(String::from(url)))
 }
 
-fn restrict_to_proxy(html: &str, article_id: i64) -> String {
-    let scope = ProxyScope::new(article_id);
+fn restrict_to_proxy(html: &str, scope: ProxyScope) -> String {
     let mut builder = base_builder();
     builder
         .url_relative(UrlRelative::PassThrough)
@@ -147,7 +168,7 @@ fn ends_in_number(value: &str, prefix: &str) -> bool {
         .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn rewrite_images(cleaned: &str, article_id: i64, lang: Lang) -> String {
+fn rewrite_images(cleaned: &str, scope: &ProxyScope, lang: Lang) -> String {
     let mut output = String::with_capacity(cleaned.len());
     let mut copied = 0;
     let mut proxied_count = 0;
@@ -155,7 +176,7 @@ fn rewrite_images(cleaned: &str, article_id: i64, lang: Lang) -> String {
         output.push_str(&cleaned[copied..image.range.start]);
         copied = image.range.end;
         if image.src.is_some() {
-            output.push_str(&proxied_img(article_id, proxied_count, &image.alt));
+            output.push_str(&proxied_img(&scope.image_src(proxied_count), &image.alt));
             proxied_count += 1;
         } else {
             output.push_str(&placeholder(&image.alt, lang));
@@ -165,11 +186,8 @@ fn rewrite_images(cleaned: &str, article_id: i64, lang: Lang) -> String {
     output
 }
 
-fn proxied_img(article_id: i64, number: usize, alt: &str) -> String {
-    format!(
-        r#"<img src="/images/{article_id}/{number}" alt="{}" loading="lazy">"#,
-        escape(alt)
-    )
+fn proxied_img(src: &str, alt: &str) -> String {
+    format!(r#"<img src="{src}" alt="{}" loading="lazy">"#, escape(alt))
 }
 
 fn placeholder(alt: &str, lang: Lang) -> String {
@@ -259,12 +277,22 @@ mod tests {
     const ARTICLE_ID: i64 = 7;
     const LINK_ATTRIBUTES: &str = r#"target="_blank" rel="noopener noreferrer nofollow""#;
 
+    fn sanitized(html: &str, base: Option<&Url>, article_id: i64, lang: Lang) -> String {
+        sanitize_article(&ArticleHtml {
+            html,
+            base,
+            article_id,
+            full_text_at: None,
+            lang,
+        })
+    }
+
     fn base() -> Url {
         Url::parse("https://example.com/feed/").unwrap()
     }
 
     fn article(html: &str) -> String {
-        sanitize_article(html, Some(&base()), ARTICLE_ID, Lang::ZhHant)
+        sanitized(html, Some(&base()), ARTICLE_ID, Lang::ZhHant)
     }
 
     fn img_tags(html: &str) -> Vec<&str> {
@@ -358,7 +386,7 @@ mod tests {
         let input = r#"<pre><img src="https://a.example/a.png"></pre><table><tr><td><img src="https://b.example/b.png"></td></tr></table>"#;
         let sources = scan_images(&clean(input, None));
         assert_eq!(sources.len(), 2);
-        let html = sanitize_article(input, None, ARTICLE_ID, Lang::ZhHant);
+        let html = sanitized(input, None, ARTICLE_ID, Lang::ZhHant);
         assert!(html.contains("/images/7/0"));
         assert!(html.contains("/images/7/1"));
         assert_only_proxy_images(&html);
@@ -394,7 +422,7 @@ mod tests {
 
     #[test]
     fn relative_links_are_removed_without_base() {
-        let html = sanitize_article(
+        let html = sanitized(
             r#"<a href="/post/1">a</a><a href="https://example.com/">b</a>"#,
             None,
             ARTICLE_ID,
@@ -450,7 +478,7 @@ mod tests {
             sources,
             ["https://a.example/a.png", "https://b.example/b.png"]
         );
-        let html = sanitize_article(input, None, 3, Lang::ZhHant);
+        let html = sanitized(input, None, 3, Lang::ZhHant);
         assert!(html.contains("/images/3/0"));
         assert!(html.contains("/images/3/1"));
         assert!(!html.contains("/images/3/2"));
@@ -473,7 +501,7 @@ mod tests {
     fn scan_and_rewrite_agree_on_numbering() {
         let input = r#"<img src="mailto:a@example.com"><img src="https://a.example/a.png"><img src="data:image/png;base64,AAAA"><img src="https://b.example/b.png"><img>"#;
         let proxied = scan_images(&clean(input, None)).len();
-        let html = sanitize_article(input, None, ARTICLE_ID, Lang::ZhHant);
+        let html = sanitized(input, None, ARTICLE_ID, Lang::ZhHant);
         assert_eq!(img_tags(&html).len(), proxied);
         assert_eq!(html.matches("〔圖片無法顯示〕").count(), 3);
         assert_only_proxy_images(&html);
@@ -522,7 +550,7 @@ mod tests {
 
     #[test]
     fn relative_image_without_base_becomes_placeholder() {
-        let html = sanitize_article(
+        let html = sanitized(
             r#"<img src="/a.png" alt="a">"#,
             None,
             ARTICLE_ID,
@@ -607,7 +635,7 @@ mod tests {
         );
         for html in [
             article(input),
-            sanitize_article(input, None, ARTICLE_ID, Lang::ZhHant),
+            sanitized(input, None, ARTICLE_ID, Lang::ZhHant),
         ] {
             assert_only_proxy_images(&html);
             assert!(!html.contains("srcset"));
@@ -643,7 +671,7 @@ mod tests {
                 r#"<a href="relative/path">f</a>"#,
                 r#"<a href="https://example.com/">g</a>"#,
             ),
-            ARTICLE_ID,
+            ProxyScope::new(ARTICLE_ID, None),
         );
         assert_eq!(
             html,
@@ -722,13 +750,16 @@ mod tests {
 
     #[test]
     fn a_generated_pair_survives_for_its_own_article_id() {
-        assert_eq!(restrict_to_proxy(&note_pair(7), 7), note_pair(7));
+        assert_eq!(
+            restrict_to_proxy(&note_pair(7), ProxyScope::new(7, None)),
+            note_pair(7)
+        );
     }
 
     #[test]
     fn a_generated_pair_of_another_article_loses_its_attributes() {
         assert_eq!(
-            restrict_to_proxy(&note_pair(8), 7),
+            restrict_to_proxy(&note_pair(8), ProxyScope::new(7, None)),
             r#"<button type="button">x</button><div popover="">y</div>"#
         );
     }
@@ -760,7 +791,11 @@ mod tests {
             ),
         ];
         for (input, expected) in cases {
-            assert_eq!(restrict_to_proxy(input, ARTICLE_ID), expected, "{input}");
+            assert_eq!(
+                restrict_to_proxy(input, ProxyScope::new(ARTICLE_ID, None)),
+                expected,
+                "{input}"
+            );
         }
     }
 

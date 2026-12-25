@@ -6,6 +6,7 @@ mod excerpt;
 mod favicon;
 mod feed;
 mod footnotes;
+mod full_text;
 mod html;
 mod html_links;
 mod image_type;
@@ -56,6 +57,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0006_five_levels.sql"),
     include_str!("../migrations/0007_feed_times.sql"),
     include_str!("../migrations/0008_search.sql"),
+    include_str!("../migrations/0009_full_texts.sql"),
 ];
 
 #[tokio::main]

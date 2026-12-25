@@ -12,6 +12,7 @@ quick-xml = { workspace = true }
 ammonia = { workspace = true }
 html5ever = { workspace = true }
 encoding_rs = { workspace = true }
+dom_smoothie = { workspace = true }
 url = { workspace = true }
 rusqlite = { workspace = true }
 auth = { workspace = true }

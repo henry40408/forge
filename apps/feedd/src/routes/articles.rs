@@ -1,23 +1,27 @@
-use crate::pages::articles::{self as pages, Detail, Row};
+use super::images::article_url;
+use crate::full_text::FullTextError;
+use crate::pages::articles::{self as pages, Detail, FullTextState, Row};
 use crate::pages::home::{HomeView, home_page};
 use crate::rotation;
-use crate::sanitize::sanitize_article;
+use crate::sanitize::{ArticleHtml, sanitize_article};
 use crate::state::{AppState, lock_db, now};
 use crate::store::articles::{self, Article};
+use crate::store::full_texts::{self, FullText};
 use crate::store::{favicons, home, read_marks, sites};
-use crate::url_input::absolute_http_url;
 use auth::CurrentUser;
 use axum::Router;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::header::{CACHE_CONTROL, HeaderMap, HeaderName, HeaderValue};
 use axum::http::request::Parts;
 use axum::http::{Method, StatusCode};
 use axum::response::{Html, IntoResponse};
 use axum::routing::get;
 use rusqlite::Connection;
+use std::collections::HashMap;
 use std::sync::Mutex;
 use tokio::task::JoinError;
 use ui::Lang;
+use url::Url;
 
 const SEC_PURPOSE: HeaderName = HeaderName::from_static("sec-purpose");
 const PURPOSE: HeaderName = HeaderName::from_static("purpose");
@@ -45,13 +49,17 @@ async fn show(
     current: CurrentUser,
     State(state): State<AppState>,
     Path(article_id): Path<i64>,
+    Query(params): Query<HashMap<String, String>>,
     request: Parts,
 ) -> Result<Html<String>, StatusCode> {
     let mark_read = is_reading(&request);
     let article =
         load_article(&state, current.id, article_id, mark_read)?.ok_or(StatusCode::NOT_FOUND)?;
     let lang = current.viewer.lang;
-    let detail = tokio::task::spawn_blocking(move || into_detail(article, lang))
+    let error = params
+        .get("error")
+        .and_then(|code| FullTextError::from_code(code));
+    let detail = tokio::task::spawn_blocking(move || into_detail(article, error, lang))
         .await
         .map_err(render_failed)?;
     Ok(pages::article_page(current.viewer, &detail))
@@ -109,12 +117,18 @@ fn empty_home(conn: &Connection, user_id: i64) -> rusqlite::Result<HomeView> {
     Ok(HomeView::NoSubscriptions)
 }
 
+struct Loaded {
+    article: Article,
+    full_text: Option<FullText>,
+    icon_version: Option<i64>,
+}
+
 fn load_article(
     state: &AppState,
     user_id: i64,
     article_id: i64,
     mark_read: bool,
-) -> Result<Option<(Article, Option<i64>)>, StatusCode> {
+) -> Result<Option<Loaded>, StatusCode> {
     let conn = state.lock_db();
     let Some(article) = articles::find_for_user(&conn, user_id, article_id).map_err(internal)?
     else {
@@ -125,25 +139,42 @@ fn load_article(
     }
     let icon =
         favicons::find_for_user(&conn, user_id, article.summary.feed_id).map_err(internal)?;
-    Ok(Some((article, icon.map(|icon| icon.version))))
+    let full_text = full_texts::find(&conn, user_id, article_id).map_err(internal)?;
+    Ok(Some(Loaded {
+        article,
+        full_text,
+        icon_version: icon.map(|icon| icon.version),
+    }))
 }
 
-fn into_detail((article, icon_version): (Article, Option<i64>), lang: Lang) -> Detail {
-    let original_url = article
-        .summary
-        .url
-        .as_deref()
-        .and_then(|raw| absolute_http_url(raw, None));
-    let id = article.summary.id;
-    let body = sanitize_article(&article.content, original_url.as_ref(), id, lang);
+fn into_detail(loaded: Loaded, error: Option<FullTextError>, lang: Lang) -> Detail {
+    let original_url = article_url(&loaded.article);
+    let full_text = match (&loaded.full_text, &original_url) {
+        (Some(_), _) => FullTextState::Shown,
+        (None, Some(_)) => FullTextState::Offered { error },
+        (None, None) => FullTextState::Unavailable,
+    };
+    let body = shown_body(&loaded, original_url.as_ref(), lang);
     Detail {
         row: Row {
-            summary: article.summary,
-            icon_version,
+            summary: loaded.article.summary,
+            icon_version: loaded.icon_version,
         },
         body,
         original_url,
+        full_text,
     }
+}
+
+fn shown_body(loaded: &Loaded, base: Option<&Url>, lang: Lang) -> String {
+    let full = loaded.full_text.as_ref();
+    sanitize_article(&ArticleHtml {
+        html: full.map_or(&loaded.article.content, |full| &full.content),
+        base,
+        article_id: loaded.article.summary.id,
+        full_text_at: full.map(|full| full.fetched_at),
+        lang,
+    })
 }
 
 fn render_failed(error: JoinError) -> StatusCode {

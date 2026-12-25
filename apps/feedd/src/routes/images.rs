@@ -2,11 +2,12 @@ use crate::image_type::{ImageType, sniff};
 use crate::sanitize;
 use crate::state::AppState;
 use crate::store::articles::{self, Article};
+use crate::store::full_texts;
 use crate::url_input::absolute_http_url;
 use auth::CurrentUser;
 use axum::Router;
 use axum::extract::rejection::PathRejection;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::http::header::{
     CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HeaderName, RETRY_AFTER,
@@ -14,6 +15,7 @@ use axum::http::header::{
 };
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use std::collections::HashMap;
 use tokio::task;
 use url::Url;
 
@@ -37,6 +39,7 @@ struct ImageRequest {
     user_id: i64,
     article_id: i64,
     number: usize,
+    full: Option<i64>,
 }
 
 struct Proxied {
@@ -54,8 +57,12 @@ async fn image(
     State(state): State<AppState>,
     current: CurrentUser,
     path: Result<Path<(i64, usize)>, PathRejection>,
+    Query(params): Query<HashMap<String, String>>,
 ) -> Response {
     let Ok(Path((article_id, number))) = path else {
+        return Failure::NotFound.into_response();
+    };
+    let Ok(full) = params.get("full").map(|raw| raw.parse()).transpose() else {
         return Failure::NotFound.into_response();
     };
     let Some(permit) = state.acquire_image_permit().await else {
@@ -65,6 +72,7 @@ async fn image(
         user_id: current.id,
         article_id,
         number,
+        full,
     };
     let result = task::spawn_blocking(move || {
         let _permit = permit;
@@ -95,7 +103,8 @@ fn image_source(
         .map_err(|_| Failure::Internal)?
         .ok_or(Failure::NotFound)?;
     let base = article_url(&article);
-    let source = nth_image(&article, base.as_ref(), request.number).ok_or(Failure::NotFound)?;
+    let content = shown_content(state, request, article)?;
+    let source = nth_image(&content, base.as_ref(), request.number).ok_or(Failure::NotFound)?;
     Ok((source, base.as_ref().map(origin_referer)))
 }
 
@@ -104,7 +113,22 @@ fn find_article(state: &AppState, request: &ImageRequest) -> rusqlite::Result<Op
     articles::find_for_user(&conn, request.user_id, request.article_id)
 }
 
-fn article_url(article: &Article) -> Option<Url> {
+fn shown_content(
+    state: &AppState,
+    request: &ImageRequest,
+    article: Article,
+) -> Result<String, Failure> {
+    let Some(fetched_at) = request.full else {
+        return Ok(article.content);
+    };
+    full_texts::find(&state.lock_db(), request.user_id, request.article_id)
+        .map_err(|_| Failure::Internal)?
+        .filter(|full| full.fetched_at == fetched_at)
+        .map(|full| full.content)
+        .ok_or(Failure::NotFound)
+}
+
+pub(super) fn article_url(article: &Article) -> Option<Url> {
     article
         .summary
         .url
@@ -116,8 +140,8 @@ fn origin_referer(url: &Url) -> String {
     format!("{}/", url.origin().ascii_serialization())
 }
 
-fn nth_image(article: &Article, base: Option<&Url>, number: usize) -> Option<Url> {
-    let cleaned = sanitize::clean(&article.content, base);
+fn nth_image(content: &str, base: Option<&Url>, number: usize) -> Option<Url> {
+    let cleaned = sanitize::clean(content, base);
     sanitize::scan_images(&cleaned).into_iter().nth(number)
 }
 

@@ -1,6 +1,7 @@
 pub mod articles;
 pub mod favicons;
 pub mod feeds;
+pub mod full_texts;
 pub mod home;
 pub mod levels;
 pub mod read_marks;

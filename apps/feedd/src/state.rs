@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const IMAGE_PERMITS: usize = 4;
+const FULL_TEXT_PERMITS: usize = 2;
 const IMAGE_PERMIT_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
@@ -17,6 +18,7 @@ pub struct AppState {
     pub fetcher: Fetcher,
     pub worker: WorkerHandle,
     pub image_permits: Arc<Semaphore>,
+    pub full_text_permits: Arc<Semaphore>,
 }
 
 impl AppState {
@@ -32,6 +34,7 @@ impl AppState {
             fetcher,
             worker,
             image_permits: Arc::new(Semaphore::new(IMAGE_PERMITS)),
+            full_text_permits: Arc::new(Semaphore::new(FULL_TEXT_PERMITS)),
         }
     }
 

@@ -14,6 +14,7 @@ quick-xml = { version = "0.42.0", default-features = false, features = ["escape-
 ammonia = { version = "4.2.6", default-features = false }
 html5ever = { version = "=0.40.1", default-features = false }
 encoding_rs = { version = "0.8.44", default-features = false }
+dom_smoothie = "0.20.0"
 url = { version = "2.5.9", default-features = false, features = ["std"] }
 auth = { path = "packages/auth" }
 db-migrate = { path = "packages/db-migrate" }
