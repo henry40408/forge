@@ -17,7 +17,7 @@ const CANDIDATES_SQL: &str = concat!(
 
 const KEPT_SQL: &str = "SELECT a.id, a.feed_id FROM read_articles r JOIN articles a ON a.id = r.article_id JOIN feeds f ON f.id = a.feed_id WHERE f.user_id = :user AND f.level <> 'saved' AND r.opened_at >= :start - 600 AND r.opened_at < :start AND a.published_at >= :start - 14 * 86400 AND NOT EXISTS (SELECT 1 FROM filtered_articles x WHERE x.article_id = r.article_id) ORDER BY a.published_at DESC, a.id DESC LIMIT 30";
 
-const CARDS_SQL: &str = "SELECT a.id, a.feed_id, f.title, f.url, v.version, a.title, a.published_at, substr(a.content, 1, 65536), r.article_id IS NOT NULL FROM articles a CROSS JOIN feeds f ON f.id = a.feed_id LEFT JOIN favicons v ON v.feed_id = f.id LEFT JOIN read_articles r ON r.article_id = a.id WHERE f.user_id = ?1 AND a.id IN (SELECT value FROM json_each(?2)) ORDER BY a.published_at DESC, a.id DESC";
+const CARDS_SQL: &str = "SELECT a.id, a.feed_id, f.title, f.url, v.version, a.title, a.published_at, substr(a.content, 1, 65536), r.article_id IS NOT NULL FROM articles a CROSS JOIN feeds f ON f.id = a.feed_id LEFT JOIN favicons v ON v.feed_id = f.id LEFT JOIN read_articles r ON r.article_id = a.id WHERE f.user_id = ?1 AND a.id IN (SELECT value FROM json_each(?2)) ORDER BY f.level = 'now' DESC, a.published_at DESC, a.id DESC";
 
 const HAS_SHOWN_SITES_SQL: &str =
     "SELECT EXISTS (SELECT 1 FROM feeds WHERE user_id = ?1 AND level <> 'saved')";
@@ -204,6 +204,38 @@ mod tests {
         assert_eq!(card.icon_version, Some(9));
         assert!(card.is_read);
         assert!(!cards(&conn, bob, &[bobs]).unwrap()[0].is_read);
+    }
+
+    #[test]
+    fn cards_of_now_sites_come_first_and_each_part_is_newest_first() {
+        let conn = open();
+        let user = add_user(&conn, "alice");
+        let normal = add_feed(&conn, user, URL);
+        let first_now = add_feed(&conn, user, OTHER_URL);
+        let second_now = add_feed(&conn, user, "https://third.example/feed.xml");
+        let less = add_feed(&conn, user, "https://fourth.example/feed.xml");
+        set_level(&conn, first_now, "now");
+        set_level(&conn, second_now, "now");
+        set_level(&conn, less, "less");
+        let post = |feed, age| add_dated(&conn, feed, START - age, START);
+        let newest = post(normal, 1);
+        let from_less = post(less, 2);
+        let old = post(normal, 5);
+        let now_new = post(first_now, 3);
+        let now_read = post(second_now, 4);
+        let now_old = post(first_now, 6);
+        let now_tie = post(second_now, 6);
+        read_marks::open(&conn, user, now_read, START).unwrap();
+        let ids = [newest, from_less, old, now_new, now_read, now_old, now_tie];
+        let shown: Vec<i64> = cards(&conn, user, &ids)
+            .unwrap()
+            .iter()
+            .map(|card| card.article_id)
+            .collect();
+        assert_eq!(
+            shown,
+            [now_new, now_read, now_tie, now_old, newest, from_less, old]
+        );
     }
 
     #[test]
