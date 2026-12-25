@@ -327,3 +327,10 @@ fn filling_an_empty_database_does_nothing() {
     fill_missing(&mut conn).unwrap();
     assert_eq!(conn.total_changes(), before);
 }
+
+#[test]
+fn a_new_article_without_visible_text_is_stored_with_an_empty_text() {
+    let (conn, _, feed) = one_user();
+    let id = add_article(&conn, feed, "bare");
+    assert_eq!(text_of(&conn, id).as_deref(), Some(""));
+}

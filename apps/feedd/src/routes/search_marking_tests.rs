@@ -1,6 +1,6 @@
 use super::search_tests::{
-    DEC_FIRST_UTC, HOUR, article, english, field, form, hidden_fields, numbered, page, reader,
-    row_ids, search, set_read, site, uri, visible,
+    DEC_FIRST_UTC, HOUR, article, attribute, english, field, form, hidden_fields, numbered, page,
+    reader, row_ids, search, set_read, site, tags, uri, visible,
 };
 use super::subscriptions::test_support::{
     App, anonymous, form_request, get, post_form, request, text,
@@ -739,4 +739,52 @@ async fn marked_articles_leave_the_home_page_at_once() {
     assert!(home.contains("kept story"));
     let results = page(&app, &search("story")).await;
     assert_eq!(row_ids(&results).len(), 3);
+}
+
+#[tokio::test]
+async fn opening_an_article_marked_read_records_the_opening() {
+    let (app, alice) = reader();
+    let feed = site(&app, alice, "Blog");
+    let id = article(&app, feed, "alpha", 10);
+    set_read(&app, id);
+    let response = app.send(get("alice", &format!("/articles/{id}"))).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let opened: Option<i64> = app
+        .state
+        .lock_db()
+        .query_row("SELECT opened_at FROM read_articles", [], |row| row.get(0))
+        .unwrap();
+    assert!(opened.is_some());
+}
+
+#[tokio::test]
+async fn ticked_rows_are_marked_whatever_the_query_says() {
+    for q in ["", "\""] {
+        let (app, alice) = reader();
+        let feed = site(&app, alice, "Blog");
+        let id = article(&app, feed, "alpha", 10);
+        let html = page(&app, &search("alpha")).await;
+        let tick = tags(&html, "input")
+            .into_iter()
+            .find(|tag| attribute(tag, "aria-label").as_deref() == Some("選取：alpha"))
+            .expect("row checkbox");
+        let name = attribute(tick, "name").expect("name");
+        let value = attribute(tick, "value").unwrap_or_else(|| "on".to_owned());
+        let response = post(&app, &[("q", q), ("as", "read"), (&name, &value)]).await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER, "{q:?}");
+        assert_eq!(read_ids(&app), [id], "{q:?}");
+    }
+}
+
+#[tokio::test]
+async fn the_confirm_page_keeps_search_current_in_the_nav() {
+    let (app, alice) = reader();
+    let feed = site(&app, alice, "Blog");
+    article(&app, feed, "alpha", 10);
+    let picked = picked_fields(&app, "alpha").await;
+    let html = confirm_page(&app, &picked, "read").await;
+    assert!(
+        html.contains(r#"<a href="/search" aria-current="page">搜尋</a>"#),
+        "{html}"
+    );
 }

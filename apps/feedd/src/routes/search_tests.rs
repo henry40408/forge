@@ -1183,3 +1183,60 @@ async fn published_dates_do_not_depend_on_when_the_search_runs() {
     let html = page(&app, &search("alpha")).await;
     assert_eq!(row_ids(&html), [recent, ancient]);
 }
+
+#[tokio::test]
+async fn the_offset_is_escaped_where_the_page_repeats_it() {
+    let (app, alice) = reader();
+    let feed = site(&app, alice, "Blog");
+    article(&app, feed, "alpha", 10);
+    for q in ["", "alpha"] {
+        let path = uri("/search", &[("q", q), ("utc_offset", "\"><u>")]);
+        let html = page(&app, &path).await;
+        assert!(!html.contains("<u>"), "{q:?}: {html}");
+        assert!(
+            html.contains(r#"value="&quot;&gt;&lt;u&gt;" data-utc-offset>"#),
+            "{q:?}: {html}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_untitled_row_links_the_untitled_label() {
+    let (app, alice) = reader();
+    let feed = site(&app, alice, "Blog");
+    let id = article(&app, feed, "", 10);
+    let html = page(&app, &search("body")).await;
+    assert!(
+        row(&html, id).contains(&format!(r#"<a href="/articles/{id}">（無標題）</a>"#)),
+        "{html}"
+    );
+}
+
+#[tokio::test]
+async fn the_excerpt_starts_from_the_earliest_and_longest_match() {
+    let filler = |count: usize| "甲".repeat(count);
+    let cases = [
+        (
+            "needle",
+            format!("needle{}needle", filler(300)),
+            format!("<mark>needle</mark>{}…", filler(110)),
+        ),
+        (
+            "omega alpha",
+            format!("alpha{}omega", filler(300)),
+            format!("<mark>alpha</mark>{}…", filler(110)),
+        ),
+        (
+            "abc OR abcdef",
+            format!("abcdef{}", filler(150)),
+            format!("<mark>abcdef</mark>{}…", filler(110)),
+        ),
+    ];
+    for (q, content, expected) in cases {
+        let (app, alice) = reader();
+        let feed = site(&app, alice, "Blog");
+        let id = article_with_content(&app, feed, "title", &format!("<p>{content}</p>"));
+        let html = page(&app, &search(q)).await;
+        assert_eq!(excerpt_of(row(&html, id)), Some(expected.as_str()), "{q}");
+    }
+}

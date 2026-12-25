@@ -426,6 +426,8 @@ fn a_date_must_be_a_real_date_written_in_full() {
         "date:1900-02-29",
         "date:2026-2-1",
         "date:26-12-01",
+        "date:2026-12-1",
+        "date:2026-12-011",
         "date:2026/12/01",
         "date:2026-12",
         "date:2026-12-01x",
