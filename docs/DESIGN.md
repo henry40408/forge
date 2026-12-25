@@ -18,6 +18,7 @@
 - A muted card has a regular-weight title
 - `.picks` is a list with a checkbox before each row; `.bar` above it holds the actions and stays visible while scrolling
 - `<mark>` shows matched text in bold, without a background
+- Site icons have a white background in light and dark mode
 - No shadows, gradients, rounded corners, or decorative images
 - Dark mode follows the system setting
 
