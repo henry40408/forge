@@ -180,6 +180,35 @@ fn body_of_length(id: i64, length: usize) -> Request<Body> {
 }
 
 #[tokio::test]
+async fn malformed_ticks_are_skipped_and_repeated_ticks_count_once() {
+    let (app, alice) = reader();
+    let feed = site(&app, alice, "Blog");
+    let picked = article(&app, feed, "alpha", 10);
+    article(&app, feed, "alpha other", 20);
+    let picked_tick = tick(picked);
+    let response = post(
+        &app,
+        &[
+            ("q", "alpha"),
+            ("as", "read"),
+            ("id-", "on"),
+            ("id-abc", "on"),
+            ("id-1.5", "on"),
+            ("id-99999999999999999999", "on"),
+            ("id", "2"),
+            (&picked_tick, "on"),
+            (&picked_tick, "on"),
+        ],
+    )
+    .await;
+    assert_eq!(
+        redirect(&response),
+        params(&[("q", "alpha"), ("marked", "1"), ("as", "read")])
+    );
+    assert_eq!(read_ids(&app), [picked]);
+}
+
+#[tokio::test]
 async fn a_body_over_sixteen_kilobytes_is_refused_and_changes_nothing() {
     let (app, alice) = reader();
     let feed = site(&app, alice, "Blog");
