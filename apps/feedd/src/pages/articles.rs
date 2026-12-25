@@ -81,14 +81,14 @@ pub fn read_marker(lang: Lang) -> String {
     format!(r#"<span class="visually-hidden">{}</span>"#, READ.get(lang))
 }
 
-pub fn article_item(item: &ItemView, lang: Lang) -> String {
+pub fn article_item(item: &ItemView, followed_by: &str, lang: Lang) -> String {
     let (class, marker) = if item.is_read {
         (r#" class="muted""#, read_marker(lang))
     } else {
         ("", String::new())
     };
     format!(
-        r#"<li{class}><a href="/articles/{}">{}{marker}</a> <span class="meta">{}</span></li>"#,
+        r#"<li{class}><a href="/articles/{}">{}{marker}</a> <span class="meta">{}</span>{followed_by}</li>"#,
         item.id,
         escape(display_title(item.title, lang)),
         time_element(item.published_at),
@@ -229,6 +229,7 @@ mod tests {
                 published_at: 1_700_000_000,
                 is_read,
             },
+            "",
             Lang::ZhHant,
         )
     }

@@ -1,6 +1,10 @@
 pub mod articles;
+pub mod candidates;
 pub mod favicons;
 pub mod feeds;
+pub mod filters;
+#[cfg(test)]
+mod filters_tests;
 pub mod full_texts;
 #[cfg(test)]
 mod full_texts_tests;

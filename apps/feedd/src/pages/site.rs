@@ -2,9 +2,11 @@ use crate::html::{self, feed_display_name, site_icon};
 use crate::pages::articles::{ItemView, article_item, no_articles};
 use crate::query;
 use crate::store::articles::{Cursor, FeedArticle};
+use crate::store::filters::Rule;
 use crate::store::sites::Site;
 use auth::Viewer;
 use axum::response::Html;
+use std::collections::HashMap;
 use ui::{Lang, Text, escape, icon_label};
 use url::form_urlencoded::Serializer;
 
@@ -28,11 +30,19 @@ const OLDER: Text = Text {
     en: "Older articles",
     zh: "較舊的文章",
 };
+const FILTERED_BY: Text = Text {
+    en: "Filtered by: ",
+    zh: "已過濾：",
+};
+const BETWEEN_RULES: Text = Text {
+    en: ", ", zh: "、"
+};
 
 pub struct SitePage {
     pub site: Site,
     pub articles: Vec<FeedArticle>,
     pub older: Option<Cursor>,
+    pub filtered: HashMap<i64, Vec<Rule>>,
 }
 
 pub fn site_page(viewer: Viewer, page: &SitePage) -> Html<String> {
@@ -41,7 +51,7 @@ pub fn site_page(viewer: Viewer, page: &SitePage) -> Html<String> {
     let site_url = escape(&page.site.site_url);
     let feed_id = page.site.id;
     let lang = viewer.lang;
-    let articles = article_list(&page.articles, lang);
+    let articles = article_list(page, lang);
     let older = page
         .older
         .as_ref()
@@ -70,22 +80,47 @@ fn search_link(site_name: &str, lang: Lang) -> String {
     )
 }
 
-fn article_list(articles: &[FeedArticle], lang: Lang) -> String {
-    if articles.is_empty() {
+fn article_list(page: &SitePage, lang: Lang) -> String {
+    if page.articles.is_empty() {
         return no_articles(lang);
     }
-    let items: String = articles.iter().map(|article| item(article, lang)).collect();
+    let items: String = page
+        .articles
+        .iter()
+        .map(|article| item(article, page.filtered.get(&article.id), lang))
+        .collect();
     format!(r#"<ul class="list">{items}</ul>"#)
 }
 
-fn item(article: &FeedArticle, lang: Lang) -> String {
+fn item(article: &FeedArticle, rules: Option<&Vec<Rule>>, lang: Lang) -> String {
     let view = ItemView {
         id: article.id,
         title: &article.title,
         published_at: article.published_at,
         is_read: article.is_read,
     };
-    article_item(&view, lang)
+    let filtered = rules
+        .map(|rules| filtered_by(rules, lang))
+        .unwrap_or_default();
+    article_item(&view, &filtered, lang)
+}
+
+fn filtered_by(rules: &[Rule], lang: Lang) -> String {
+    let links: Vec<String> = rules
+        .iter()
+        .map(|rule| {
+            format!(
+                r#"<a href="/filters#rule-{}"><code>{}</code></a>"#,
+                rule.id,
+                escape(&rule.query)
+            )
+        })
+        .collect();
+    format!(
+        r#"<div class="meta">{}{}</div>"#,
+        FILTERED_BY.get(lang),
+        links.join(BETWEEN_RULES.get(lang))
+    )
 }
 
 fn older_link(feed_id: i64, cursor: &Cursor, lang: Lang) -> String {
@@ -137,6 +172,7 @@ mod tests {
             site: site(title),
             articles,
             older,
+            filtered: HashMap::new(),
         }
     }
 

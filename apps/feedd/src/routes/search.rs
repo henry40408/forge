@@ -1,10 +1,12 @@
+use super::blocking;
 use crate::pages::search::{
-    ConfirmView, Notice, Outcome, Results, SearchInput, SearchView, SiteCount, Terms, confirm_page,
-    search_page,
+    ConfirmView, Notice, Outcome, Results, RuleState, SearchInput, SearchView, SiteCount, Terms,
+    confirm_page, search_page,
 };
 use crate::query::{self, Field, Query as SearchQuery};
 use crate::state::AppState;
 use crate::store::articles::Cursor;
+use crate::store::filters;
 use crate::store::read_marks;
 use crate::store::search::{self, Found};
 use auth::{CurrentUser, require_same_origin};
@@ -40,6 +42,7 @@ struct PageRequest {
     user_id: i64,
     before: Option<Cursor>,
     pick_all: bool,
+    just_added: bool,
 }
 
 async fn show(
@@ -53,9 +56,10 @@ async fn show(
         user_id: current.id,
         before: params.get("before").and_then(|raw| Cursor::parse(raw)),
         pick_all: params.get("pick").is_some_and(|pick| pick == "all"),
+        just_added: params.get("filtered").is_some_and(|value| value == "1"),
     };
     let view = blocking(move || {
-        let outcome = search_outcome(&state, &input, &request)?;
+        let (outcome, rule) = search_outcome(&state, &input, &request)?;
         let pick_all =
             request.pick_all && matches!(&outcome, Outcome::Found(results) if results.total > 0);
         Ok(SearchView {
@@ -63,6 +67,7 @@ async fn show(
             notice,
             outcome,
             pick_all,
+            rule,
         })
     })
     .await?;
@@ -112,34 +117,39 @@ fn required_query(input: &SearchInput) -> Result<SearchQuery, StatusCode> {
         .ok_or(StatusCode::BAD_REQUEST)
 }
 
-async fn blocking<T: Send + 'static>(
-    work: impl FnOnce() -> rusqlite::Result<T> + Send + 'static,
-) -> Result<T, StatusCode> {
-    match tokio::task::spawn_blocking(work).await {
-        Ok(Ok(value)) => Ok(value),
-        Ok(Err(error)) => {
-            forge_log::log!("database error: {error}");
-            Err(StatusCode::INTERNAL_SERVER_ERROR)
-        }
-        Err(error) => {
-            forge_log::log!("background task error: {error}");
-            Err(StatusCode::INTERNAL_SERVER_ERROR)
-        }
-    }
-}
-
 fn search_outcome(
     state: &AppState,
     input: &SearchInput,
     request: &PageRequest,
-) -> rusqlite::Result<Outcome> {
+) -> rusqlite::Result<(Outcome, Option<RuleState>)> {
     let query = match parse_query(input) {
-        Ok(query) if query.is_empty() => return Ok(Outcome::Syntax),
+        Ok(query) if query.is_empty() => return Ok((Outcome::Syntax, None)),
         Ok(query) => query,
-        Err(error) => return Ok(Outcome::Invalid(error)),
+        Err(error) => return Ok((Outcome::Invalid(error), None)),
     };
-    let results = page_of_results(&state.lock_db(), &query, request)?;
-    Ok(Outcome::Found(Box::new(results)))
+    let conn = state.lock_db();
+    let results = page_of_results(&conn, &query, request)?;
+    let rule = rule_state(&conn, &query, &input.q, request)?;
+    Ok((Outcome::Found(Box::new(results)), Some(rule)))
+}
+
+fn rule_state(
+    conn: &Connection,
+    query: &SearchQuery,
+    raw: &str,
+    request: &PageRequest,
+) -> rusqlite::Result<RuleState> {
+    if !query.is_rule() {
+        return Ok(RuleState::DateOrState);
+    }
+    if let Some(rule) = filters::find(conn, request.user_id, raw)? {
+        let just_added = request.just_added;
+        return Ok(RuleState::Exists { rule, just_added });
+    }
+    if filters::count(conn, request.user_id)? >= filters::MAX_RULES {
+        return Ok(RuleState::Full);
+    }
+    Ok(RuleState::Offered)
 }
 
 fn page_of_results(

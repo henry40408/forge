@@ -7,7 +7,7 @@ use crate::sanitize::{ArticleHtml, sanitize_article};
 use crate::state::{AppState, lock_db, now};
 use crate::store::articles::{self, Article};
 use crate::store::full_texts::{self, FullText};
-use crate::store::{favicons, home, read_marks, sites};
+use crate::store::{favicons, filters, home, read_marks, sites};
 use auth::CurrentUser;
 use axum::Router;
 use axum::extract::{Path, Query, State};
@@ -109,7 +109,8 @@ fn load_home(
 
 fn empty_home(conn: &Connection, user_id: i64) -> rusqlite::Result<HomeView> {
     if home::has_shown_sites(conn, user_id)? {
-        return Ok(HomeView::NothingDue);
+        let has_rules = filters::count(conn, user_id)? > 0;
+        return Ok(HomeView::NothingDue { has_rules });
     }
     if sites::has_saved(conn, user_id)? {
         return Ok(HomeView::AllSaved);

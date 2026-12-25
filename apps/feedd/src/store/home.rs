@@ -12,10 +12,10 @@ pub(crate) use is_less;
 const CANDIDATES_SQL: &str = concat!(
     "WITH sites AS MATERIALIZED (SELECT f.id, row_number() OVER (ORDER BY f.id) - 1 AS rank, f.counting_since, f.level = 'now' AS is_now, ",
     is_less!(),
-    " AS is_less FROM feeds f WHERE f.user_id = :user AND f.level <> 'saved') SELECT id, feed_id, rank, is_now, is_less FROM (SELECT a.id, a.feed_id, s.rank, s.is_now, s.is_less, a.published_at, row_number() OVER (PARTITION BY a.feed_id ORDER BY a.published_at DESC, a.id DESC) AS place FROM sites s CROSS JOIN articles a ON a.feed_id = s.id LEFT JOIN read_articles r ON r.article_id = a.id WHERE a.published_at >= :start - 14 * 86400 AND (a.fetched_at < :start OR a.fetched_at <= s.counting_since) AND (r.article_id IS NULL OR r.opened_at >= :start)) WHERE place <= 30 ORDER BY feed_id, published_at DESC, id DESC"
+    " AS is_less FROM feeds f WHERE f.user_id = :user AND f.level <> 'saved') SELECT id, feed_id, rank, is_now, is_less FROM (SELECT a.id, a.feed_id, s.rank, s.is_now, s.is_less, a.published_at, row_number() OVER (PARTITION BY a.feed_id ORDER BY a.published_at DESC, a.id DESC) AS place FROM sites s CROSS JOIN articles a ON a.feed_id = s.id LEFT JOIN read_articles r ON r.article_id = a.id WHERE a.published_at >= :start - 14 * 86400 AND (a.fetched_at < :start OR a.fetched_at <= s.counting_since) AND (r.article_id IS NULL OR r.opened_at >= :start) AND NOT EXISTS (SELECT 1 FROM filtered_articles x WHERE x.article_id = a.id)) WHERE place <= 30 ORDER BY feed_id, published_at DESC, id DESC"
 );
 
-const KEPT_SQL: &str = "SELECT a.id, a.feed_id FROM read_articles r JOIN articles a ON a.id = r.article_id JOIN feeds f ON f.id = a.feed_id WHERE f.user_id = :user AND f.level <> 'saved' AND r.opened_at >= :start - 600 AND r.opened_at < :start AND a.published_at >= :start - 14 * 86400 ORDER BY a.published_at DESC, a.id DESC LIMIT 30";
+const KEPT_SQL: &str = "SELECT a.id, a.feed_id FROM read_articles r JOIN articles a ON a.id = r.article_id JOIN feeds f ON f.id = a.feed_id WHERE f.user_id = :user AND f.level <> 'saved' AND r.opened_at >= :start - 600 AND r.opened_at < :start AND a.published_at >= :start - 14 * 86400 AND NOT EXISTS (SELECT 1 FROM filtered_articles x WHERE x.article_id = r.article_id) ORDER BY a.published_at DESC, a.id DESC LIMIT 30";
 
 const CARDS_SQL: &str = "SELECT a.id, a.feed_id, f.title, f.url, v.version, a.title, a.published_at, substr(a.content, 1, 65536), r.article_id IS NOT NULL FROM articles a CROSS JOIN feeds f ON f.id = a.feed_id LEFT JOIN favicons v ON v.feed_id = f.id LEFT JOIN read_articles r ON r.article_id = a.id WHERE f.user_id = ?1 AND a.id IN (SELECT value FROM json_each(?2)) ORDER BY a.published_at DESC, a.id DESC";
 
@@ -95,6 +95,7 @@ mod tests {
     use super::*;
     use crate::store::articles::{NewArticle, insert_new};
     use crate::store::favicons::{self, Icon};
+    use crate::store::filters;
     use crate::store::read_marks;
     use crate::store::test_support::{add_feed, add_user, open};
 
@@ -223,6 +224,94 @@ mod tests {
         assert!(plan.contains(searched), "{plan}");
         assert_eq!(plan.matches("SEARCH a ").count(), 1, "{plan}");
         assert!(!plan.contains("SCAN a"), "{plan}");
+        assert!(plan.contains(MATCH_PROBE), "{plan}");
+    }
+
+    const MATCH_PROBE: &str = "USING PRIMARY KEY (article_id=?)";
+
+    #[test]
+    fn kept_articles_probe_the_matches_by_article() {
+        let conn = open();
+        let mut statement = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {KEPT_SQL}"))
+            .unwrap();
+        let details: Vec<String> = statement
+            .query_map(named_params! { ":user": 1, ":start": START }, |row| {
+                row.get(3)
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let plan = details.join("\n");
+        assert!(plan.contains(MATCH_PROBE), "{plan}");
+    }
+
+    fn filter(conn: &mut Connection, user: i64, raw: &str) {
+        let added = filters::add(conn, user, raw).unwrap();
+        assert_eq!(added, filters::AddOutcome::Added);
+    }
+
+    #[test]
+    fn a_filtered_article_is_not_a_candidate_until_its_rule_is_deleted() {
+        let mut conn = open();
+        let user = add_user(&conn, "alice");
+        let feed = add_feed(&conn, user, URL);
+        let shown = add_article(&conn, feed, "stable");
+        let hidden = add_article(&conn, feed, "beta");
+        filter(&mut conn, user, "title:beta");
+        assert_eq!(candidate_ids(&conn, user), [shown]);
+        let rule = filters::find(&conn, user, "title:beta").unwrap().unwrap();
+        filters::delete(&mut conn, user, rule.id).unwrap();
+        assert_eq!(candidate_ids(&conn, user), [hidden, shown]);
+    }
+
+    #[test]
+    fn an_article_matched_by_two_rules_is_not_a_candidate() {
+        let mut conn = open();
+        let user = add_user(&conn, "alice");
+        add_article(&conn, add_feed(&conn, user, URL), "beta");
+        filter(&mut conn, user, "beta");
+        filter(&mut conn, user, "title:beta");
+        assert!(candidate_ids(&conn, user).is_empty());
+    }
+
+    #[test]
+    fn a_filtered_article_read_in_the_batch_before_is_not_kept() {
+        let mut conn = open();
+        let user = add_user(&conn, "alice");
+        let feed = add_feed(&conn, user, URL);
+        let shown = add_article(&conn, feed, "stable");
+        let hidden = add_article(&conn, feed, "beta");
+        for article in [shown, hidden] {
+            read_marks::open(&conn, user, article, START - 1).unwrap();
+        }
+        filter(&mut conn, user, "title:beta");
+        assert_eq!(kept_ids(&conn, user), [shown]);
+    }
+
+    #[test]
+    fn a_filtered_article_read_during_the_batch_leaves_at_once() {
+        let mut conn = open();
+        let user = add_user(&conn, "alice");
+        let article = add_article(&conn, add_feed(&conn, user, URL), "beta");
+        read_marks::open(&conn, user, article, START + 1).unwrap();
+        filter(&mut conn, user, "beta");
+        assert!(candidate_ids(&conn, user).is_empty());
+    }
+
+    #[test]
+    fn the_30_articles_of_a_site_are_counted_after_filtering() {
+        let mut conn = open();
+        let user = add_user(&conn, "alice");
+        let feed = add_feed(&conn, user, URL);
+        let newest_first: Vec<i64> = (0..40)
+            .map(|age| add_dated(&conn, feed, START - 100 - age, START - 100))
+            .collect();
+        for age in 0..5 {
+            let title = format!("title:{}-", START - 100 - age);
+            filter(&mut conn, user, &title);
+        }
+        assert_eq!(candidate_ids(&conn, user), newest_first[5..35]);
     }
 
     const DAY: i64 = 86_400;

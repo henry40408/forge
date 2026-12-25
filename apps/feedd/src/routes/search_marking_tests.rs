@@ -501,10 +501,9 @@ async fn confirming_marks_everything_found_across_pages_in_both_directions() {
         visible(&asked).contains("把符合「post」的 70 篇已讀文章標為未讀？"),
         "{asked}"
     );
-    assert!(
-        visible(&asked)
-            .contains("最近 14 天內發布的，會重新有機會出現在首頁。之後才抓到的文章不受影響。")
-    );
+    assert!(visible(&asked).contains(
+        "最近 14 天內發布、而且沒有被過濾的，會重新有機會出現在首頁。之後才抓到的文章不受影響。"
+    ));
     let response = confirm(&app, &asked, "unread").await;
     assert_eq!(redirect(&response)["marked"], "70");
     assert_eq!(read_ids(&app), [other]);
@@ -738,7 +737,7 @@ async fn the_confirm_page_is_english_in_both_directions() {
     for line in [
         "Mark all as unread",
         "Articles matching \"common\" to mark as unread: 6.",
-        "Those from the last 14 days may appear on the home page again. Articles fetched later are not affected.",
+        "Those from the last 14 days that are not filtered may appear on the home page again. Articles fetched later are not affected.",
         "Mark as unread",
     ] {
         assert!(shown.contains(line), "{line}: {shown}");

@@ -1,3 +1,4 @@
+use super::form_value;
 use crate::discover::{self, Resolved};
 use crate::ingest::{self, FetchOutcome, SaveOutcome};
 use crate::level::Level;
@@ -173,13 +174,6 @@ async fn subscribe(
             rejected(&state, &current, &messages)
         }
     }
-}
-
-fn form_value(body: &[u8], name: &str) -> String {
-    url::form_urlencoded::parse(body)
-        .find(|(key, _)| key == name)
-        .map(|(_, value)| value.into_owned())
-        .unwrap_or_default()
 }
 
 async fn try_subscribe(

@@ -1,5 +1,8 @@
 mod articles;
 mod favicons;
+mod filters;
+#[cfg(test)]
+mod filters_tests;
 mod full_text;
 #[cfg(test)]
 mod full_text_images_tests;
@@ -17,10 +20,10 @@ pub(crate) mod subscriptions;
 use crate::state::AppState;
 use axum::Router;
 use axum::extract::Request;
-use axum::http::HeaderMap;
 use axum::http::header::{
     CONTENT_SECURITY_POLICY, CONTENT_TYPE, HeaderName, HeaderValue, REFERRER_POLICY, VARY,
 };
+use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use ui::PAGE_CSP;
@@ -32,12 +35,36 @@ pub fn router(state: AppState) -> Router {
         .merge(full_text::router())
         .merge(sites::router())
         .merge(search::router())
+        .merge(filters::router())
         .merge(subscriptions::router())
         .merge(favicons::router())
         .merge(images::router())
         .merge(ui::router())
         .with_state(state);
     auth.protect(app).layer(middleware::from_fn(page_headers))
+}
+
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> rusqlite::Result<T> + Send + 'static,
+) -> Result<T, StatusCode> {
+    match tokio::task::spawn_blocking(work).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(error)) => {
+            forge_log::log!("database error: {error}");
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        }
+        Err(error) => {
+            forge_log::log!("background task error: {error}");
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        }
+    }
+}
+
+fn form_value(body: &[u8], name: &str) -> String {
+    url::form_urlencoded::parse(body)
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.into_owned())
+        .unwrap_or_default()
 }
 
 async fn page_headers(request: Request, next: Next) -> Response {

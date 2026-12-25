@@ -1,6 +1,8 @@
+use super::numbered;
 use crate::html::{self, site_icon};
 use crate::pages::articles::{display_title, read_marker};
-use crate::query::QueryError;
+use crate::query::{self, QueryError};
+use crate::store::filters::{CountedRule, MAX_RULES};
 use crate::store::search::FoundRow;
 use auth::Viewer;
 use axum::response::Html;
@@ -120,6 +122,38 @@ const NO_MATCH: Text = Text {
     en: "No articles match.",
     zh: "沒有符合的文章。",
 };
+const RULE_HELP: Text = Text {
+    en: "After you add this rule, articles matching <strong>{q}</strong>, including ones fetched later, stay off the home page.",
+    zh: "新增為過濾規則後，符合「<strong>{q}</strong>」的文章，包括之後抓到的，都不出現在首頁。",
+};
+const ADD_RULE: Text = Text {
+    en: "Add as filter rule",
+    zh: "新增為過濾規則",
+};
+const ALREADY_A_RULE: Text = Text {
+    en: "This search is already a filter rule. ",
+    zh: "這個條件已經是過濾規則。",
+};
+const RULE_ADDED: Text = Text {
+    en: "Filter rule added. Articles filtered: {n}. ",
+    zh: "已新增過濾規則，過濾了 {n} 篇文章。",
+};
+const RULE_ADDED_UNMATCHED: Text = Text {
+    en: "Filter rule added. No articles match yet; ones fetched later will be filtered. ",
+    zh: "已新增過濾規則。目前沒有符合的文章，之後抓到的會被過濾。",
+};
+const MANAGE_RULES: Text = Text {
+    en: "Manage filter rules",
+    zh: "管理過濾規則",
+};
+const NOT_FOR_RULES: Text = Text {
+    en: "A search with <code>date:</code> or <code>is:</code> cannot be a filter rule.",
+    zh: "有 <code>date:</code> 或 <code>is:</code> 的條件不能新增為過濾規則。",
+};
+const TOO_MANY_RULES: Text = Text {
+    en: r#"You can have at most {n} filter rules. <a href="/filters">Delete one</a> to add another."#,
+    zh: r#"過濾規則最多 {n} 條。要新增，請先<a href="/filters">刪除一條</a>。"#,
+};
 const SELECT_PAGE: Text = Text {
     en: "Select this page",
     zh: "全選這一頁",
@@ -209,8 +243,8 @@ const LEAVES_HOME: Text = Text {
     zh: "它們會立刻從首頁移出。之後才抓到的文章不受影響。",
 };
 const MAY_RETURN_HOME: Text = Text {
-    en: "Those from the last 14 days may appear on the home page again. Articles fetched later are not affected.",
-    zh: "最近 14 天內發布的，會重新有機會出現在首頁。之後才抓到的文章不受影響。",
+    en: "Those from the last 14 days that are not filtered may appear on the home page again. Articles fetched later are not affected.",
+    zh: "最近 14 天內發布、而且沒有被過濾的，會重新有機會出現在首頁。之後才抓到的文章不受影響。",
 };
 const BACK: Text = Text {
     en: "Back",
@@ -301,6 +335,14 @@ pub struct SearchView {
     pub notice: Option<Notice>,
     pub outcome: Outcome,
     pub pick_all: bool,
+    pub rule: Option<RuleState>,
+}
+
+pub enum RuleState {
+    Offered,
+    Exists { rule: CountedRule, just_added: bool },
+    DateOrState,
+    Full,
 }
 
 pub struct SiteCount {
@@ -346,10 +388,6 @@ fn status(notice: Notice, lang: Lang) -> String {
     format!(r#"<p role="status">{sentence}</p>"#)
 }
 
-fn numbered(text: Text, number: usize, lang: Lang) -> String {
-    text.get(lang).replace("{n}", &number.to_string())
-}
-
 fn alert(outcome: &Outcome, lang: Lang) -> String {
     let Outcome::Invalid(error) = outcome else {
         return String::new();
@@ -392,8 +430,13 @@ fn results(view: &SearchView, lang: Lang) -> String {
     let Outcome::Found(results) = &view.outcome else {
         return String::new();
     };
+    let rule = view
+        .rule
+        .as_ref()
+        .map(|state| rule_block(state, &view.input.q, lang))
+        .unwrap_or_default();
     if results.total == 0 {
-        return format!(r#"<p class="meta">{}</p>"#, NO_MATCH.get(lang));
+        return format!(r#"<p class="meta">{}</p>{rule}"#, NO_MATCH.get(lang));
     }
     let page = ResultsPage {
         input: &view.input,
@@ -401,7 +444,46 @@ fn results(view: &SearchView, lang: Lang) -> String {
         pick_all: view.pick_all,
         lang,
     };
-    format!("{}{}{}", page.count_line(), page.pick_form(), page.older())
+    format!(
+        "{}{rule}{}{}",
+        page.count_line(),
+        page.pick_form(),
+        page.older()
+    )
+}
+
+fn rule_block(state: &RuleState, raw_query: &str, lang: Lang) -> String {
+    match state {
+        RuleState::Offered => rule_offer(raw_query, lang),
+        RuleState::Exists { rule, just_added } => existing_rule(rule, *just_added, lang),
+        RuleState::DateOrState => format!("<p>{}</p>", NOT_FOR_RULES.get(lang)),
+        RuleState::Full => format!("<p>{}</p>", numbered(TOO_MANY_RULES, MAX_RULES, lang)),
+    }
+}
+
+fn rule_offer(raw_query: &str, lang: Lang) -> String {
+    let q = escape(&query::collapse(raw_query));
+    let help = RULE_HELP.get(lang).replace("{q}", &q);
+    let add = ADD_RULE.get(lang);
+    format!(
+        r#"<form method="post" action="/filters"><input type="hidden" name="q" value="{q}"><p id="filter-help">{help}</p><button type="submit" aria-describedby="filter-help">{add}</button></form>"#
+    )
+}
+
+fn existing_rule(rule: &CountedRule, just_added: bool, lang: Lang) -> String {
+    let (role, sentence) = match (just_added, rule.count) {
+        (false, _) => ("", ALREADY_A_RULE.get(lang).to_owned()),
+        (true, 0) => (
+            r#" role="status""#,
+            RULE_ADDED_UNMATCHED.get(lang).to_owned(),
+        ),
+        (true, count) => (r#" role="status""#, numbered(RULE_ADDED, count, lang)),
+    };
+    format!(
+        r#"<p{role}>{sentence}<a href="/filters#rule-{}">{}</a></p>"#,
+        rule.id,
+        MANAGE_RULES.get(lang)
+    )
 }
 
 struct ResultsPage<'a> {

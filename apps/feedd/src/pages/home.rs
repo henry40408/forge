@@ -18,6 +18,10 @@ const NOTHING_DUE: Text = Text {
     en: r#"Nothing to show right now. New subscriptions appear once they are fetched. For other articles, open a site in <a href="/subscriptions">Subscriptions</a>."#,
     zh: r#"目前沒有要顯示的文章。剛訂閱的網站，抓取完成後就會出現。其他文章從<a href="/subscriptions">管理訂閱</a>點進網站看。"#,
 };
+const HIDDEN_BY_RULES: Text = Text {
+    en: r#" Some articles may be hidden by your <a href="/filters">filter rules</a>."#,
+    zh: r#"有些文章可能被<a href="/filters">過濾規則</a>過濾了。"#,
+};
 const NO_SUBSCRIPTIONS: Text = Text {
     en: r#"No subscriptions yet. Paste a feed URL or import an OPML file in <a href="/subscriptions">Subscriptions</a>."#,
     zh: r#"還沒有任何訂閱。到<a href="/subscriptions">管理訂閱</a>貼上 feed 網址，或匯入 OPML 檔。"#,
@@ -29,7 +33,7 @@ const ALL_SAVED: Text = Text {
 
 pub enum HomeView {
     Cards(Vec<Card>),
-    NothingDue,
+    NothingDue { has_rules: bool },
     NoSubscriptions,
     AllSaved,
 }
@@ -46,14 +50,27 @@ pub fn home_page(viewer: Viewer, view: &HomeView, now: i64) -> Html<String> {
 fn home_body(view: &HomeView, now: i64, lang: Lang) -> String {
     match view {
         HomeView::Cards(cards) => card_list(cards, now, lang),
-        HomeView::NothingDue => notice(NOTHING_DUE, lang),
+        HomeView::NothingDue { has_rules } => nothing_due(*has_rules, lang),
         HomeView::NoSubscriptions => notice(NO_SUBSCRIPTIONS, lang),
         HomeView::AllSaved => notice(ALL_SAVED, lang),
     }
 }
 
+fn nothing_due(has_rules: bool, lang: Lang) -> String {
+    let rules_hint = if has_rules {
+        HIDDEN_BY_RULES.get(lang)
+    } else {
+        ""
+    };
+    paragraph(&format!("{}{rules_hint}", NOTHING_DUE.get(lang)))
+}
+
 fn notice(text: Text, lang: Lang) -> String {
-    format!(r#"<p data-refresh-on-return>{}</p>"#, text.get(lang))
+    paragraph(text.get(lang))
+}
+
+fn paragraph(content: &str) -> String {
+    format!(r#"<p data-refresh-on-return>{content}</p>"#)
 }
 
 fn card_list(cards: &[Card], now: i64, lang: Lang) -> String {
@@ -274,7 +291,14 @@ mod tests {
     #[test]
     fn each_empty_home_says_why_and_reloads_on_back() {
         for (view, text) in [
-            (HomeView::NothingDue, "目前沒有要顯示的文章。"),
+            (
+                HomeView::NothingDue { has_rules: false },
+                "目前沒有要顯示的文章。",
+            ),
+            (
+                HomeView::NothingDue { has_rules: true },
+                "目前沒有要顯示的文章。",
+            ),
             (HomeView::NoSubscriptions, "還沒有任何訂閱。"),
             (HomeView::AllSaved, "所有訂閱都設為只收藏。"),
         ] {
@@ -283,5 +307,14 @@ mod tests {
             assert!(html.contains(&paragraph), "{text}");
             assert!(!html.contains(r#"class="cards""#), "{text}");
         }
+    }
+
+    #[test]
+    fn nothing_due_names_the_filter_rules_only_when_there_are_some() {
+        let link = r#"<a href="/filters">過濾規則</a>過濾了。"#;
+        let with_rules = render(&HomeView::NothingDue { has_rules: true });
+        assert!(with_rules.contains(link), "{with_rules}");
+        let without = render(&HomeView::NothingDue { has_rules: false });
+        assert!(!without.contains(link), "{without}");
     }
 }
