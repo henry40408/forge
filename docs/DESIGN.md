@@ -15,6 +15,8 @@
 - Black, white, and grays plus Swiss flag red `#da291c`
 - Red marks only the top bar, alerts, errors, and focus
 - A card has a rule on top and no box; its title and text are cut after a few lines; only the title and source are links
+- `.picks` is a list with a checkbox before each row; `.bar` above it holds the actions and stays visible while scrolling
+- `<mark>` shows matched text in bold, without a background
 - No shadows, gradients, rounded corners, or decorative images
 - Dark mode follows the system setting
 
@@ -30,8 +32,9 @@
 - The header shows the app name, linked to the app's home page
 - The nav starts with a link to the home page, even though the app name links there too
 - The footer shows the app name and version, only on pages behind login
-- Semantic HTML first, then attributes, then classes: `meta`, `error`, `group`, `icon`, `list`, `muted`, `stack`, `split`, `cards`, `cells`, `visually-hidden`
+- Semantic HTML first, then attributes, then classes: `meta`, `error`, `group`, `icon`, `list`, `muted`, `stack`, `split`, `cards`, `cells`, `picks`, `bar`, `visually-hidden`
 - Content shown in place uses the native `popover` attribute
+- Help that opens and closes uses the native `<details>` element
 - No CSS, JS, `<style>`, `style=`, or inline scripts in apps
 - Every page test calls `ui::assert_contract`
 - `<article data-remember-position>` returns the reader to where they left off
