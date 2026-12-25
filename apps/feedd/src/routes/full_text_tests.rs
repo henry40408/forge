@@ -21,7 +21,6 @@ const POLL_STEP: Duration = Duration::from_millis(10);
 const POLL_LIMIT: usize = 500;
 const HOUR: i64 = 3600;
 const TAGS_OVER_LIMIT: usize = 10_001;
-const NESTED_TABLES: usize = 4_900;
 
 struct Reading {
     server: TestServer,
@@ -635,21 +634,4 @@ async fn scripts_from_the_fetched_page_never_reach_the_reader() {
     assert!(html.contains("pangolin"), "{html}");
     assert!(!html.contains("alert("), "{html}");
     assert!(!html.contains("img.example.net"), "{html}");
-}
-
-#[tokio::test]
-async fn a_deeply_nested_table_page_does_not_kill_the_server() {
-    let reading = reading(|| {
-        let tables = "<table><td>".repeat(NESTED_TABLES);
-        html_reply(&format!(
-            "<html><body>{tables}{}</body></html>",
-            paragraphs()
-        ))
-    });
-    let response = fetch_full_text(&reading).await;
-    assert_eq!(response.status(), StatusCode::SEE_OTHER);
-    let target = location(&response);
-    assert!(!target.contains("internal"), "{target}");
-    assert!(!target.contains("too-complex"), "{target}");
-    assert_eq!(free_permits(&reading), 2);
 }

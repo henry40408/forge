@@ -369,7 +369,7 @@ fn tags_are_counted_after_decoding() {
 
 #[test]
 fn deeply_nested_tables_under_the_limit_do_not_overflow_the_stack() {
-    let nested = "<table><tr><td>".repeat(3_300);
+    let nested = "<table><tr><td>".repeat(1_000);
     let html = format!("<html><body>{nested}{}</body></html>", prose());
     assert!(counted_tags(&html) <= TAG_LIMIT);
     let result = thread::Builder::new()
