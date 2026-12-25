@@ -1,6 +1,10 @@
 mod articles;
 mod favicons;
 mod full_text;
+#[cfg(test)]
+mod full_text_images_tests;
+#[cfg(test)]
+mod full_text_tests;
 mod images;
 mod search;
 #[cfg(test)]

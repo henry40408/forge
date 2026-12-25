@@ -1,3 +1,4 @@
+use crate::full_text::FullTextError;
 use crate::level::Level;
 use crate::net::{FetchError, Fetcher};
 use crate::opml::OpmlError;
@@ -645,4 +646,101 @@ fn long_chinese_texts_keep_their_wording() {
         FetchError::Internal.message(Lang::ZhHant),
         "處理 feed 時發生內部錯誤"
     );
+}
+
+fn article_with_address(app: &App, feed: i64) -> i64 {
+    let article = NewArticle {
+        url: Some("https://example.com/post"),
+        content: "<p>Summary.</p>",
+        ..new_article("full-text", "Full Text Notes", now() - HOUR)
+    };
+    store_article(app, feed, &article)
+}
+
+#[test]
+fn every_full_text_error_has_an_english_message_and_survives_its_code() {
+    let cases = [
+        (
+            FullTextError::Fetch(FetchError::Status(503)),
+            "The server answered HTTP 503",
+            "status-503",
+        ),
+        (
+            FullTextError::Fetch(FetchError::Timeout),
+            "Connection timed out",
+            "timeout",
+        ),
+        (
+            FullTextError::NotPage,
+            "The address is not a web page",
+            "not-page",
+        ),
+        (
+            FullTextError::TooComplex,
+            "The page is too complex",
+            "too-complex",
+        ),
+        (
+            FullTextError::NoText,
+            "No article text found on the page",
+            "no-text",
+        ),
+        (
+            FullTextError::Internal,
+            "Internal error while processing the page",
+            "internal",
+        ),
+    ];
+    for (error, message, code) in cases {
+        assert_eq!(error.message(Lang::En), message, "{code}");
+        assert_eq!(error.code(), code);
+        assert_eq!(FullTextError::from_code(code), Some(error));
+    }
+    assert_eq!(FullTextError::from_code("nope"), None);
+}
+
+#[tokio::test]
+async fn the_full_text_button_is_english() {
+    let app = App::new();
+    let (_user, feed) = alice_feed(&app);
+    let id = article_with_address(&app, feed);
+    let page = english_page(&app, &format!("/articles/{id}")).await;
+    assert!(page.contains(r#"<button type="submit">Get the full text</button>"#));
+}
+
+#[tokio::test]
+async fn a_failed_full_text_fetch_is_explained_on_the_article_in_english() {
+    let app = App::new();
+    let (_user, feed) = alice_feed(&app);
+    let id = article_with_address(&app, feed);
+    let cases = [
+        ("status-404", "The server answered HTTP 404"),
+        ("not-page", "The address is not a web page"),
+        ("too-complex", "The page is too complex"),
+        ("no-text", "No article text found on the page"),
+        ("internal", "Internal error while processing the page"),
+    ];
+    for (code, reason) in cases {
+        let page = english_page(&app, &format!("/articles/{id}?error={code}")).await;
+        let alert =
+            format!(r#"<p role="alert" id="full-text">Could not get the full text: {reason}</p>"#);
+        assert!(page.contains(&alert), "{code}");
+    }
+}
+
+#[tokio::test]
+async fn a_shown_full_text_is_explained_in_english() {
+    let app = App::new();
+    let (_user, feed) = alice_feed(&app);
+    let id = article_with_address(&app, feed);
+    app.state
+        .lock_db()
+        .execute(
+            "INSERT INTO full_texts (article_id, content, fetched_at) VALUES (?1, '<p>Whole.</p>', 1)",
+            [id],
+        )
+        .unwrap();
+    let page = english_page(&app, &format!("/articles/{id}")).await;
+    assert!(page.contains("Full text taken from the original page. It may be incomplete."));
+    assert!(page.contains(r#"<button type="submit">Show the feed version</button>"#));
 }
