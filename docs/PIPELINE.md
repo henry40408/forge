@@ -15,6 +15,7 @@
    - Write the design.
    - List every open question with a recommended answer; review starts at once and assumes the recommendations.
    - Back the design's claims with checks reviewers can run.
+   - For untrusted input, set time and memory limits for every step that processes it, and state which attacks are accepted.
    - Separate High models review it adversarially against the user stories and principles.
    - Frontend work includes an interactive mockup.
    - After review, stop once: the owner answers the questions, approves any mockup, and commits any docs changes.
