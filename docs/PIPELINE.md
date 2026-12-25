@@ -20,11 +20,13 @@
    - After review, stop once: the owner answers the questions, approves any mockup, and commits any docs changes.
 3. Implement (Medium)
    - Split the design into tasks.
+   - Write shared signatures, markup, and field names into one file before subagents start.
    - Low subagents implement and test each task.
    - A large task gets two subagents in parallel: one writes the tests from the design, one writes the code.
    - Split tests that cover several modules among parallel subagents, each in its own worktree.
    - The coder adds no tests of its own; missing tests go back to the test writer.
-   - Once the code is in, the test writer breaks it once per rule and shows that a test fails.
+   - Once the code is in, a separate agent breaks it once per rule, in parallel with review, and shows that a test fails.
+   - Each break runs only the tests of the changed module; run the full suite only when none fails.
    - Before review, the coder runs every check in the design that needs no image build.
 4. Review (High)
    - Review starts when the code is done; it does not wait for the tests.
