@@ -289,7 +289,7 @@ async fn ticked_ids_of_another_user_are_ignored_in_both_directions() {
         redirect(&response),
         params(&[("q", "alpha"), ("marked", "1"), ("as", "read")])
     );
-    assert_eq!(read_ids(&app), [theirs_read, mine]);
+    assert_eq!(read_ids(&app), [mine, theirs_read]);
     let response = post(
         &app,
         &[("q", "alpha"), ("as", "unread"), ("id", &theirs_read_text)],
@@ -299,7 +299,7 @@ async fn ticked_ids_of_another_user_are_ignored_in_both_directions() {
         redirect(&response),
         params(&[("q", "alpha"), ("marked", "0"), ("as", "unread")])
     );
-    assert_eq!(read_ids(&app), [theirs_read, mine]);
+    assert_eq!(read_ids(&app), [mine, theirs_read]);
 }
 
 #[tokio::test]

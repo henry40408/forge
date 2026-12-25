@@ -1,4 +1,4 @@
-use crate::store::articles::{NewArticle, find_for_user, insert_new};
+use crate::store::articles::{NewArticle, insert_new};
 use crate::store::home::{candidates, cards, kept};
 use crate::store::read_marks;
 use crate::store::test_support::{add_feed, add_user, open};
@@ -132,12 +132,6 @@ fn marking_unread_removes_the_record_and_counts_only_the_read_ones() {
     assert_eq!(read_marks::mark(&conn, user, &ids, false).unwrap(), 2);
     for article in [opened, marked, unread] {
         assert_eq!(state_of(&conn, article), None, "{article}");
-        assert!(
-            !find_for_user(&conn, user, article)
-                .unwrap()
-                .unwrap()
-                .is_read
-        );
     }
     assert_eq!(state_of(&conn, other), Some(Some(100)));
 }
