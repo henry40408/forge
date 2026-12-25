@@ -1,3 +1,4 @@
+use crate::net::FEED_LIMIT;
 use html5ever::tendril::{StrTendril, TendrilSink};
 use html5ever::tree_builder::{ElementFlags, NodeOrText, QuirksMode, TreeBuilderOpts, TreeSink};
 use html5ever::{Attribute, ExpandedName, ParseOpts, QualName, local_name, ns, parse_document};
@@ -15,17 +16,17 @@ pub fn exceeds(html: &str, limit: usize) -> bool {
         },
         ..Default::default()
     };
-    let mut parser = parse_document(Counter::default(), options);
+    let mut parser = parse_document(Counter::new(limit), options);
     let mut rest = html;
     while !rest.is_empty() {
         let (piece, after) = rest.split_at(rest.floor_char_boundary(PIECE));
         parser.process(StrTendril::from_slice(piece));
-        if parser.tokenizer.sink.sink.built.get() > limit {
+        if parser.tokenizer.sink.sink.is_over() {
             return true;
         }
         rest = after;
     }
-    parser.finish() > limit
+    parser.finish()
 }
 
 struct Element {
@@ -33,12 +34,35 @@ struct Element {
     holds_html: bool,
 }
 
-#[derive(Default)]
 struct Counter {
+    limit: usize,
     built: Cell<usize>,
+    attribute_bytes: Cell<u64>,
 }
 
 impl Counter {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            built: Cell::new(0),
+            attribute_bytes: Cell::new(0),
+        }
+    }
+
+    fn is_over(&self) -> bool {
+        self.built.get() > self.limit || self.attribute_bytes.get() > FEED_LIMIT
+    }
+
+    fn count_attributes(&self, attrs: &[Attribute]) {
+        let bytes: usize = attrs
+            .iter()
+            .map(|attr| attr.name.local.len() + attr.value.len())
+            .sum();
+        self.built.set(self.built.get() + attrs.len());
+        self.attribute_bytes
+            .set(self.attribute_bytes.get() + bytes as u64);
+    }
+
     fn unnamed() -> Rc<Element> {
         Rc::new(Element {
             name: QualName::new(None, ns!(), local_name!("")),
@@ -49,11 +73,11 @@ impl Counter {
 
 impl TreeSink for Counter {
     type Handle = Rc<Element>;
-    type Output = usize;
+    type Output = bool;
     type ElemName<'a> = ExpandedName<'a>;
 
-    fn finish(self) -> usize {
-        self.built.get()
+    fn finish(self) -> bool {
+        self.is_over()
     }
 
     fn create_element(
@@ -62,7 +86,8 @@ impl TreeSink for Counter {
         attrs: Vec<Attribute>,
         flags: ElementFlags,
     ) -> Self::Handle {
-        self.built.set(self.built.get() + 1 + attrs.len());
+        self.built.set(self.built.get() + 1);
+        self.count_attributes(&attrs);
         Rc::new(Element {
             name,
             holds_html: flags.mathml_annotation_xml_integration_point,
@@ -115,7 +140,9 @@ impl TreeSink for Counter {
 
     fn append_doctype_to_document(&self, _: StrTendril, _: StrTendril, _: StrTendril) {}
 
-    fn add_attrs_if_missing(&self, _: &Self::Handle, _: Vec<Attribute>) {}
+    fn add_attrs_if_missing(&self, _: &Self::Handle, attrs: Vec<Attribute>) {
+        self.count_attributes(&attrs);
+    }
 
     fn remove_from_parent(&self, _: &Self::Handle) {}
 

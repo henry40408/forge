@@ -1,5 +1,6 @@
 use crate::built_size::exceeds;
 use crate::full_text::{FullTextError, Page, extract};
+use crate::net::FEED_LIMIT;
 use std::time::{Duration, Instant};
 use url::Url;
 
@@ -95,5 +96,39 @@ fn hostile_page_is_refused_early() {
 #[test]
 fn page_within_the_tag_limit_but_over_this_one_is_too_complex() {
     let html = article(&recreating(200, 200));
+    assert_eq!(extract_html(html), Err(FullTextError::TooComplex));
+}
+
+#[test]
+fn attributes_merged_into_the_body_are_counted() {
+    assert_built("<body a><body b c><body d>", SHELL + 4);
+}
+
+#[test]
+fn attribute_bytes_may_reach_the_page_size_limit_but_not_pass_it() {
+    let most = usize::try_from(FEED_LIMIT).unwrap() - "title".len();
+    let page = |length: usize| format!("<p title={}>", "x".repeat(length));
+    assert!(!exceeds(&page(most), 25_000));
+    assert!(exceeds(&page(most + 1), 25_000));
+}
+
+#[test]
+fn long_attribute_copied_into_every_paragraph_is_too_complex() {
+    let html = format!(
+        "<body><p><b title={}>x{}",
+        "x".repeat(50_000),
+        "<p>xy, z".repeat(300)
+    );
+    assert_eq!(extract_html(html), Err(FullTextError::TooComplex));
+}
+
+#[test]
+fn article_that_blows_up_only_after_extraction_is_too_complex() {
+    let html = format!(
+        "<body><div>{}x{}</div>",
+        formatting("b", 200).replace("class", "title"),
+        "<br><br>xy, z".repeat(200)
+    );
+    assert!(!exceeds(&html, 25_000));
     assert_eq!(extract_html(html), Err(FullTextError::TooComplex));
 }

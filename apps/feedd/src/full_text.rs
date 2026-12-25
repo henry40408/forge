@@ -170,5 +170,9 @@ fn readable(html: String, url: &Url) -> Result<String, FullTextError> {
     if article.text_content.trim().is_empty() {
         return Err(FullTextError::NoText);
     }
-    Ok(article.content.to_string())
+    let content = article.content.to_string();
+    if built_size::exceeds(&content, BUILT_LIMIT) {
+        return Err(FullTextError::TooComplex);
+    }
+    Ok(content)
 }
