@@ -1836,7 +1836,7 @@ pub(crate) mod tests {
                 )
                 .unwrap();
                 conn.execute(
-                    "INSERT INTO read_articles (article_id, read_at) VALUES (last_insert_rowid(), ?1)",
+                    "INSERT INTO read_articles (article_id, opened_at) VALUES (last_insert_rowid(), ?1)",
                     [start + read_offset],
                 )
                 .unwrap();

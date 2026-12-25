@@ -4,8 +4,11 @@ pub mod feeds;
 pub mod home;
 pub mod levels;
 pub mod read_marks;
+#[allow(dead_code)]
+pub mod search;
 pub mod sites;
 pub mod subscriptions;
+pub mod texts;
 
 #[cfg(test)]
 pub mod test_support {

@@ -1,10 +1,11 @@
+use super::texts;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 const FEED_FIRST_PAGE_SQL: &str = "SELECT a.id, a.title, a.published_at, r.article_id IS NOT NULL FROM articles a LEFT JOIN read_articles r ON r.article_id = a.id WHERE a.feed_id = ?2 AND EXISTS (SELECT 1 FROM feeds f WHERE f.id = ?2 AND f.user_id = ?1) ORDER BY a.published_at DESC, a.id DESC LIMIT ?3";
 
 const FEED_NEXT_PAGE_SQL: &str = "SELECT a.id, a.title, a.published_at, r.article_id IS NOT NULL FROM articles a LEFT JOIN read_articles r ON r.article_id = a.id WHERE a.feed_id = ?2 AND EXISTS (SELECT 1 FROM feeds f WHERE f.id = ?2 AND f.user_id = ?1) AND (a.published_at, a.id) < (?3, ?4) ORDER BY a.published_at DESC, a.id DESC LIMIT ?5";
 
-const FIND_SQL: &str = "SELECT a.id, a.feed_id, f.title, f.url, a.title, a.url, a.published_at, a.content, r.article_id IS NOT NULL FROM articles a JOIN feeds f ON f.id = a.feed_id LEFT JOIN read_articles r ON r.article_id = a.id WHERE f.user_id = ?1 AND a.id = ?2";
+const FIND_SQL: &str = "SELECT a.id, a.feed_id, f.title, f.url, a.title, a.url, a.published_at, a.content FROM articles a JOIN feeds f ON f.id = a.feed_id WHERE f.user_id = ?1 AND a.id = ?2";
 
 const INSERT_ARTICLE_SQL: &str = "INSERT INTO articles (feed_id, dedup_key, title, url, published_at, fetched_at, content) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT (feed_id, dedup_key) DO NOTHING";
 
@@ -20,6 +21,20 @@ pub struct NewArticle<'a> {
 pub struct Cursor {
     pub published_at: i64,
     pub id: i64,
+}
+
+impl Cursor {
+    pub fn parse(raw: &str) -> Option<Cursor> {
+        let (published_at, id) = raw.split_once('.')?;
+        Some(Cursor {
+            published_at: published_at.parse().ok()?,
+            id: id.parse().ok()?,
+        })
+    }
+
+    pub fn to_param(&self) -> String {
+        format!("{}.{}", self.published_at, self.id)
+    }
 }
 
 pub struct ArticleSummary {
@@ -49,7 +64,6 @@ pub struct FeedArticle {
 pub struct Article {
     pub summary: ArticleSummary,
     pub content: String,
-    pub is_read: bool,
 }
 
 pub fn insert_new(conn: &Connection, feed_id: i64, article: &NewArticle) -> rusqlite::Result<bool> {
@@ -65,7 +79,11 @@ pub fn insert_new(conn: &Connection, feed_id: i64, article: &NewArticle) -> rusq
             article.content
         ],
     )?;
-    Ok(inserted > 0)
+    if inserted == 0 {
+        return Ok(false);
+    }
+    texts::insert(conn, conn.last_insert_rowid(), article.content)?;
+    Ok(true)
 }
 
 pub fn list_for_feed(conn: &Connection, page: &FeedPage) -> rusqlite::Result<Vec<FeedArticle>> {
@@ -108,7 +126,6 @@ pub fn find_for_user(
         Ok(Article {
             summary: summary_from_row(row)?,
             content: row.get(7)?,
-            is_read: row.get(8)?,
         })
     })
     .optional()
@@ -241,7 +258,7 @@ mod tests {
         insert_article(&conn, alices, "b", 20);
         insert_article(&conn, bobs, "a", 10);
         insert_article(&conn, bobs, "b", 20);
-        read_marks::mark(&conn, alice, read_id, 1).unwrap();
+        read_marks::open(&conn, alice, read_id, 1).unwrap();
         let for_alice = list_for_feed(&conn, &feed_page(alice, alices, None, 50)).unwrap();
         let for_bob = list_for_feed(&conn, &feed_page(bob, bobs, None, 50)).unwrap();
         let flags =

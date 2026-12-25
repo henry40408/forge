@@ -70,10 +70,9 @@ fn item(article: &FeedArticle, lang: Lang) -> String {
 
 fn older_link(feed_id: i64, cursor: &Cursor, lang: Lang) -> String {
     format!(
-        r#"<nav aria-label="{}"><a href="/sites/{feed_id}?before={}.{}">{}</a></nav>"#,
+        r#"<nav aria-label="{}"><a href="/sites/{feed_id}?before={}">{}</a></nav>"#,
         PAGES.get(lang),
-        cursor.published_at,
-        cursor.id,
+        cursor.to_param(),
         OLDER.get(lang)
     )
 }
