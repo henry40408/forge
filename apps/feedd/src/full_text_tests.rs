@@ -1,6 +1,6 @@
 use crate::full_text::{FullTextError, Page, extract, fetch};
-use crate::net::FetchError;
 use crate::net::test_server::{Reply, TestServer, endless, redirect, response};
+use crate::net::{FEED_LIMIT, FetchError};
 use encoding_rs::BIG5;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
@@ -273,23 +273,24 @@ fn an_unknown_header_charset_leaves_the_meta_charset_to_decide() {
     );
 }
 
-fn head_with_meta_ending_at(end: usize) -> String {
-    let meta = r#"<meta charset="big5">"#;
-    let around = "<html><head><!---->".len();
-    let padding = "x".repeat(end - around - meta.len());
-    format!("<!--{padding}-->{meta}")
+fn document_with_charset_label_ending_at(end: usize) -> String {
+    let meta = "<meta charset=big5>";
+    let around = "<html><head><!---->".len() + meta.len() - ">".len();
+    let padding = "x".repeat(end - around);
+    let document = chinese_document(&format!("<!--{padding}-->{meta}"));
+    assert_eq!(document.find("big5>").unwrap() + "big5".len(), end);
+    document
 }
 
 #[test]
-fn a_meta_charset_near_the_end_of_the_first_4096_bytes_counts() {
-    let document = chinese_document(&head_with_meta_ending_at(SCAN_WINDOW));
-    assert_eq!(document.find(r#"big5">"#).unwrap() + 6, SCAN_WINDOW);
+fn a_meta_charset_ending_at_byte_4096_counts() {
+    let document = document_with_charset_label_ending_at(SCAN_WINDOW);
     assert_decodes(big5(&document), HTML);
 }
 
 #[test]
-fn a_meta_charset_after_the_first_4096_bytes_is_ignored() {
-    let document = chinese_document(&head_with_meta_ending_at(SCAN_WINDOW + 200));
+fn a_meta_charset_reaching_past_byte_4096_is_ignored() {
+    let document = document_with_charset_label_ending_at(SCAN_WINDOW + 1);
     let result = extract(page(big5(&document), Some(HTML)));
     assert!(
         !result
@@ -404,6 +405,12 @@ fn a_page_without_any_text_has_no_article() {
 }
 
 #[test]
+fn a_page_whose_article_is_blank_has_no_text() {
+    let html = document("", r#"<p><img src="a.png" alt="a"></p>"#);
+    assert_eq!(extract_html(html), Err(FullTextError::NoText));
+}
+
+#[test]
 fn a_very_short_article_is_not_refused() {
     let content = extract_html(document("", "<p>Short note.</p>")).unwrap();
     assert!(content.contains("Short note."), "{content}");
@@ -481,6 +488,25 @@ fn a_page_over_the_size_limit_is_passed_through_as_too_large() {
         fetch_from(&server, "/post"),
         Err(FullTextError::Fetch(FetchError::TooLarge))
     );
+}
+
+#[test]
+fn a_page_one_byte_over_ten_mebibytes_is_too_large() {
+    let body = vec![b'x'; usize::try_from(FEED_LIMIT).unwrap() + 1];
+    let server = serve(move || html_reply(&body, "text/plain"));
+    assert_eq!(
+        fetch_from(&server, "/post"),
+        Err(FullTextError::Fetch(FetchError::TooLarge))
+    );
+}
+
+#[test]
+fn a_page_is_asked_for_without_conditions() {
+    let server = serve(|| html_reply(plain_document().as_bytes(), HTML));
+    fetch_from(&server, "/post").unwrap();
+    let request = &server.requests()[0];
+    assert_eq!(request.header("if-none-match"), None);
+    assert_eq!(request.header("if-modified-since"), None);
 }
 
 #[test]

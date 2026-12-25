@@ -686,6 +686,24 @@ mod tests {
         );
     }
 
+    fn kept_image(scope: ProxyScope, src: &str) -> bool {
+        restrict_to_proxy(&format!(r#"<img src="{src}">"#), scope).contains(src)
+    }
+
+    #[test]
+    fn a_full_text_scope_keeps_only_images_with_its_fetch_time() {
+        let scope = || ProxyScope::new(ARTICLE_ID, Some(100));
+        assert!(kept_image(scope(), "/images/7/0?full=100"));
+        assert!(!kept_image(scope(), "/images/7/0"));
+    }
+
+    #[test]
+    fn a_feed_scope_keeps_no_image_with_a_query() {
+        let scope = || ProxyScope::new(ARTICLE_ID, None);
+        assert!(kept_image(scope(), "/images/7/0"));
+        assert!(!kept_image(scope(), "/images/7/0?full=100"));
+    }
+
     const FOOTNOTED: &str = r##"<p>Claim<sup id="r1"><a href="#n1">1</a></sup>.</p><ol><li id="n1"><p>Source. <a href="#r1">↩</a></p></li></ol>"##;
 
     fn note_pair(article_id: i64) -> String {

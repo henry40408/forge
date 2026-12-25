@@ -155,6 +155,46 @@ fn saving_leaves_the_feed_content_untouched() {
     assert_eq!(article.content, FEED_CONTENT);
 }
 
+fn article_row(conn: &Connection) -> String {
+    conn.query_row(
+        "SELECT json_array(id, feed_id, dedup_key, title, url, published_at, fetched_at, content) FROM articles",
+        [],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+#[test]
+fn saving_changes_nothing_in_the_article_row() {
+    let mut seeded = seeded();
+    let before = article_row(&seeded.conn);
+    let alice = seeded.alice;
+    assert!(save_as(&mut seeded, alice, FULL_CONTENT));
+    assert_eq!(article_row(&seeded.conn), before);
+}
+
+fn opened_at(conn: &Connection) -> i64 {
+    conn.query_row("SELECT opened_at FROM read_articles", [], |row| row.get(0))
+        .unwrap()
+}
+
+#[test]
+fn saving_and_deleting_keep_when_the_article_was_opened() {
+    let mut seeded = seeded();
+    seeded
+        .conn
+        .execute(
+            "INSERT INTO read_articles (article_id, opened_at) VALUES (?1, 7)",
+            [seeded.article],
+        )
+        .unwrap();
+    let alice = seeded.alice;
+    assert!(save_as(&mut seeded, alice, FULL_CONTENT));
+    assert_eq!(opened_at(&seeded.conn), 7);
+    assert!(delete(&mut seeded.conn, alice, seeded.article).unwrap());
+    assert_eq!(opened_at(&seeded.conn), 7);
+}
+
 #[test]
 fn the_article_text_follows_the_saved_full_text() {
     let seeded = saved();

@@ -9,9 +9,10 @@ use axum::http::header::{HeaderValue, LOCATION};
 use axum::http::{Request, StatusCode};
 use axum::response::Response;
 use rusqlite::Connection;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::Duration;
+use tokio::sync::Semaphore;
 
 const FEED_CONTENT: &str =
     "<p>axolotl summary from the feed, long enough to be shown as the excerpt on a home card.</p>";
@@ -20,6 +21,7 @@ const PERMIT_PROBE: Duration = Duration::from_millis(100);
 const POLL_STEP: Duration = Duration::from_millis(10);
 const POLL_LIMIT: usize = 500;
 const HOUR: i64 = 3600;
+const LONG_WAIT: Duration = Duration::from_secs(24 * 3600);
 const TAGS_OVER_LIMIT: usize = 10_001;
 
 struct Reading {
@@ -209,6 +211,22 @@ async fn an_article_without_full_text_offers_the_fetch_button_above_the_original
 }
 
 #[tokio::test]
+async fn an_article_with_long_feed_content_offers_the_button_too() {
+    let reading = reading(full_page);
+    reading
+        .app
+        .state
+        .lock_db()
+        .execute(
+            "UPDATE articles SET content = ?1",
+            [paragraphs().repeat(20)],
+        )
+        .unwrap();
+    let html = shown(&reading).await;
+    assert!(html.contains(&fetch_form(reading.article)), "{html}");
+}
+
+#[tokio::test]
 async fn a_successful_fetch_redirects_to_the_article() {
     let reading = reading(full_page);
     let response = fetch_full_text(&reading).await;
@@ -316,6 +334,35 @@ async fn a_fetch_waits_for_a_free_permit_before_asking_the_origin() {
     drop(held);
     assert_eq!(pending.await.status(), StatusCode::SEE_OTHER);
     assert_eq!(reading.app.count("full_texts"), 1);
+}
+
+#[tokio::test]
+async fn a_permit_is_held_while_the_page_is_downloaded() {
+    let shared: Arc<OnceLock<Arc<Semaphore>>> = Arc::default();
+    let free_during_download = Arc::new(AtomicUsize::new(usize::MAX));
+    let seen = Arc::clone(&shared);
+    let free = Arc::clone(&free_during_download);
+    let reading = reading(move || {
+        let permits = seen.get().unwrap().available_permits();
+        free.store(permits, Ordering::SeqCst);
+        full_page()
+    });
+    assert!(
+        shared
+            .set(Arc::clone(&reading.app.state.full_text_permits))
+            .is_ok()
+    );
+    fetch_full_text(&reading).await;
+    assert_eq!(free_during_download.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn waiting_for_a_permit_has_no_time_limit() {
+    let reading = reading(full_page);
+    let permits = Arc::clone(&reading.app.state.full_text_permits);
+    let _held = permits.acquire_many_owned(2).await.unwrap();
+    let waited = tokio::time::timeout(LONG_WAIT, fetch_full_text(&reading)).await;
+    assert!(waited.is_err());
 }
 
 #[tokio::test]
