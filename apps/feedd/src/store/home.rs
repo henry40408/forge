@@ -12,7 +12,7 @@ pub(crate) use is_less;
 const CANDIDATES_SQL: &str = concat!(
     "WITH sites AS MATERIALIZED (SELECT f.id, row_number() OVER (ORDER BY f.id) - 1 AS rank, f.counting_since, f.level = 'now' AS is_now, ",
     is_less!(),
-    " AS is_less FROM feeds f WHERE f.user_id = :user AND f.level <> 'saved') SELECT a.id, a.feed_id, s.rank, s.is_now, s.is_less FROM sites s JOIN articles a ON a.id IN (SELECT x.id FROM articles x LEFT JOIN read_articles r ON r.article_id = x.id WHERE x.feed_id = s.id AND x.published_at >= :start - 14 * 86400 AND (x.fetched_at < :start OR x.fetched_at <= s.counting_since) AND (r.article_id IS NULL OR r.opened_at >= :start) ORDER BY x.published_at DESC, x.id DESC LIMIT 30) ORDER BY a.feed_id, a.published_at DESC, a.id DESC"
+    " AS is_less FROM feeds f WHERE f.user_id = :user AND f.level <> 'saved') SELECT id, feed_id, rank, is_now, is_less FROM (SELECT a.id, a.feed_id, s.rank, s.is_now, s.is_less, a.published_at, row_number() OVER (PARTITION BY a.feed_id ORDER BY a.published_at DESC, a.id DESC) AS place FROM sites s CROSS JOIN articles a ON a.feed_id = s.id LEFT JOIN read_articles r ON r.article_id = a.id WHERE a.published_at >= :start - 14 * 86400 AND (a.fetched_at < :start OR a.fetched_at <= s.counting_since) AND (r.article_id IS NULL OR r.opened_at >= :start)) WHERE place <= 30 ORDER BY feed_id, published_at DESC, id DESC"
 );
 
 const KEPT_SQL: &str = "SELECT a.id, a.feed_id FROM read_articles r JOIN articles a ON a.id = r.article_id JOIN feeds f ON f.id = a.feed_id WHERE f.user_id = :user AND f.level <> 'saved' AND r.opened_at >= :start - 600 AND r.opened_at < :start AND a.published_at >= :start - 14 * 86400 ORDER BY a.published_at DESC, a.id DESC LIMIT 30";
@@ -206,7 +206,7 @@ mod tests {
     }
 
     #[test]
-    fn candidates_use_the_feed_index() {
+    fn candidates_never_read_the_article_rows() {
         let conn = open();
         let mut statement = conn
             .prepare(&format!("EXPLAIN QUERY PLAN {CANDIDATES_SQL}"))
@@ -219,7 +219,10 @@ mod tests {
             .map(Result::unwrap)
             .collect();
         let plan = details.join("\n");
-        assert!(plan.contains("articles_by_feed_published"), "{plan}");
+        let searched = "SEARCH a USING COVERING INDEX articles_by_feed_published (feed_id=? AND published_at>?)";
+        assert!(plan.contains(searched), "{plan}");
+        assert_eq!(plan.matches("SEARCH a ").count(), 1, "{plan}");
+        assert!(!plan.contains("SCAN a"), "{plan}");
     }
 
     const DAY: i64 = 86_400;
@@ -450,6 +453,33 @@ mod tests {
             .map(|age| add_dated(&conn, feed, START - 100 - age, START - 100))
             .collect();
         assert_eq!(candidate_ids(&conn, user), newest_first[..30]);
+    }
+
+    #[test]
+    fn of_35_articles_with_one_date_the_30_highest_ids_are_candidates() {
+        let conn = open();
+        let user = add_user(&conn, "alice");
+        let feed = add_feed(&conn, user, URL);
+        let mut ids: Vec<i64> = (0..35)
+            .map(|key| add_article(&conn, feed, &key.to_string()))
+            .collect();
+        ids.reverse();
+        assert_eq!(candidate_ids(&conn, user), ids[..30]);
+    }
+
+    #[test]
+    fn each_site_has_its_own_30_articles() {
+        let conn = open();
+        let user = add_user(&conn, "alice");
+        let mut newest = Vec::new();
+        for url in [URL, OTHER_URL] {
+            let feed = add_feed(&conn, user, url);
+            let ids: Vec<i64> = (0..35)
+                .map(|age| add_dated(&conn, feed, START - 100 - age, START - 100))
+                .collect();
+            newest.extend_from_slice(&ids[..30]);
+        }
+        assert_eq!(candidate_ids(&conn, user), newest);
     }
 
     #[test]
