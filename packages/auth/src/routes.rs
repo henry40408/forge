@@ -2733,7 +2733,7 @@ pub(crate) mod tests {
         let body = &reply.body;
         assert!(body.contains("Safari · iOS"));
         assert!(!body.contains("Firefox · Linux"));
-        assert_eq!(body.matches("這個裝置").count(), 1);
+        assert_eq!(body.matches("這個瀏覽器").count(), 1);
         let current_at = body.find("Chrome · macOS").unwrap();
         let other_at = body.find("Safari · iOS").unwrap();
         assert!(current_at < other_at);
@@ -2758,8 +2758,8 @@ pub(crate) mod tests {
         let reply = show_account(&app, &mine, "/account").await;
         assert_eq!(reply.status, StatusCode::OK);
         assert!(!reply.body.contains("Safari · iOS"));
-        assert!(reply.body.contains("沒有其他登入中的裝置。"));
-        assert!(!reply.body.contains("登出其他所有裝置"));
+        assert!(reply.body.contains("沒有其他登入中的瀏覽器。"));
+        assert!(!reply.body.contains("登出其他所有瀏覽器"));
     }
 
     #[tokio::test]
@@ -2767,9 +2767,9 @@ pub(crate) mod tests {
         let app = TestApp::new(None);
         let cookie = app.session_cookie_for("alice");
         let cases = [
-            ("password", "密碼已更改，其他裝置都已登出。"),
-            ("device", "已登出 1 個裝置。"),
-            ("others", "其他裝置都已登出。"),
+            ("password", "密碼已更改，其他瀏覽器都已登出。"),
+            ("device", "已登出 1 個瀏覽器。"),
+            ("others", "其他瀏覽器都已登出。"),
         ];
         for (done, text) in cases {
             let reply = show_account(&app, &cookie, &format!("/account?done={done}")).await;
@@ -2997,7 +2997,7 @@ pub(crate) mod tests {
         assert_eq!(app.session_count(), 1);
         assert!(is_signed_in(&app, &rotated).await);
         let page = show_account(&app, &rotated, "/account?done=password").await;
-        assert!(page.body.contains("密碼已更改，其他裝置都已登出。"));
+        assert!(page.body.contains("密碼已更改，其他瀏覽器都已登出。"));
     }
 
     #[tokio::test]
