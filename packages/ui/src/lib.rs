@@ -34,4 +34,5 @@ pub const CLASSES: &[&str] = &[
     "picks",
     "bar",
     "visually-hidden",
+    "state",
 ];

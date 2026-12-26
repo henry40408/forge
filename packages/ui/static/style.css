@@ -49,6 +49,8 @@
   --focus-offset: 2px;
   --control-height: 2.75rem;
   --icon-size: 1rem;
+  --state-size: 0.75em;
+  --state-offset: calc((var(--leading-body) * 1em - 0.75em) / 2);
   --cell-min: 8rem;
   --note-width: min(24rem, 100vw - 2 * var(--gutter));
 }
@@ -301,6 +303,43 @@ time {
   font-weight: var(--weight-bold);
 }
 
+.state {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  margin: 0;
+  color: var(--color-text);
+  font-size: var(--text-base);
+  font-weight: var(--weight-bold);
+}
+
+.state::before {
+  content: "";
+  flex: none;
+  margin-top: var(--state-offset);
+  width: var(--state-size);
+  height: var(--state-size);
+  border: var(--rule-strong) solid currentColor;
+  background: currentColor;
+}
+
+.state.muted {
+  color: var(--color-muted);
+}
+
+.state.muted::before {
+  background: none;
+}
+
+.state.error {
+  color: var(--color-accent);
+}
+
+p.state {
+  margin-bottom: var(--space-2);
+  font-size: var(--text-xl);
+}
+
 .icon {
   display: inline-block;
   width: var(--icon-size);
@@ -352,6 +391,7 @@ span:has(> .icon:first-child) > :not(.icon) {
 
 .list > li > div {
   flex-basis: 100%;
+  min-width: 0;
 }
 
 @media (min-width: 48rem) {
@@ -785,6 +825,10 @@ form:has(> .bar) {
   border-bottom: var(--rule-hair) solid var(--color-rule);
 }
 
+.picks label {
+  margin: 0;
+}
+
 .picks > li > input {
   margin-top: calc(var(--space-1) / 2);
 }
@@ -808,7 +852,7 @@ form:has(> .bar) {
 }
 
 @media (min-width: 64rem) {
-  .picks > li {
+  .picks > li:has(> .meta) {
     grid-template-columns: auto var(--fill-track) var(--aside-column);
     grid-template-rows: auto var(--fill-track);
   }
