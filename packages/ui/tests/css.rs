@@ -610,6 +610,19 @@ fn values_of(selector: &str, property: &str) -> Vec<(Option<String>, String)> {
 }
 
 #[test]
+fn a_read_only_field_is_monospace_so_that_similar_letters_differ() {
+    assert_declared(
+        "input[readonly]",
+        None,
+        &[("font-family", "var(--font-mono)")],
+    );
+    let all = rules();
+    let field = position_in(&all, "input", None);
+    let read_only = position_in(&all, "input[readonly]", None);
+    assert!(field < read_only, "the font of every input must come first");
+}
+
+#[test]
 fn cards_are_a_plain_list_with_a_hair_rule_over_each_card() {
     assert_declared(
         ".cards",

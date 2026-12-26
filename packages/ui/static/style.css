@@ -656,6 +656,10 @@ input::placeholder {
   opacity: 1;
 }
 
+input[readonly] {
+  font-family: var(--font-mono);
+}
+
 input[type="file"] {
   padding: var(--space-1);
 }
