@@ -203,12 +203,29 @@ fn stop_does_not_wait_for_a_clean_up() {
     assert_eq!(written, 1_000);
 }
 
+fn wait_while_blocking_writes(db: &Mutex<Connection>, done: impl Fn(&Connection) -> bool) -> bool {
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(30) {
+        let conn = lock_db(db);
+        if done(&conn) {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(50));
+        drop(conn);
+        thread::sleep(Duration::from_millis(1));
+    }
+    false
+}
+
 #[test]
 fn a_clean_up_makes_progress_while_the_queue_is_never_quiet() {
-    let (db, log, writer) = start_with_expired_rows(1_000, 1, 600_000);
-    assert!(wait_until(Duration::from_secs(30), || expired(&db) == 0));
+    let (db, log, writer) = start_with_expired_rows(1_000, 1, 400_000);
+    let cleaned = "SELECT count(*) = 0 FROM logs WHERE at = 1";
+    assert!(wait_while_blocking_writes(&db, |conn| conn
+        .query_row(cleaned, [], |row| row.get(0))
+        .unwrap()));
     let written = number(&db, "SELECT count(*) FROM logs WHERE at > 1");
-    assert!(written < 600_000, "cleaned only after the queue was empty");
+    assert!(written < 400_000, "cleaned only after the queue was empty");
     log.stop();
     join(writer);
 }
