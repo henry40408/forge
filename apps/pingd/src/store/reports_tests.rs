@@ -1,3 +1,4 @@
+use super::checks::Signal;
 use super::reports::{self, LogState, PAGE};
 use super::support_tests::*;
 use super::{checks, projects};
@@ -39,7 +40,12 @@ fn a_full_last_page_has_no_older_one() {
 fn a_report_whose_body_is_still_to_come_is_stored_as_cut_off() {
     let mut home = home();
     let check = add_check(&mut home.conn, home.project, "backup");
-    checks::report(&mut home.conn, check, (ReportKind::Done, true), NOW).unwrap();
+    let signal = Signal {
+        kind: ReportKind::Done,
+        exit_code: None,
+        body_follows: true,
+    };
+    checks::report(&mut home.conn, check, signal, NOW).unwrap();
     let page = reports::page(&home.conn, check, None).unwrap();
     assert_eq!(page.reports[0].log_state, LogState::CutOff);
     assert!(page.reports[0].log.is_empty());

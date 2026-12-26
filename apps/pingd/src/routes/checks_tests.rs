@@ -163,6 +163,30 @@ async fn reports_are_listed_newest_first_with_their_duration() {
 }
 
 #[tokio::test]
+async fn a_failed_report_shows_its_exit_code_when_it_has_one() {
+    let seed = seeded(State::Failed);
+    seed.report(&Report {
+        failed: true,
+        ..Report::default()
+    });
+    seed.report(&Report {
+        failed: true,
+        exit_code: Some(23),
+        ..Report::default()
+    });
+    let cases = [
+        (Lang::ZhHant, "失敗（exit code 23）", "失敗"),
+        (Lang::En, "Failed (exit code 23)", "Failed"),
+    ];
+    for (lang, with_code, without_code) in cases {
+        let page = seed.app.get_in(USER, &seed.path, lang).await;
+        page.assert_state("p", " error", without_code);
+        page.assert_state("span", " error", with_code);
+        page.assert_state("span", " error", without_code);
+    }
+}
+
+#[tokio::test]
 async fn an_open_run_is_listed_as_started() {
     let seed = seeded(State::Running);
     let page = seed.page().await;
@@ -289,12 +313,22 @@ fn assert_address(page: &Page, address: &str) {
         "no address {address} in {}",
         page.body
     );
-    page.assert_shows(&format!(
-        "./backup.sh && curl -fsS -m 10 --retry 5 {address}"
-    ));
-    page.assert_shows(&format!("curl -fsS -m 10 --retry 5 {address}/start"));
-    page.assert_shows("tail -c 10240 /tmp/backup.log");
-    page.assert_shows(&format!("--data-binary @- {address}$result"));
+    let one_line = format!("./backup.sh; curl -fsS -m 10 --retry 5 {address}/$?");
+    let with_log = [
+        format!("curl -fsS -m 10 --retry 5 {address}/start"),
+        "./backup.sh > /tmp/backup.log 2>&1".to_owned(),
+        "code=$?".to_owned(),
+        format!(
+            "tail -c 10240 /tmp/backup.log | curl -fsS -m 10 --retry 5 --data-binary @- {address}/$code"
+        ),
+    ]
+    .join("\n");
+    for example in [one_line, with_log] {
+        page.assert_has(&format!(
+            r#"<pre tabindex="0">{}</pre>"#,
+            ui::escape(&example)
+        ));
+    }
 }
 
 #[tokio::test]
@@ -306,6 +340,30 @@ async fn the_report_address_uses_the_external_address() {
     page.assert_lacks("elsewhere.example");
     page.assert_shows("回報網址");
     page.assert_shows("知道這個網址的人都能回報。外流時換一個，舊的立即失效。");
+}
+
+#[tokio::test]
+async fn the_report_examples_are_explained_in_both_languages() {
+    let seed = seeded(State::New);
+    let cases = [
+        (
+            Lang::ZhHant,
+            "在工作後面加上這一行，成功和失敗都會回報：",
+            "也回報開始，並附上 log：",
+            "網址的最後是 exit code：0 是完成，1 到 255 是失敗。",
+        ),
+        (
+            Lang::En,
+            "Add this after your job to report success and failure:",
+            "Also report the start, with a log:",
+            "The address ends with the exit code: 0 is done, 1 to 255 is failed.",
+        ),
+    ];
+    for (lang, one_line, with_log, ending) in cases {
+        let page = seed.app.get_in(USER, &seed.path, lang).await;
+        page.assert_in_order(&[one_line, "./backup.sh;", with_log, "code=$?", ending]);
+        page.assert_has(&format!(r#"<p class="meta">{ending}</p>"#));
+    }
 }
 
 #[tokio::test]

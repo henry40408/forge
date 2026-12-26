@@ -54,6 +54,7 @@ const MIGRATIONS: &[&str] = &[
     auth::MIGRATIONS[2],
     include_str!("../migrations/0001_pingd.sql"),
     include_str!("../migrations/0002_ntfy_login.sql"),
+    include_str!("../migrations/0003_exit_code.sql"),
 ];
 
 const DRAIN_LIMIT: Duration = Duration::from_secs(4);

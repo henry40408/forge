@@ -180,7 +180,7 @@ async fn other_methods_get_405_and_store_nothing() {
         Method::PATCH,
     ];
     for method in methods {
-        for suffix in ["", "/start", "/fail"] {
+        for suffix in ["", "/start", "/fail", "/1"] {
             let path = format!("{}{suffix}", app.address);
             let answer = app.send(method.clone(), &path, Body::empty()).await;
             assert_eq!(
@@ -221,6 +221,49 @@ async fn a_malformed_address_is_not_found() {
     ];
     for path in paths {
         assert_eq!(app.get(&path).await, StatusCode::NOT_FOUND, "{path}");
+    }
+    app.assert_nothing_stored();
+}
+
+#[tokio::test]
+async fn an_address_ending_in_an_exit_code_stores_its_result_code_and_log() {
+    let padded = format!("{}7", "0".repeat(100));
+    let cases = [
+        ("0", false, None),
+        ("000", false, None),
+        ("1", true, Some(1)),
+        ("007", true, Some(7)),
+        (padded.as_str(), true, Some(7)),
+        ("255", true, Some(255)),
+    ];
+    for (ending, failed, exit_code) in cases {
+        let app = App::new();
+        let path = format!("{}/{ending}", app.address);
+        let answer = app.send(Method::POST, &path, "the log").await;
+        assert_eq!(answer.status, StatusCode::OK, "{ending}");
+        let stored = app.reports();
+        assert_eq!(
+            (
+                stored[0].failed,
+                stored[0].exit_code,
+                stored[0].log.as_slice()
+            ),
+            (failed, exit_code, &b"the log"[..]),
+            "{ending}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_ending_that_is_not_an_exit_code_is_not_found() {
+    let app = App::new();
+    let long = "1".repeat(1_000);
+    let endings = [
+        "256", "+1", "-1", "1.0", "1x", "%31", "\u{ff11}", &long, "", "1/",
+    ];
+    for ending in endings {
+        let path = format!("{}/{ending}", app.address);
+        assert_eq!(app.get(&path).await, StatusCode::NOT_FOUND, "{ending}");
     }
     app.assert_nothing_stored();
 }

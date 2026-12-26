@@ -57,6 +57,10 @@ const DONE: Text = Text {
     en: "Done",
     zh: "完成",
 };
+const FAILED_WITH_CODE: Text = Text {
+    en: "Failed (exit code {})",
+    zh: "失敗（exit code {}）",
+};
 const STARTED: Text = Text {
     en: "Started",
     zh: "開始",
@@ -122,12 +126,16 @@ const ADDRESS_UNSET: Text = Text {
     zh: "admin 還沒設定對外網址。先確認排程工作連得到這個網址。",
 };
 const SIMPLE: Text = Text {
-    en: "Add this to the end of your job to report when it is done:",
-    zh: "在工作的最後加上這一行，完成時就會回報：",
+    en: "Add this after your job to report success and failure:",
+    zh: "在工作後面加上這一行，成功和失敗都會回報：",
 };
 const FULL: Text = Text {
-    en: "Also report the start and failures, with a log:",
-    zh: "也回報開始和失敗，並附上 log：",
+    en: "Also report the start, with a log:",
+    zh: "也回報開始，並附上 log：",
+};
+const ENDING: Text = Text {
+    en: "The address ends with the exit code: 0 is done, 1 to 255 is failed.",
+    zh: "網址的最後是 exit code：0 是完成，1 到 255 是失敗。",
 };
 const LEAK: Text = Text {
     en: "Anyone who knows this address can report. If it leaks, renew it; the old one stops working at once.",
@@ -326,11 +334,7 @@ fn running_line(view: &CheckView, lang: Lang) -> String {
 }
 
 fn report_line(report: &Report, lang: Lang) -> String {
-    let label = if report.failed {
-        state_mark("span", FAILED.get(lang), " error")
-    } else {
-        state_mark("span", DONE.get(lang), "")
-    };
+    let label = result_mark(report, lang);
     let took = report
         .took
         .map(|took| {
@@ -347,6 +351,17 @@ fn report_line(report: &Report, lang: Lang) -> String {
         time_element(report.at),
         log_part(report, lang)
     )
+}
+
+fn result_mark(report: &Report, lang: Lang) -> String {
+    if !report.failed {
+        return state_mark("span", DONE.get(lang), "");
+    }
+    let label = match report.exit_code {
+        Some(code) => fill(FAILED_WITH_CODE, lang, &[&code.to_string()]),
+        None => FAILED.get(lang).to_owned(),
+    };
+    state_mark("span", &label, " error")
 }
 
 fn log_part(report: &Report, lang: Lang) -> String {
@@ -442,22 +457,21 @@ fn how_to_report(view: &CheckView, lang: Lang) -> String {
 }
 
 fn commands(link: &str, lang: Lang) -> String {
-    let simple = format!("./backup.sh &amp;&amp; curl -fsS -m 10 --retry 5 {link}");
+    let simple = format!("./backup.sh; curl -fsS -m 10 --retry 5 {link}/$?");
     let full = [
         format!("curl -fsS -m 10 --retry 5 {link}/start"),
-        "if ./backup.sh &gt; /tmp/backup.log 2&gt;&amp;1".to_owned(),
-        "then result=".to_owned(),
-        "else result=/fail".to_owned(),
-        "fi".to_owned(),
+        "./backup.sh &gt; /tmp/backup.log 2&gt;&amp;1".to_owned(),
+        "code=$?".to_owned(),
         format!(
-            "tail -c 10240 /tmp/backup.log | curl -fsS -m 10 --retry 5 --data-binary @- {link}$result"
+            "tail -c 10240 /tmp/backup.log | curl -fsS -m 10 --retry 5 --data-binary @- {link}/$code"
         ),
     ]
     .join("\n");
     format!(
-        r#"<p>{}</p><pre tabindex="0">{simple}</pre><p>{}</p><pre tabindex="0">{full}</pre>"#,
+        r#"<p>{}</p><pre tabindex="0">{simple}</pre><p>{}</p><pre tabindex="0">{full}</pre><p class="meta">{}</p>"#,
         SIMPLE.get(lang),
-        FULL.get(lang)
+        FULL.get(lang),
+        ENDING.get(lang)
     )
 }
 

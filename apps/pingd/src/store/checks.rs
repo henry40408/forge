@@ -36,6 +36,12 @@ pub enum Reported {
     End(i64),
 }
 
+pub struct Signal {
+    pub kind: ReportKind,
+    pub exit_code: Option<u8>,
+    pub body_follows: bool,
+}
+
 struct ScheduleColumns<'a> {
     by_cron: bool,
     every: i64,
@@ -337,24 +343,25 @@ pub fn pause(conn: &mut Connection, id: i64, now: i64) -> rusqlite::Result<bool>
 pub fn report(
     conn: &mut Connection,
     id: i64,
-    (kind, body_follows): (ReportKind, bool),
+    signal: Signal,
     now: i64,
 ) -> rusqlite::Result<Option<Reported>> {
     let transaction = conn.transaction()?;
     let Some(check) = load(&transaction, id)? else {
         return Ok(None);
     };
-    let outcome = events::report(&check.subject, kind, now);
+    let outcome = events::report(&check.subject, signal.kind, now);
     apply(&transaction, id, &outcome, now)?;
-    let reported = match kind {
+    let reported = match signal.kind {
         ReportKind::Start => Reported::Start,
         ReportKind::Done | ReportKind::Fail => {
             let new = NewReport {
                 check_id: id,
                 at: now,
-                failed: kind == ReportKind::Fail,
+                failed: signal.kind == ReportKind::Fail,
+                exit_code: signal.exit_code,
                 took: outcome.took,
-                log_state: if body_follows {
+                log_state: if signal.body_follows {
                     LogState::CutOff
                 } else {
                     LogState::Complete

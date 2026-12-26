@@ -1,0 +1,1 @@
+ALTER TABLE reports ADD COLUMN exit_code INTEGER;

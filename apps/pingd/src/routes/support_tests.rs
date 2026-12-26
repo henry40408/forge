@@ -231,6 +231,7 @@ fn times(state: State) -> Times {
 pub struct Report<'a> {
     pub at: i64,
     pub failed: bool,
+    pub exit_code: Option<u8>,
     pub took: Option<i64>,
     pub log: &'a [u8],
     pub log_state: i64,
@@ -241,6 +242,7 @@ impl Default for Report<'_> {
         Report {
             at: NOW - HOUR,
             failed: false,
+            exit_code: None,
             took: None,
             log: b"",
             log_state: 0,
@@ -447,15 +449,16 @@ impl App {
     pub fn report(&self, check: i64, report: &Report) -> i64 {
         let conn = lock_db(&self.state.db);
         conn.execute(
-            "INSERT INTO reports (check_id, at, failed, took, log, log_state)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO reports (check_id, at, failed, took, log, log_state, exit_code)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 check,
                 report.at,
                 report.failed,
                 report.took,
                 report.log,
-                report.log_state
+                report.log_state,
+                report.exit_code
             ],
         )
         .unwrap();

@@ -18,10 +18,15 @@ fn send_every_kind_of_request(server: &Server) {
         address.clone(),
         format!("{address}/start"),
         format!("{address}/fail"),
+        format!("{address}/1"),
     ] {
         assert_eq!(report(server, &format!("POST {path}")), "HTTP/1.1 200 OK");
     }
-    for path in [format!("/ping/{UNKNOWN}"), format!("{address}/x/y")] {
+    for path in [
+        format!("/ping/{UNKNOWN}"),
+        format!("{address}/x/y"),
+        format!("{address}/256"),
+    ] {
         assert_eq!(
             report(server, &format!("GET {path}")),
             "HTTP/1.1 404 Not Found"

@@ -131,7 +131,7 @@ fn a_report_and_a_pause_read_by_index() {
         .uuid;
     plans(&mut home.conn, |conn| {
         checks::id_of(conn, uuid).unwrap();
-        checks::report(conn, check, (ReportKind::Fail, false), NOW + 1).unwrap();
+        report(conn, check, ReportKind::Fail, NOW + 1);
         checks::pause(conn, check, NOW + 2).unwrap();
     });
 }

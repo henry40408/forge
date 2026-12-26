@@ -17,6 +17,7 @@ pub struct Report {
     pub id: i64,
     pub at: i64,
     pub failed: bool,
+    pub exit_code: Option<u8>,
     pub took: Option<i64>,
     pub log: Vec<u8>,
     pub log_state: LogState,
@@ -32,20 +33,23 @@ pub(super) struct NewReport {
     pub check_id: i64,
     pub at: i64,
     pub failed: bool,
+    pub exit_code: Option<u8>,
     pub took: Option<i64>,
     pub log_state: LogState,
 }
 
 pub(super) fn add(conn: &Connection, new: &NewReport) -> rusqlite::Result<i64> {
     conn.prepare(
-        "INSERT INTO reports (check_id, at, failed, took, log_state) VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO reports (check_id, at, failed, took, log_state, exit_code) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
     )?
     .execute(params![
         new.check_id,
         new.at,
         new.failed,
         new.took,
-        new.log_state as i64
+        new.log_state as i64,
+        new.exit_code
     ])?;
     let id = conn.last_insert_rowid();
     conn.prepare(
@@ -59,7 +63,7 @@ pub(super) fn add(conn: &Connection, new: &NewReport) -> rusqlite::Result<i64> {
 pub fn page(conn: &Connection, check: i64, before: Option<i64>) -> rusqlite::Result<Page> {
     let mut reports = conn
         .prepare(
-            "SELECT id, at, failed, took, log, log_state FROM reports \
+            "SELECT id, at, failed, took, log, log_state, exit_code FROM reports \
              WHERE check_id = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3",
         )?
         .query_map(
@@ -81,6 +85,7 @@ fn report(row: &Row) -> rusqlite::Result<Report> {
         took: row.get(3)?,
         log: row.get::<_, Option<Vec<u8>>>(4)?.unwrap_or_default(),
         log_state: log_state(5, row.get(5)?)?,
+        exit_code: row.get(6)?,
     })
 }
 

@@ -1,5 +1,5 @@
 use super::channels::{self, Service};
-use super::checks::{self, MAX_PER_PROJECT, Reported};
+use super::checks::{self, MAX_PER_PROJECT, Reported, Signal};
 use super::support_tests::*;
 use super::{Saved, deliveries, reports};
 use crate::checks::events::{self, ReportKind};
@@ -46,7 +46,7 @@ fn a_pause_keeps_the_alert_when_one_channel_already_has_it() {
     let (mut home, check) = one();
     let first = add_channel(&mut home.conn, home.project, "first");
     add_channel(&mut home.conn, home.project, "second");
-    checks::report(&mut home.conn, check, (ReportKind::Fail, false), NOW).unwrap();
+    report(&mut home.conn, check, ReportKind::Fail, NOW);
     home.conn
         .execute("DELETE FROM deliveries WHERE channel_id = ?1", [first])
         .unwrap();
@@ -60,7 +60,7 @@ fn a_pause_forgets_the_alert_when_no_channel_has_it() {
     let (mut home, check) = one();
     add_channel(&mut home.conn, home.project, "first");
     add_channel(&mut home.conn, home.project, "second");
-    checks::report(&mut home.conn, check, (ReportKind::Fail, false), NOW).unwrap();
+    report(&mut home.conn, check, ReportKind::Fail, NOW);
     pause(&mut home.conn, check, NOW + 1);
     assert!(!times(&home.conn, check).alerted);
 }
@@ -211,6 +211,21 @@ fn a_done_report_is_stored_with_the_time_the_run_took() {
 }
 
 #[test]
+fn the_exit_code_of_a_report_is_stored_with_it() {
+    let (mut home, check) = one();
+    let signal = Signal {
+        kind: ReportKind::Fail,
+        exit_code: Some(23),
+        body_follows: false,
+    };
+    checks::report(&mut home.conn, check, signal, NOW).unwrap();
+    report(&mut home.conn, check, ReportKind::Fail, NOW + 1);
+    let page = reports::page(&home.conn, check, None).unwrap();
+    let codes: Vec<Option<u8>> = page.reports.iter().map(|report| report.exit_code).collect();
+    assert_eq!(codes, [None, Some(23)]);
+}
+
+#[test]
 fn a_failure_is_notified_once_and_the_recovery_once() {
     let (mut home, check) = one();
     report(&mut home.conn, check, ReportKind::Fail, NOW);
@@ -228,7 +243,12 @@ fn a_failure_is_notified_once_and_the_recovery_once() {
 fn a_report_for_a_deleted_check_changes_nothing() {
     let (mut home, check) = one();
     checks::delete(&home.conn, check).unwrap();
-    let reported = checks::report(&mut home.conn, check, (ReportKind::Done, false), NOW);
+    let signal = Signal {
+        kind: ReportKind::Done,
+        exit_code: None,
+        body_follows: false,
+    };
+    let reported = checks::report(&mut home.conn, check, signal, NOW);
     assert_eq!(reported.unwrap(), None);
     assert!(!checks::pause(&mut home.conn, check, NOW).unwrap());
     let changed = checks::change(&mut home.conn, check, |s| events::resume(s, NOW), NOW);
