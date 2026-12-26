@@ -50,3 +50,14 @@ WORKDIR /data
 ENV HUSHD_ADDR=0.0.0.0:8080 HUSHD_DNS_ADDR=0.0.0.0:53 HUSHD_DATABASE=/data/hushd.sqlite3
 EXPOSE 8080 53/udp 53/tcp
 ENTRYPOINT ["/hushd"]
+
+FROM scratch AS pingd
+ARG TARGETARCH
+COPY --from=build /out/${TARGETARCH}/pingd /pingd
+COPY LICENSE.txt packages/auth/LICENSE-SecLists /licenses/
+COPY --from=build --chown=65532:65532 /out/data /data
+USER 65532:65532
+WORKDIR /data
+ENV PINGD_ADDR=0.0.0.0:8080 PINGD_DATABASE=/data/pingd.sqlite3
+EXPOSE 8080
+ENTRYPOINT ["/pingd"]

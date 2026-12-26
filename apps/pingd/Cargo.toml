@@ -1,0 +1,26 @@
+[package]
+name = "pingd"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+axum = { workspace = true, features = ["http1", "tokio", "query"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "signal", "sync"] }
+tower = { workspace = true, features = ["util"] }
+reqwest = { workspace = true, features = ["rustls-no-provider", "http2"] }
+rustls = { workspace = true, features = ["aws-lc-rs", "std", "tls12"] }
+webpki-roots = { workspace = true }
+jiff = { workspace = true, features = ["std", "tzdb-bundle-always"] }
+croner = { workspace = true, features = ["std", "jiff"] }
+uuid = { workspace = true, features = ["std", "v4"] }
+url = { workspace = true }
+rusqlite = { workspace = true }
+auth = { workspace = true }
+db-migrate = { workspace = true }
+ui = { workspace = true }
+forge-log = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util", "io-util"] }
+ui = { workspace = true, features = ["contract"] }

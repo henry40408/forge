@@ -11,7 +11,7 @@ variable "LATEST" {
 }
 
 group "default" {
-  targets = ["feedd", "hushd"]
+  targets = ["feedd", "hushd", "pingd"]
 }
 
 target "feedd" {
@@ -38,6 +38,21 @@ target "hushd" {
   tags = concat(
     ["ghcr.io/henry40408/hushd:${VERSION}"],
     LATEST ? ["ghcr.io/henry40408/hushd:latest"] : [],
+  )
+  labels = {
+    "org.opencontainers.image.source" = "https://github.com/henry40408/forge"
+  }
+}
+
+target "pingd" {
+  target    = "pingd"
+  platforms = ["linux/amd64", "linux/arm64"]
+  args = {
+    FORGE_VERSION = COMMIT == "" ? VERSION : "${VERSION} (${substr(COMMIT, 0, 7)})"
+  }
+  tags = concat(
+    ["ghcr.io/henry40408/pingd:${VERSION}"],
+    LATEST ? ["ghcr.io/henry40408/pingd:latest"] : [],
   )
   labels = {
     "org.opencontainers.image.source" = "https://github.com/henry40408/forge"
