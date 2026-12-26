@@ -55,7 +55,7 @@ fn fetch_form(lang: Lang) -> String {
         Lang::En => "Get the full text",
     };
     format!(
-        r#"<form method="post" action="/articles/7/full-text"><button type="submit">{label}</button></form>"#
+        r#"<form method="post" action="/articles/7/full-text" data-replace-page="full-text"><button type="submit">{label}</button></form>"#
     )
 }
 
@@ -92,7 +92,7 @@ fn shown_full_text_is_a_note_and_the_way_back() {
     for (lang, note, label) in cases {
         let html = render(FullTextState::Shown, lang);
         let expected = format!(
-            r#"<p class="meta">{note}</p><form method="post" action="/articles/7/full-text/delete"><button type="submit">{label}</button></form>"#
+            r#"<p class="meta">{note}</p><form method="post" action="/articles/7/full-text/delete" data-replace-page="full-text"><button type="submit">{label}</button></form>"#
         );
         assert_eq!(between_body_and_original_link(&html), expected);
     }

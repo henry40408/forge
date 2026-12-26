@@ -134,13 +134,13 @@ async fn shown(reading: &Reading) -> String {
 
 fn fetch_form(article: i64) -> String {
     format!(
-        r#"<form method="post" action="/articles/{article}/full-text"><button type="submit">抓取全文</button></form>"#
+        r#"<form method="post" action="/articles/{article}/full-text" data-replace-page="full-text"><button type="submit">抓取全文</button></form>"#
     )
 }
 
 fn delete_form(article: i64) -> String {
     format!(
-        r#"<p class="meta">這是從原網頁抓取的全文，可能不完整。</p><form method="post" action="/articles/{article}/full-text/delete"><button type="submit">改回 feed 的內容</button></form>"#
+        r#"<p class="meta">這是從原網頁抓取的全文，可能不完整。</p><form method="post" action="/articles/{article}/full-text/delete" data-replace-page="full-text"><button type="submit">改回 feed 的內容</button></form>"#
     )
 }
 

@@ -163,7 +163,7 @@ fn full_text_alert(error: &FullTextError, lang: Lang) -> String {
 
 fn post_button(action: &str, label: &str) -> String {
     format!(
-        r#"<form method="post" action="{action}"><button type="submit">{label}</button></form>"#
+        r#"<form method="post" action="{action}" data-replace-page="full-text"><button type="submit">{label}</button></form>"#
     )
 }
 

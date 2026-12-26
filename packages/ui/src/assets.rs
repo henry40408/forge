@@ -9,11 +9,13 @@ const LOCAL_TIME: &str = include_str!("../static/local-time.js");
 const READING_POSITION: &str = include_str!("../static/reading-position.js");
 const REFRESH_ON_RETURN: &str = include_str!("../static/refresh-on-return.js");
 const PICK_ROWS: &str = include_str!("../static/pick-rows.js");
+const REPLACE_PAGE: &str = include_str!("../static/replace-page.js");
 const STYLE_VERSION: u64 = content_version(STYLE.as_bytes());
 const LOCAL_TIME_VERSION: u64 = content_version(LOCAL_TIME.as_bytes());
 const READING_POSITION_VERSION: u64 = content_version(READING_POSITION.as_bytes());
 const REFRESH_ON_RETURN_VERSION: u64 = content_version(REFRESH_ON_RETURN.as_bytes());
 const PICK_ROWS_VERSION: u64 = content_version(PICK_ROWS.as_bytes());
+const REPLACE_PAGE_VERSION: u64 = content_version(REPLACE_PAGE.as_bytes());
 const VERSIONED: &str = "public, max-age=31536000, immutable";
 const UNVERSIONED: &str = "no-cache";
 
@@ -24,6 +26,7 @@ pub fn router<S: Clone + Send + Sync + 'static>() -> Router<S> {
         .route("/ui/reading-position.js", get(reading_position))
         .route("/ui/refresh-on-return.js", get(refresh_on_return))
         .route("/ui/pick-rows.js", get(pick_rows))
+        .route("/ui/replace-page.js", get(replace_page))
 }
 
 pub fn style_href() -> String {
@@ -46,6 +49,10 @@ pub fn pick_rows_href() -> String {
     format!("/ui/pick-rows.js?{}", pick_rows_query())
 }
 
+pub fn replace_page_href() -> String {
+    format!("/ui/replace-page.js?{}", replace_page_query())
+}
+
 fn style_query() -> String {
     format!("v={STYLE_VERSION:016x}")
 }
@@ -64,6 +71,10 @@ fn refresh_on_return_query() -> String {
 
 fn pick_rows_query() -> String {
     format!("v={PICK_ROWS_VERSION:016x}")
+}
+
+fn replace_page_query() -> String {
+    format!("v={REPLACE_PAGE_VERSION:016x}")
 }
 
 const fn content_version(bytes: &[u8]) -> u64 {
@@ -100,6 +111,11 @@ async fn refresh_on_return(RawQuery(query): RawQuery) -> Response {
 async fn pick_rows(RawQuery(query): RawQuery) -> Response {
     let cache = cache_policy(query, &pick_rows_query());
     static_file("text/javascript; charset=utf-8", PICK_ROWS, cache)
+}
+
+async fn replace_page(RawQuery(query): RawQuery) -> Response {
+    let cache = cache_policy(query, &replace_page_query());
+    static_file("text/javascript; charset=utf-8", REPLACE_PAGE, cache)
 }
 
 fn cache_policy(query: Option<String>, current: &str) -> &'static str {
@@ -171,6 +187,10 @@ mod tests {
             pick_rows_href(),
             format!("/ui/pick-rows.js?v={}", file_version("pick-rows.js"))
         );
+        assert_eq!(
+            replace_page_href(),
+            format!("/ui/replace-page.js?v={}", file_version("replace-page.js"))
+        );
     }
 
     #[tokio::test]
@@ -196,6 +216,8 @@ mod tests {
         assert_eq!(script.headers()[CACHE_CONTROL], VERSIONED);
         let script = pick_rows(RawQuery(Some(pick_rows_query()))).await;
         assert_eq!(script.headers()[CACHE_CONTROL], VERSIONED);
+        let script = replace_page(RawQuery(Some(replace_page_query()))).await;
+        assert_eq!(script.headers()[CACHE_CONTROL], VERSIONED);
         for query in [None, Some("v=0".to_owned()), Some(local_time_query())] {
             let response = style(RawQuery(query.clone())).await;
             assert_eq!(response.headers()[CACHE_CONTROL], UNVERSIONED, "{query:?}");
@@ -204,6 +226,8 @@ mod tests {
             let response = refresh_on_return(RawQuery(query.clone())).await;
             assert_eq!(response.headers()[CACHE_CONTROL], UNVERSIONED, "{query:?}");
             let response = pick_rows(RawQuery(query.clone())).await;
+            assert_eq!(response.headers()[CACHE_CONTROL], UNVERSIONED, "{query:?}");
+            let response = replace_page(RawQuery(query.clone())).await;
             assert_eq!(response.headers()[CACHE_CONTROL], UNVERSIONED, "{query:?}");
         }
         let response = local_time(RawQuery(Some(reading_position_query()))).await;
