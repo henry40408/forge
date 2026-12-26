@@ -11,6 +11,8 @@
 - System fonts only; two weights; five sizes plus a smaller icon letter
 - Flush left, ragged right; nothing centered or justified
 - One column; on wide screens `.split` puts the heading beside the content, `.cards` places items side by side, the first ones larger, and `.cells` places the parts of each list row side by side
+- On the widest screens the first six `.cards` sit three in a row and the rest four; this layout belongs to article lists
+- `.numbers` shows up to four key figures, in one row on wide screens; it shares no layout with `.cards`
 - No horizontal page scroll from 320px
 - Black, white, and grays plus Swiss flag red `#da291c`
 - Red marks only the top bar, alerts, errors, and focus
@@ -36,7 +38,7 @@
 - The nav starts with a link to the home page, even though the app name links there too
 - On narrow screens the nav opens from a menu button in the header
 - The footer shows the app name and version, only on pages behind login
-- Semantic HTML first, then attributes, then classes: `meta`, `error`, `group`, `icon`, `list`, `muted`, `stack`, `split`, `cards`, `cells`, `picks`, `bar`, `visually-hidden`
+- Semantic HTML first, then attributes, then classes: `meta`, `error`, `group`, `icon`, `list`, `muted`, `stack`, `split`, `cards`, `numbers`, `cells`, `picks`, `bar`, `visually-hidden`
 - Content shown in place uses the native `popover` attribute
 - Help that opens and closes uses the native `<details>` element
 - No CSS, JS, `<style>`, `style=`, or inline scripts in apps
