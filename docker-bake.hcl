@@ -21,8 +21,9 @@ target "deps" {
 }
 
 target "feedd" {
-  target    = "feedd"
-  platforms = ["linux/amd64", "linux/arm64"]
+  target     = "feedd"
+  platforms  = ["linux/amd64", "linux/arm64"]
+  cache-from = ["type=gha"]
   args = {
     FORGE_VERSION = COMMIT == "" ? VERSION : "${VERSION} (${substr(COMMIT, 0, 7)})"
   }
@@ -36,8 +37,9 @@ target "feedd" {
 }
 
 target "hushd" {
-  target    = "hushd"
-  platforms = ["linux/amd64", "linux/arm64"]
+  target     = "hushd"
+  platforms  = ["linux/amd64", "linux/arm64"]
+  cache-from = ["type=gha"]
   args = {
     FORGE_VERSION = COMMIT == "" ? VERSION : "${VERSION} (${substr(COMMIT, 0, 7)})"
   }
@@ -51,8 +53,9 @@ target "hushd" {
 }
 
 target "pingd" {
-  target    = "pingd"
-  platforms = ["linux/amd64", "linux/arm64"]
+  target     = "pingd"
+  platforms  = ["linux/amd64", "linux/arm64"]
+  cache-from = ["type=gha"]
   args = {
     FORGE_VERSION = COMMIT == "" ? VERSION : "${VERSION} (${substr(COMMIT, 0, 7)})"
   }
