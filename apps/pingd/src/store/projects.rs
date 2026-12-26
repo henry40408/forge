@@ -1,4 +1,5 @@
-use super::{Saved, checks};
+use super::Saved;
+use super::checks::{self, Check};
 use crate::checks::status::Status;
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -10,13 +11,49 @@ pub struct Project {
     pub name: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Overview {
     pub project: Project,
-    pub checks: i64,
-    pub health: Health,
+    pub tally: Tally,
+    pub bad: Vec<BadCheck>,
     pub undelivered: i64,
     pub has_problem: bool,
+}
+
+impl Overview {
+    pub fn health(&self) -> Health {
+        Health::of(&self.tally)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BadCheck {
+    pub check: Check,
+    pub status: Status,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Tally {
+    pub bad: i64,
+    pub normal: i64,
+    pub not_reported: i64,
+    pub paused: i64,
+}
+
+impl Tally {
+    pub fn total(&self) -> i64 {
+        self.bad + self.normal + self.not_reported + self.paused
+    }
+
+    fn add(&mut self, status: Status) {
+        let count = match status {
+            _ if status.is_bad() => &mut self.bad,
+            Status::New => &mut self.not_reported,
+            Status::Paused => &mut self.paused,
+            _ => &mut self.normal,
+        };
+        *count += 1;
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,21 +66,17 @@ pub enum Health {
 }
 
 impl Health {
-    fn of(statuses: &[Status]) -> Health {
-        let bad = statuses.iter().filter(|status| status.is_bad()).count();
-        if bad > 0 {
-            return Health::Problems(bad as i64);
+    fn of(tally: &Tally) -> Health {
+        if tally.bad > 0 {
+            return Health::Problems(tally.bad);
         }
-        if statuses.is_empty() {
+        if tally.total() == 0 {
             return Health::NoChecks;
         }
-        if statuses.iter().all(|&status| status == Status::Paused) {
+        if tally.paused == tally.total() {
             return Health::AllPaused;
         }
-        let has_reported = statuses
-            .iter()
-            .any(|status| matches!(status, Status::Normal | Status::Running));
-        if has_reported {
+        if tally.normal > 0 {
             return Health::Normal;
         }
         Health::NotReported
@@ -60,8 +93,8 @@ pub fn overviews(conn: &Connection, user: i64, now: i64) -> rusqlite::Result<Vec
         .map(|project| overview(conn, project, now))
         .collect::<rusqlite::Result<Vec<_>>>()?;
     overviews.sort_by(|left, right| {
-        (!left.health.has_problems(), &left.project.name)
-            .cmp(&(!right.health.has_problems(), &right.project.name))
+        (!left.health().has_problems(), &left.project.name)
+            .cmp(&(!right.health().has_problems(), &right.project.name))
     });
     Ok(overviews)
 }
@@ -78,20 +111,30 @@ fn of_user(conn: &Connection, user: i64) -> rusqlite::Result<Vec<Project>> {
 }
 
 fn overview(conn: &Connection, project: Project, now: i64) -> rusqlite::Result<Overview> {
-    let all = checks::of_project(conn, project.id)?;
-    let statuses: Vec<Status> = all
-        .iter()
-        .map(|check| &check.subject)
-        .map(|subject| Status::of(&subject.times, subject.paused, now))
-        .collect();
+    let (tally, bad) = judge(checks::of_project(conn, project.id)?, now);
     let (undelivered, has_problem) = delivery_trouble(conn, project.id)?;
     Ok(Overview {
         project,
-        checks: all.len() as i64,
-        health: Health::of(&statuses),
+        tally,
+        bad,
         undelivered,
         has_problem,
     })
+}
+
+fn judge(checks: Vec<Check>, now: i64) -> (Tally, Vec<BadCheck>) {
+    let mut tally = Tally::default();
+    let mut bad = Vec::new();
+    for check in checks {
+        let subject = &check.subject;
+        let status = Status::of(&subject.times, subject.paused, now);
+        tally.add(status);
+        if status.is_bad() {
+            bad.push(BadCheck { check, status });
+        }
+    }
+    bad.sort_by(|left, right| left.check.name.cmp(&right.check.name));
+    (tally, bad)
 }
 
 fn delivery_trouble(conn: &Connection, project: i64) -> rusqlite::Result<(i64, bool)> {

@@ -1,9 +1,10 @@
 use super::channels::{self, Problem, Service};
-use super::projects::{self, Health, MAX_PER_USER, Overview};
+use super::projects::{self, Health, MAX_PER_USER, Overview, Tally};
 use super::support_tests::*;
 use super::{Saved, checks, deliveries};
 use crate::checks::Event;
 use crate::checks::events::ReportKind;
+use crate::checks::status::Status;
 
 #[test]
 fn a_project_is_found_only_by_its_owner() {
@@ -111,7 +112,7 @@ fn overview(home: &Home, now: i64) -> Overview {
 }
 
 #[test]
-fn an_overview_counts_failed_and_overdue_checks_at_the_given_moment() {
+fn an_overview_tallies_its_checks_at_the_given_moment() {
     let mut home = home();
     let late = add_check(&mut home.conn, home.project, "late");
     let failed = add_check(&mut home.conn, home.project, "failed");
@@ -122,24 +123,55 @@ fn an_overview_counts_failed_and_overdue_checks_at_the_given_moment() {
     report(&mut home.conn, paused, ReportKind::Fail, NOW);
     pause(&mut home.conn, paused, NOW);
     let before = overview(&home, DEADLINE - 1);
-    assert_eq!((before.checks, before.health), (4, Health::Problems(1)));
-    assert_eq!(overview(&home, DEADLINE).health, Health::Problems(2));
+    let tally = Tally {
+        bad: 1,
+        normal: 1,
+        not_reported: 1,
+        paused: 1,
+    };
+    assert_eq!(before.tally, tally);
+    assert_eq!(before.tally.total(), 4);
+    assert_eq!(before.health(), Health::Problems(1));
+    let after = overview(&home, DEADLINE);
+    let tally = Tally {
+        bad: 2,
+        normal: 0,
+        ..tally
+    };
+    assert_eq!(after.tally, tally);
+    assert_eq!(after.health(), Health::Problems(2));
+}
+
+#[test]
+fn an_overview_lists_its_bad_checks_by_name_with_their_status() {
+    let mut home = home();
+    let late = add_check(&mut home.conn, home.project, "late");
+    let failed = add_check(&mut home.conn, home.project, "failed");
+    add_check(&mut home.conn, home.project, "new");
+    done(&mut home.conn, late, NOW);
+    report(&mut home.conn, failed, ReportKind::Fail, NOW);
+    let bad: Vec<(i64, Status)> = overview(&home, DEADLINE)
+        .bad
+        .iter()
+        .map(|bad| (bad.check.id, bad.status))
+        .collect();
+    assert_eq!(bad, [(failed, Status::Failed), (late, Status::Late)]);
 }
 
 #[test]
 fn an_overview_without_problems_says_what_the_checks_have_reported() {
     let mut home = home();
-    assert_eq!(overview(&home, NOW).health, Health::NoChecks);
+    assert_eq!(overview(&home, NOW).health(), Health::NoChecks);
     let first = add_check(&mut home.conn, home.project, "first");
     let second = add_check(&mut home.conn, home.project, "second");
-    assert_eq!(overview(&home, NOW).health, Health::NotReported);
+    assert_eq!(overview(&home, NOW).health(), Health::NotReported);
     pause(&mut home.conn, first, NOW);
-    assert_eq!(overview(&home, NOW).health, Health::NotReported);
+    assert_eq!(overview(&home, NOW).health(), Health::NotReported);
     pause(&mut home.conn, second, NOW);
-    assert_eq!(overview(&home, NOW).health, Health::AllPaused);
+    assert_eq!(overview(&home, NOW).health(), Health::AllPaused);
     let third = add_check(&mut home.conn, home.project, "third");
     done(&mut home.conn, third, NOW);
-    assert_eq!(overview(&home, NOW).health, Health::Normal);
+    assert_eq!(overview(&home, NOW).health(), Health::Normal);
 }
 
 #[test]
@@ -147,7 +179,7 @@ fn a_running_check_counts_as_reported() {
     let mut home = home();
     let check = add_check(&mut home.conn, home.project, "job");
     report(&mut home.conn, check, ReportKind::Start, NOW);
-    assert_eq!(overview(&home, NOW).health, Health::Normal);
+    assert_eq!(overview(&home, NOW).health(), Health::Normal);
 }
 
 #[test]

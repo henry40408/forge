@@ -1,5 +1,5 @@
-use super::status::{status_mark, times};
-use super::{SENTENCE_GAP, alert, counted, status_note};
+use super::status::check_state;
+use super::{channels_alert, counted, status_note};
 use crate::checks::status::Status;
 use crate::html;
 use crate::store::channels::Row;
@@ -9,10 +9,6 @@ use auth::Viewer;
 use axum::response::Html;
 use ui::{Lang, Text, escape};
 
-const ALL_PROJECTS: Text = Text {
-    en: "All projects",
-    zh: "所有專案",
-};
 const CHECKS_TAB: Text = Text {
     en: "Checks",
     zh: "檢查",
@@ -50,10 +46,6 @@ const NOT_DELIVERED: (Text, Text) = (
 const CANNOT_SEND: Text = Text {
     en: "A channel cannot send notifications.",
     zh: "有通知管道送不出通知。",
-};
-const SHOW_CHANNELS: Text = Text {
-    en: "Show channels",
-    zh: "查看通知管道",
 };
 const ADDED: Text = Text {
     en: "Project added. Now add a channel, then a check.",
@@ -103,7 +95,7 @@ pub fn tabs(project: i64, current: Tab, lang: Lang) -> String {
         .collect();
     format!(
         r#"<p class="meta"><a href="/">{}</a> · {}</p>"#,
-        ALL_PROJECTS.get(lang),
+        html::OVERVIEW.get(lang),
         shown.join(" · ")
     )
 }
@@ -142,12 +134,7 @@ fn delivery_alert(view: &ProjectView, lang: Lang) -> String {
     } else {
         CANNOT_SEND.get(lang).to_owned()
     };
-    alert(&format!(
-        r#"{message}{}<a href="/projects/{}/channels">{}</a>"#,
-        SENTENCE_GAP.get(lang),
-        view.project.id,
-        SHOW_CHANNELS.get(lang)
-    ))
+    channels_alert(&message, view.project.id, lang)
 }
 
 fn check_list(view: &ProjectView, lang: Lang) -> String {
@@ -172,10 +159,9 @@ fn check_row(listed: &Listed, now: i64, lang: Lang) -> String {
         format!(r#"<div class="meta">{}</div>"#, SILENT.get(lang))
     };
     format!(
-        r#"<li><div><a href="/checks/{}">{}</a>{silent}</div><div class="meta">{}<div>{}</div></div></li>"#,
+        r#"<li><div><a href="/checks/{}">{}</a>{silent}</div>{}</li>"#,
         check.id,
         escape(&check.name),
-        status_mark("div", status, lang),
-        times(subject, status, lang),
+        check_state(subject, status, lang),
     )
 }
