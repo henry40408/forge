@@ -137,6 +137,51 @@ async fn the_profile_is_an_attachment_that_is_not_stored() {
 }
 
 #[tokio::test]
+async fn a_renamed_device_keeps_its_logs_and_its_address() {
+    let app = App::new();
+    let (id, token) = app.device(USER, "Phone").await;
+    app.log(&[query(Source::Device(id), "a.example", Outcome::Allowed)]);
+    let path = format!("/devices/{id}/rename");
+    let response = app
+        .post(USER, &path, &[("name", "  Old <b> \t Phone ")])
+        .await;
+    response.assert_redirect(&format!("/devices/{id}"), &[("renamed", "1")]);
+    let page = app.follow(USER, &response).await;
+    assert!(page.body.contains("名稱已改為「Old &lt;b&gt; Phone」。"));
+    assert!(page.body.contains(r#"value="Old &lt;b&gt; Phone""#));
+    assert!(page.body.contains(&format!("/dns-query/{token}")));
+    assert_eq!(app.state.devices.find(&token), Some(id));
+    let logs = app.get(USER, "/logs?q=Old+%3Cb%3E+Phone").await;
+    logs.assert_shows("a.example");
+}
+
+#[tokio::test]
+async fn a_rejected_rename_keeps_the_typed_name_and_focuses_the_field() {
+    let app = App::new();
+    let (id, _) = app.device(USER, "Phone").await;
+    app.device(USER, "Tablet").await;
+    let long = "字".repeat(41);
+    let cases = [
+        ("  ", "請輸入名稱。"),
+        (long.as_str(), "裝置名稱最多 40 個字元。"),
+        (" Tablet ", "這個名稱已經用過了。"),
+    ];
+    for (typed, message) in cases {
+        let path = format!("/devices/{id}/rename");
+        let page = app.post(USER, &path, &[("name", typed)]).await;
+        page.assert_rejected(message);
+        let field = format!(r#"value="{typed}" autofocus>"#);
+        assert!(page.body.contains(&field), "{}", page.body);
+        assert!(page.body.contains("<h1>Phone</h1>"));
+        assert_eq!(page.headers[CACHE_CONTROL], "no-store");
+        assert_eq!(page.headers[REFERRER_POLICY], "same-origin");
+    }
+    let page = app.get(USER, &format!("/devices/{id}")).await;
+    assert!(page.body.contains(r#"value="Phone"></label>"#));
+    assert!(!page.body.contains("autofocus"));
+}
+
+#[tokio::test]
 async fn deleting_asks_first_then_removes_the_device_and_its_logs() {
     let app = App::new();
     let (id, token) = app.device(USER, "Phone").await;

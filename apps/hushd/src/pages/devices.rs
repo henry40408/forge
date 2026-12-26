@@ -74,6 +74,18 @@ const REGISTERED: Text = Text {
     en: "Device registered. Now set it up, so its queries appear in the logs.",
     zh: "已登記。接著設定裝置，它的查詢才會出現在查詢紀錄。",
 };
+const RENAME: Text = Text {
+    en: "Rename device",
+    zh: "更改名稱",
+};
+const RENAME_EFFECT: Text = Text {
+    en: "Earlier logs show the new name too. A profile that is already installed keeps the old name and still works; download and install it again to update the name.",
+    zh: "以前的紀錄也會改用新名稱。已安裝的描述檔仍顯示舊名稱，不影響使用；重新下載安裝就會更新。",
+};
+const RENAMED: Text = Text {
+    en: r#"Renamed to "{}"."#,
+    zh: "名稱已改為「{}」。",
+};
 const LOGS: Text = Text {
     en: "Logs",
     zh: "查詢紀錄",
@@ -132,7 +144,7 @@ const BACK: Text = Text {
 };
 
 #[derive(Clone, Copy)]
-pub enum RegisterError {
+pub enum DeviceError {
     NameRequired,
     NameTooLong,
     NameTaken,
@@ -140,14 +152,14 @@ pub enum RegisterError {
     TooMany,
 }
 
-impl RegisterError {
+impl DeviceError {
     fn text(self, lang: Lang) -> String {
         let text = match self {
-            RegisterError::NameRequired => NAME_REQUIRED,
-            RegisterError::NameTooLong => NAME_TOO_LONG,
-            RegisterError::NameTaken => NAME_TAKEN,
-            RegisterError::NeedsHttps => NEEDS_HTTPS,
-            RegisterError::TooMany => {
+            DeviceError::NameRequired => NAME_REQUIRED,
+            DeviceError::NameTooLong => NAME_TOO_LONG,
+            DeviceError::NameTaken => NAME_TAKEN,
+            DeviceError::NeedsHttps => NEEDS_HTTPS,
+            DeviceError::TooMany => {
                 return fill(TOO_MANY, lang, &[&MAX_PER_USER.to_string()]);
             }
         };
@@ -163,7 +175,7 @@ pub struct Listed {
 pub struct DevicesView {
     pub devices: Vec<Listed>,
     pub deleted: Option<String>,
-    pub rejected: Option<(RegisterError, String)>,
+    pub rejected: Option<(DeviceError, String)>,
 }
 
 pub fn devices_page(viewer: Viewer, view: &DevicesView) -> Html<String> {
@@ -221,21 +233,35 @@ fn device_row(listed: &Listed, lang: Lang) -> String {
     )
 }
 
-pub fn device_page(viewer: Viewer, device: &Device, just_registered: bool) -> Html<String> {
+#[derive(Clone, Copy)]
+pub enum DeviceNotice {
+    Registered,
+    Renamed,
+}
+
+pub struct DeviceView {
+    pub device: Device,
+    pub notice: Option<DeviceNotice>,
+    pub rejected: Option<(DeviceError, String)>,
+}
+
+pub fn device_page(viewer: Viewer, view: &DeviceView) -> Html<String> {
     let lang = viewer.lang;
-    let notice = if just_registered {
-        status(REGISTERED.get(lang))
-    } else {
-        String::new()
+    let device = &view.device;
+    let notice = match view.notice {
+        Some(DeviceNotice::Registered) => status(REGISTERED.get(lang)),
+        Some(DeviceNotice::Renamed) => status(&fill(RENAMED, lang, &[&escape(&device.name)])),
+        None => String::new(),
     };
     let body = format!(
-        r#"<h1>{}</h1>{notice}<p class="meta"><a href="{}">{}</a> · <a href="/devices">{}</a></p>{}{}{}"#,
+        r#"<h1>{}</h1>{notice}<p class="meta"><a href="{}">{}</a> · <a href="/devices">{}</a></p>{}{}{}{}"#,
         escape(&device.name),
         escape(&LogQuery::search(&device.name).url()),
         LOGS.get(lang),
         ALL_DEVICES.get(lang),
         apple_setup(device.id, lang),
         other_setup(device, lang),
+        rename_section(view, lang),
         delete_section(device.id, lang),
     );
     html::page(&device.name, "/devices", viewer, &body)
@@ -259,6 +285,21 @@ fn other_setup(device: &Device, lang: Lang) -> String {
         DOH_URL.get(lang),
         escape(&doh_url(device)),
         KEEP_PRIVATE.get(lang),
+    )
+}
+
+fn rename_section(view: &DeviceView, lang: Lang) -> String {
+    let (error, name, focus) = match &view.rejected {
+        Some((error, typed)) => (alert(&error.text(lang)), typed, " autofocus"),
+        None => (String::new(), &view.device.name, ""),
+    };
+    format!(
+        r#"<h2>{rename}</h2>{error}<form method="post" action="/devices/{}/rename"><label>{}<input type="text" name="name" required maxlength="{MAX_NAME_INPUT}" value="{}"{focus}></label><p class="meta">{}</p><button type="submit">{rename}</button></form>"#,
+        view.device.id,
+        NAME_LABEL.get(lang),
+        escape(name),
+        RENAME_EFFECT.get(lang),
+        rename = RENAME.get(lang),
     )
 }
 

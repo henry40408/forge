@@ -90,10 +90,13 @@ async fn the_device_of_another_user_is_a_404_even_for_the_admin() {
         assert_eq!(page.status, StatusCode::NOT_FOUND, "{path}");
         assert!(!page.body.contains("dns-query"), "{path}");
     }
-    let path = format!("/devices/{phone}/delete");
-    let response = app.post(ADMIN, &path, &[]).await;
-    assert_eq!(response.status, StatusCode::NOT_FOUND);
-    assert_eq!(app.count("devices"), 1);
+    for action in ["rename", "delete"] {
+        let path = format!("/devices/{phone}/{action}");
+        let response = app.post(ADMIN, &path, &FIELDS).await;
+        assert_eq!(response.status, StatusCode::NOT_FOUND, "{action}");
+    }
+    let kept = "SELECT count(*) FROM devices WHERE name = 'Phone'";
+    assert_eq!(app.number(kept), 1);
 }
 
 #[tokio::test]
@@ -101,7 +104,10 @@ async fn every_post_from_another_origin_is_refused() {
     let (app, phone) = seeded().await;
     let before = snapshot(&app);
     let delete = format!("/devices/{phone}/delete");
-    let posts = ADMIN_POSTS.into_iter().chain(["/devices", delete.as_str()]);
+    let rename = format!("/devices/{phone}/rename");
+    let posts = ADMIN_POSTS
+        .into_iter()
+        .chain(["/devices", delete.as_str(), rename.as_str()]);
     for path in posts {
         let builder = request(ADMIN, "POST", path, Lang::ZhHant).header("origin", ORIGIN);
         let mut request = form(builder, &FIELDS);

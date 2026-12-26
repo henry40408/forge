@@ -1,4 +1,4 @@
-use super::devices::{self, Added, MAX_PER_USER};
+use super::devices::{self, Added, MAX_PER_USER, Renamed};
 use super::support_tests::{add_device, add_user, disable, open, try_add_device};
 
 #[test]
@@ -95,4 +95,23 @@ fn a_disabled_user_has_no_active_token_until_enabled() {
     assert_eq!(devices::list(&conn, bob).unwrap().len(), 1);
     disable(&conn, bob, None);
     assert_eq!(active(&conn), both);
+}
+
+#[test]
+fn a_rename_follows_the_rules_for_new_names_and_changes_nothing_else() {
+    let mut conn = open();
+    let alice = add_user(&conn, "alice", false);
+    let bob = add_user(&conn, "bob", false);
+    let phone = add_device(&mut conn, alice, "phone");
+    add_device(&mut conn, alice, "tablet");
+    add_device(&mut conn, bob, "laptop");
+    let before = devices::find(&conn, alice, phone).unwrap().unwrap();
+    let mut rename = |user, name| devices::rename(&mut conn, user, phone, name).unwrap();
+    assert_eq!(rename(alice, "tablet"), Renamed::NameTaken);
+    assert_eq!(rename(bob, "stolen"), Renamed::Missing);
+    assert_eq!(rename(alice, "phone"), Renamed::Done);
+    assert_eq!(rename(alice, "laptop"), Renamed::Done);
+    let after = devices::find(&conn, alice, phone).unwrap().unwrap();
+    assert_eq!(after.name, "laptop");
+    assert_eq!((after.token, after.origin), (before.token, before.origin));
 }
