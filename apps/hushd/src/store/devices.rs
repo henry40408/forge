@@ -25,9 +25,16 @@ pub enum Added {
     TooMany,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum Renamed {
+    Done,
+    NameTaken,
+    Missing,
+}
+
 pub fn add(conn: &mut Connection, new: &NewDevice) -> rusqlite::Result<Added> {
     let transaction = conn.transaction()?;
-    if name_taken(&transaction, new)? {
+    if named(&transaction, new.user_id, new.name)?.is_some() {
         return Ok(Added::NameTaken);
     }
     if count(&transaction, new.user_id)? >= MAX_PER_USER {
@@ -42,12 +49,13 @@ pub fn add(conn: &mut Connection, new: &NewDevice) -> rusqlite::Result<Added> {
     Ok(Added::Device(id))
 }
 
-fn name_taken(conn: &Connection, new: &NewDevice) -> rusqlite::Result<bool> {
+fn named(conn: &Connection, user_id: i64, name: &str) -> rusqlite::Result<Option<i64>> {
     conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM devices WHERE user_id = ?1 AND name = ?2)",
-        params![new.user_id, new.name],
+        "SELECT id FROM devices WHERE user_id = ?1 AND name = ?2",
+        params![user_id, name],
         |row| row.get(0),
     )
+    .optional()
 }
 
 fn count(conn: &Connection, user_id: i64) -> rusqlite::Result<i64> {
@@ -80,6 +88,27 @@ pub fn find(conn: &Connection, user_id: i64, id: i64) -> rusqlite::Result<Option
         device,
     )
     .optional()
+}
+
+pub fn rename(
+    conn: &mut Connection,
+    user_id: i64,
+    id: i64,
+    name: &str,
+) -> rusqlite::Result<Renamed> {
+    let transaction = conn.transaction()?;
+    if named(&transaction, user_id, name)?.is_some_and(|owner| owner != id) {
+        return Ok(Renamed::NameTaken);
+    }
+    let changed = transaction.execute(
+        "UPDATE devices SET name = ?3 WHERE user_id = ?1 AND id = ?2",
+        params![user_id, id, name],
+    )?;
+    transaction.commit()?;
+    if changed == 0 {
+        return Ok(Renamed::Missing);
+    }
+    Ok(Renamed::Done)
 }
 
 pub fn delete(conn: &Connection, user_id: i64, id: i64) -> rusqlite::Result<bool> {

@@ -1,12 +1,13 @@
 use super::{FORM_BODY_LIMIT, blocking, form_value, is_html, not_found};
 use crate::devices::new_token;
 use crate::pages::devices::{
-    DevicesView, Listed, MAX_NAME, RegisterError, delete_page, device_page, devices_page,
+    DeviceError, DeviceNotice, DeviceView, DevicesView, Listed, MAX_NAME, delete_page, device_page,
+    devices_page,
 };
 use crate::profile::mobileconfig;
 use crate::state::{AppState, lock_db, now};
 use crate::store;
-use crate::store::devices::{Added, Device, NewDevice};
+use crate::store::devices::{Added, Device, NewDevice, Renamed};
 use auth::{CurrentUser, require_same_origin};
 use axum::Router;
 use axum::body::Bytes;
@@ -33,6 +34,10 @@ pub fn router() -> Router<AppState> {
         .route(
             "/devices",
             post(register).layer(DefaultBodyLimit::max(FORM_BODY_LIMIT)),
+        )
+        .route(
+            "/devices/{id}/rename",
+            post(rename).layer(DefaultBodyLimit::max(FORM_BODY_LIMIT)),
         )
         .route("/devices/{id}/delete", post(delete))
         .route_layer(middleware::from_fn(require_same_origin));
@@ -94,7 +99,7 @@ async fn register(
     body: Bytes,
 ) -> Result<Response, StatusCode> {
     let typed = form_value(&body, "name");
-    let name = typed.split_whitespace().collect::<Vec<_>>().join(" ");
+    let name = tidy(&typed);
     let origin = match checked(&name, &headers) {
         Ok(origin) => origin,
         Err(error) => return rejected(&current, state, (error, typed)).await,
@@ -106,20 +111,29 @@ async fn register(
         Added::Device(id) => {
             return Ok(Redirect::to(&format!("/devices/{id}?registered=1")).into_response());
         }
-        Added::NameTaken => RegisterError::NameTaken,
-        Added::TooMany => RegisterError::TooMany,
+        Added::NameTaken => DeviceError::NameTaken,
+        Added::TooMany => DeviceError::TooMany,
     };
     rejected(&current, state, (error, typed)).await
 }
 
-fn checked(name: &str, headers: &HeaderMap) -> Result<String, RegisterError> {
+fn tidy(typed: &str) -> String {
+    typed.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn checked(name: &str, headers: &HeaderMap) -> Result<String, DeviceError> {
+    check_name(name)?;
+    https_origin(headers).ok_or(DeviceError::NeedsHttps)
+}
+
+fn check_name(name: &str) -> Result<(), DeviceError> {
     if name.is_empty() {
-        return Err(RegisterError::NameRequired);
+        return Err(DeviceError::NameRequired);
     }
     if name.chars().count() > MAX_NAME {
-        return Err(RegisterError::NameTooLong);
+        return Err(DeviceError::NameTooLong);
     }
-    https_origin(headers).ok_or(RegisterError::NeedsHttps)
+    Ok(())
 }
 
 fn https_origin(headers: &HeaderMap) -> Option<String> {
@@ -147,7 +161,7 @@ fn add_device(state: &AppState, user_id: i64, name: &str, origin: &str) -> rusql
 async fn rejected(
     current: &CurrentUser,
     state: AppState,
-    rejection: (RegisterError, String),
+    rejection: (DeviceError, String),
 ) -> Result<Response, StatusCode> {
     let user = current.id;
     let mut view = blocking(move || load_view(&lock_db(&state.db), user)).await?;
@@ -177,9 +191,63 @@ async fn show_device(
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Response, Response> {
     let device = owned_device(&current, state, path).await?;
-    let just_registered = params.contains_key("registered");
-    let page = device_page(current.viewer, &device, just_registered);
-    Ok(([(CACHE_CONTROL, "no-store")], page).into_response())
+    let view = DeviceView {
+        device,
+        notice: notice(&params),
+        rejected: None,
+    };
+    Ok(private_page(&current, &view))
+}
+
+fn notice(params: &HashMap<String, String>) -> Option<DeviceNotice> {
+    if params.contains_key("registered") {
+        return Some(DeviceNotice::Registered);
+    }
+    params
+        .contains_key("renamed")
+        .then_some(DeviceNotice::Renamed)
+}
+
+fn private_page(current: &CurrentUser, view: &DeviceView) -> Response {
+    let page = device_page(current.viewer, view);
+    ([(CACHE_CONTROL, "no-store")], page).into_response()
+}
+
+async fn rename(
+    current: CurrentUser,
+    State(state): State<AppState>,
+    path: Result<Path<i64>, PathRejection>,
+    body: Bytes,
+) -> Result<Response, Response> {
+    let device = owned_device(&current, state.clone(), path).await?;
+    let typed = form_value(&body, "name");
+    let name = tidy(&typed);
+    if let Err(error) = check_name(&name) {
+        return Ok(rename_rejected(&current, device, (error, typed)));
+    }
+    let (user, id) = (current.id, device.id);
+    let renamed =
+        blocking(move || store::devices::rename(&mut lock_db(&state.db), user, id, &name))
+            .await
+            .map_err(IntoResponse::into_response)?;
+    Ok(match renamed {
+        Renamed::Done => Redirect::to(&format!("/devices/{id}?renamed=1")).into_response(),
+        Renamed::NameTaken => rename_rejected(&current, device, (DeviceError::NameTaken, typed)),
+        Renamed::Missing => not_found(current.viewer),
+    })
+}
+
+fn rename_rejected(
+    current: &CurrentUser,
+    device: Device,
+    rejection: (DeviceError, String),
+) -> Response {
+    let view = DeviceView {
+        device,
+        notice: None,
+        rejected: Some(rejection),
+    };
+    (StatusCode::BAD_REQUEST, private_page(current, &view)).into_response()
 }
 
 async fn confirm_delete(
