@@ -1,4 +1,4 @@
-FROM --platform=$BUILDPLATFORM rust:1.100.1-trixie@sha256:a3425cc9e3be1e8aca3742fa9d3e149779c8c53f444da067f6747d5d0d6af882 AS build
+FROM --platform=$BUILDPLATFORM rust:1.100.1-trixie@sha256:a3425cc9e3be1e8aca3742fa9d3e149779c8c53f444da067f6747d5d0d6af882 AS deps
 WORKDIR /tools
 COPY <<EOT zig.sha256
 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  zig-x86_64-linux-0.17.1.tar.xz
@@ -20,6 +20,28 @@ EOT
 RUN cargo install --locked cargo-zigbuild@0.25.0
 RUN rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
 WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY --parents apps/*/Cargo.toml packages/*/Cargo.toml ./
+RUN <<'EOT'
+set -eu
+for app in apps/*; do
+  mkdir "$app/src"
+  echo 'fn main() {}' > "$app/src/main.rs"
+done
+for package in packages/*; do
+  mkdir "$package/src"
+  touch "$package/src/lib.rs"
+done
+cargo zigbuild --release --locked --workspace --bins \
+  --target x86_64-unknown-linux-musl \
+  --target aarch64-unknown-linux-musl
+cargo clean --release --workspace \
+  --target x86_64-unknown-linux-musl \
+  --target aarch64-unknown-linux-musl
+rm -r apps/*/src packages/*/src
+EOT
+
+FROM deps AS build
 COPY . .
 ARG FORGE_VERSION=dev
 RUN cargo zigbuild --release --locked --workspace --bins \

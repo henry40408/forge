@@ -14,6 +14,12 @@ group "default" {
   targets = ["feedd", "hushd", "pingd"]
 }
 
+target "deps" {
+  target     = "deps"
+  cache-from = ["type=gha"]
+  output     = ["type=cacheonly"]
+}
+
 target "feedd" {
   target    = "feedd"
   platforms = ["linux/amd64", "linux/arm64"]
