@@ -41,16 +41,23 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7.5.0
+      - name: store the dependencies
+        if: github.event_name == 'push'
+        uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7.5.0
         with:
           source: .
           targets: deps
-          set: ${{ github.event_name == 'push' && 'deps.cache-to=type=gha,ignore-error=true' || '' }}
+          set: deps.cache-to=type=gha,ignore-error=true
         env:
           DOCKER_BUILD_RECORD_UPLOAD: false
       - name: build and push
-        run: docker buildx bake --push
+        uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7.5.0
+        with:
+          source: .
+          push: true
+          provenance: mode=min
         env:
+          DOCKER_BUILD_RECORD_UPLOAD: false
           VERSION: ${{ github.ref_name }}
           COMMIT: ${{ github.event_name == 'push' && github.sha || '' }}
           LATEST: ${{ github.event_name == 'release' }}
