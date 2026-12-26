@@ -1,15 +1,22 @@
-use super::guard::{BlockedAddress, GuardedResolver};
+use super::guard::{BlockedAddress, GuardedResolver, check_literal_address};
 use super::nat64::Nat64Prefixes;
-use std::io::Read;
+use super::runtime::FetchRuntime;
+use reqwest::dns::Resolve;
+use reqwest::header::HeaderMap;
+use reqwest::redirect::{Action, Attempt, Policy};
+use reqwest::{Client, Response, StatusCode};
+use rustls::{ClientConfig, RootCertStore};
+use std::error::Error;
+use std::sync::Arc;
 use std::time::Duration;
 use ui::{Lang, Text};
-use ureq::config::Config;
-use ureq::unversioned::resolver::Resolver;
-use ureq::unversioned::transport::DefaultConnector;
-use ureq::{Agent, Body, ResponseExt};
 use url::Url;
 
-const MAX_REDIRECTS: u32 = 5;
+const MAX_REDIRECTS: usize = 5;
+const MAX_IDLE_CONNECTIONS: usize = 3;
+const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_HEADERS: usize = 128;
+const MAX_HEADERS_SIZE: u32 = 64 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const FEED_TIMEOUT: Duration = Duration::from_secs(20);
 const IMAGE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -163,22 +170,50 @@ fn status_message(status: u16, lang: Lang) -> String {
     }
 }
 
-impl From<ureq::Error> for FetchError {
-    fn from(error: ureq::Error) -> Self {
-        match error {
-            ureq::Error::Other(inner) if inner.is::<BlockedAddress>() => FetchError::Blocked,
-            ureq::Error::Timeout(_) => FetchError::Timeout,
-            ureq::Error::Io(inner) if inner.kind() == std::io::ErrorKind::TimedOut => {
-                FetchError::Timeout
-            }
-            ureq::Error::HostNotFound => FetchError::HostNotFound,
-            ureq::Error::TooManyRedirects => FetchError::TooManyRedirects,
-            ureq::Error::BodyExceedsLimit(_) => FetchError::TooLarge,
-            ureq::Error::Tls(_) | ureq::Error::Rustls(_) | ureq::Error::Pem(_) => FetchError::Tls,
-            _ => FetchError::Connect,
+impl From<reqwest::Error> for FetchError {
+    fn from(error: reqwest::Error) -> Self {
+        if caused_by::<BlockedAddress>(&error) {
+            return FetchError::Blocked;
         }
+        if error.is_timeout() {
+            return FetchError::Timeout;
+        }
+        if error.is_dns() {
+            return FetchError::HostNotFound;
+        }
+        if caused_by::<TooManyRedirects>(&error) {
+            return FetchError::TooManyRedirects;
+        }
+        if caused_by::<rustls::Error>(&error) {
+            return FetchError::Tls;
+        }
+        FetchError::Connect
     }
 }
+
+fn caused_by<T: Error + 'static>(error: &(dyn Error + 'static)) -> bool {
+    if error.is::<T>() {
+        return true;
+    }
+    let wrapped = error
+        .downcast_ref::<std::io::Error>()
+        .and_then(std::io::Error::get_ref);
+    if let Some(inner) = wrapped {
+        return caused_by::<T>(inner);
+    }
+    error.source().is_some_and(caused_by::<T>)
+}
+
+#[derive(Debug)]
+struct TooManyRedirects;
+
+impl std::fmt::Display for TooManyRedirects {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("too many redirects")
+    }
+}
+
+impl Error for TooManyRedirects {}
 
 #[derive(Clone, Copy)]
 enum Overflow {
@@ -223,7 +258,8 @@ impl Request<'_> {
 
 #[derive(Clone)]
 pub struct Fetcher {
-    agent: Agent,
+    client: Client,
+    runtime: Arc<FetchRuntime>,
     prefixes: Nat64Prefixes,
 }
 
@@ -236,13 +272,16 @@ impl Fetcher {
         Fetcher::with_resolver(prefixes, GuardedResolver::system)
     }
 
-    fn with_resolver<R: Resolver>(
+    fn with_resolver<R: Resolve + 'static>(
         prefixes: Nat64Prefixes,
         guarded: impl FnOnce(Nat64Prefixes) -> R,
     ) -> Self {
         let resolver = guarded(prefixes.clone());
-        let agent = Agent::with_parts(agent_config(), DefaultConnector::default(), resolver);
-        Fetcher { agent, prefixes }
+        Fetcher {
+            client: client(resolver, prefixes.clone()),
+            runtime: Arc::new(FetchRuntime::new()),
+            prefixes,
+        }
     }
 
     pub fn refresh_nat64_prefixes(&self) {
@@ -293,52 +332,77 @@ impl Fetcher {
     }
 
     fn fetch(&self, request: &Request) -> Result<Fetched, FetchError> {
-        let mut response = self.send(request)?;
+        self.runtime.block_on(self.fetch_async(request))
+    }
+
+    async fn fetch_async(&self, request: &Request<'_>) -> Result<Fetched, FetchError> {
+        let response = self.send(request).await?;
         let status = response.status();
-        if status.as_u16() == 304 && request.is_conditional() {
+        if status == StatusCode::NOT_MODIFIED && request.is_conditional() {
             return Ok(Fetched::NotModified);
         }
         if !status.is_success() {
             return Err(FetchError::Status(status.as_u16()));
         }
-        let etag = header_text(&response, "etag");
-        let last_modified = header_text(&response, "last-modified");
-        let content_type = header_text(&response, "content-type");
-        let final_url =
-            Url::parse(&response.get_uri().to_string()).unwrap_or_else(|_| request.url.clone());
-        let bytes = read_body(response.body_mut(), request)?;
         Ok(Fetched::Body {
-            bytes,
-            etag,
-            last_modified,
-            final_url,
-            content_type,
+            etag: header_text(response.headers(), "etag"),
+            last_modified: header_text(response.headers(), "last-modified"),
+            content_type: header_text(response.headers(), "content-type"),
+            final_url: response.url().clone(),
+            bytes: read_body(response, request).await?,
         })
     }
 
-    fn send(&self, request: &Request) -> Result<ureq::http::Response<Body>, FetchError> {
+    async fn send(&self, request: &Request<'_>) -> Result<Response, FetchError> {
+        check_literal_address(request.url, &self.prefixes).map_err(|_| FetchError::Blocked)?;
         let mut call = self
-            .agent
-            .get(request.url.as_str())
-            .config()
-            .timeout_global(Some(request.timeout))
-            .build();
+            .client
+            .get(request.url.clone())
+            .timeout(request.timeout);
         for (name, value) in request.headers() {
             call = call.header(name, value);
         }
-        Ok(call.call()?)
+        Ok(call.send().await?)
     }
 }
 
-fn agent_config() -> Config {
-    Config::builder()
-        .max_redirects(MAX_REDIRECTS)
-        .http_status_as_error(false)
-        .proxy(None)
-        .timeout_global(Some(FEED_TIMEOUT))
-        .timeout_connect(Some(CONNECT_TIMEOUT))
+fn client(resolver: impl Resolve + 'static, prefixes: Nat64Prefixes) -> Client {
+    Client::builder()
+        .tls_backend_preconfigured(tls_config())
+        .dns_resolver(resolver)
+        .no_proxy()
+        .redirect(Policy::custom(move |attempt| follow(attempt, &prefixes)))
+        .referer(false)
+        .connect_timeout(CONNECT_TIMEOUT)
+        .pool_idle_timeout(IDLE_TIMEOUT)
+        .pool_max_idle_per_host(MAX_IDLE_CONNECTIONS)
+        .http1_max_headers(MAX_HEADERS)
+        .http2_max_header_list_size(MAX_HEADERS_SIZE)
         .user_agent(USER_AGENT)
         .build()
+        .expect("the client has a fixed configuration")
+}
+
+fn follow(attempt: Attempt, prefixes: &Nat64Prefixes) -> Action {
+    if attempt.previous().len() > MAX_REDIRECTS {
+        return attempt.error(TooManyRedirects);
+    }
+    match check_literal_address(attempt.url(), prefixes) {
+        Ok(()) => attempt.follow(),
+        Err(blocked) => attempt.error(blocked),
+    }
+}
+
+fn tls_config() -> ClientConfig {
+    let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("aws-lc-rs supports the default TLS versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    config
 }
 
 fn into_page(fetched: Fetched) -> Result<Page, FetchError> {
@@ -350,32 +414,33 @@ fn into_page(fetched: Fetched) -> Result<Page, FetchError> {
     }
 }
 
-fn header_text(response: &ureq::http::Response<Body>, name: &str) -> Option<String> {
-    let value = response.headers().get(name)?;
+fn header_text(headers: &HeaderMap, name: &str) -> Option<String> {
+    let value = headers.get(name)?;
     value.to_str().ok().map(str::to_owned)
 }
 
-fn read_body(body: &mut Body, request: &Request) -> Result<Vec<u8>, FetchError> {
-    match request.overflow {
-        Overflow::Reject => read_within_limit(body, request.limit),
-        Overflow::Truncate => read_prefix(body, request.limit),
-    }
-}
-
-fn read_within_limit(body: &mut Body, limit: u64) -> Result<Vec<u8>, FetchError> {
-    if body.content_length().is_some_and(|length| length > limit) {
+async fn read_body(mut response: Response, request: &Request<'_>) -> Result<Vec<u8>, FetchError> {
+    let limit = usize::try_from(request.limit).unwrap_or(usize::MAX);
+    let reject = matches!(request.overflow, Overflow::Reject);
+    if reject
+        && response
+            .content_length()
+            .is_some_and(|length| length > request.limit)
+    {
         return Err(FetchError::TooLarge);
     }
-    Ok(body.with_config().limit(limit).read_to_vec()?)
-}
-
-fn read_prefix(body: &mut Body, limit: u64) -> Result<Vec<u8>, FetchError> {
-    let mut bytes = Vec::new();
-    body.as_reader()
-        .take(limit)
-        .read_to_end(&mut bytes)
-        .map_err(|error| FetchError::from(ureq::Error::from(error)))?;
-    Ok(bytes)
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        let room = limit - body.len();
+        if chunk.len() > room && reject {
+            return Err(FetchError::TooLarge);
+        }
+        body.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        if body.len() == limit && !reject {
+            break;
+        }
+    }
+    Ok(body)
 }
 
 #[cfg(test)]
@@ -395,8 +460,12 @@ impl Fetcher {
 mod tests {
     use super::*;
     use crate::net::test_server::{
-        FixedResolver, Reply, TestServer, chunked_response, endless, redirect, response,
+        FixedResolver, Reply, TestOriginResolver, TestServer, chunked_response, endless, redirect,
+        response,
     };
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -564,6 +633,18 @@ mod tests {
     }
 
     #[test]
+    fn proxy_from_the_environment_is_ignored() {
+        let direct = "net::fetcher::tests::get_returns_body_validators_and_final_url";
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([direct, "--exact"])
+            .env("HTTP_PROXY", "http://127.0.0.1:9")
+            .output()
+            .unwrap();
+        let report = String::from_utf8_lossy(&output.stdout);
+        assert!(report.contains("1 passed"), "{report}");
+    }
+
+    #[test]
     fn unsuccessful_statuses_are_reported() {
         for code in [400, 403, 404, 410, 429, 500, 503] {
             let server = TestServer::start(move |_| response(&format!("{code} X"), &[], b""));
@@ -629,6 +710,17 @@ mod tests {
                     .get(&server.url("/"), &Conditional::default(), FEED_LIMIT);
             assert_eq!(result, Err(FetchError::Blocked), "redirect to {target}");
         }
+    }
+
+    #[test]
+    fn redirect_to_an_address_behind_a_discovered_nat64_prefix_is_blocked() {
+        let server = TestServer::start(|_| redirect("http://[2a00:1234::a00:1]:9/"));
+        let prefixes = Nat64Prefixes::discover(|| Ok(vec!["2a00:1234::c000:aa".parse().unwrap()]));
+        let fetcher = Fetcher::with_resolver(prefixes, |prefixes| {
+            TestOriginResolver::new(server.address(), prefixes)
+        });
+        let result = fetcher.get(&server.url("/"), &Conditional::default(), FEED_LIMIT);
+        assert_eq!(result, Err(FetchError::Blocked));
     }
 
     #[test]
@@ -712,16 +804,6 @@ mod tests {
             .get(&server.url("/"), &Conditional::default(), FEED_LIMIT);
         assert_eq!(result, Err(FetchError::TooManyRedirects));
         assert_eq!(server.requests().len(), 6);
-    }
-
-    #[test]
-    fn agent_is_configured_without_proxy_and_with_limits() {
-        let config = Fetcher::without_discovery().agent.config().clone();
-        assert!(config.proxy().is_none());
-        assert_eq!(config.max_redirects(), MAX_REDIRECTS);
-        assert!(!config.http_status_as_error());
-        assert_eq!(config.timeouts().global, Some(Duration::from_secs(20)));
-        assert_eq!(config.timeouts().connect, Some(Duration::from_secs(10)));
     }
 
     #[test]
@@ -887,7 +969,7 @@ mod tests {
     }
 
     #[test]
-    fn per_request_timeout_overrides_the_agent_timeout() {
+    fn every_request_has_its_own_timeout() {
         let server = TestServer::start(|_| Reply::Hang);
         let url = server.url("/");
         let request = Request {
@@ -901,42 +983,6 @@ mod tests {
         };
         let result = server.fetcher().fetch(&request);
         assert_eq!(result, Err(FetchError::Timeout));
-    }
-
-    #[test]
-    fn library_errors_map_to_fetch_errors() {
-        use std::io::{Error as IoError, ErrorKind};
-        let cases = [
-            (
-                ureq::Error::Other(Box::new(BlockedAddress)),
-                FetchError::Blocked,
-            ),
-            (
-                ureq::Error::Timeout(ureq::Timeout::Global),
-                FetchError::Timeout,
-            ),
-            (
-                ureq::Error::Io(ErrorKind::TimedOut.into()),
-                FetchError::Timeout,
-            ),
-            (
-                ureq::Error::Io(ErrorKind::ConnectionRefused.into()),
-                FetchError::Connect,
-            ),
-            (ureq::Error::HostNotFound, FetchError::HostNotFound),
-            (ureq::Error::TooManyRedirects, FetchError::TooManyRedirects),
-            (ureq::Error::BodyExceedsLimit(5), FetchError::TooLarge),
-            (ureq::Error::Tls("handshake"), FetchError::Tls),
-            (ureq::Error::ConnectionFailed, FetchError::Connect),
-            (
-                ureq::Error::Other(Box::new(IoError::other("x"))),
-                FetchError::Connect,
-            ),
-        ];
-        for (error, expected) in cases {
-            let description = error.to_string();
-            assert_eq!(FetchError::from(error), expected, "{description}");
-        }
     }
 
     #[test]
@@ -972,5 +1018,55 @@ mod tests {
         for stored in ["找不到主機", "status-", "status-x", ""] {
             assert_eq!(FetchError::from_code(stored), None, "{stored}");
         }
+    }
+
+    fn gzip(body: &[u8]) -> Vec<u8> {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
+        encoder.write_all(body).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    fn gzip_server(body: Vec<u8>) -> TestServer {
+        TestServer::start(move |_| response("200 OK", &[("Content-Encoding", "gzip")], &body))
+    }
+
+    #[test]
+    fn limit_counts_the_bytes_after_decompression() {
+        let compressed = gzip(&body_of(FEED_LIMIT + 1));
+        assert!(compressed.len() < 100_000);
+        let server = gzip_server(compressed);
+        assert_eq!(
+            fetch_body(&server, "/", FEED_LIMIT),
+            Err(FetchError::TooLarge)
+        );
+        let page = server.fetcher().get_prefix(&server.url("/"), 100).unwrap();
+        assert_eq!(page.bytes, body_of(100));
+    }
+
+    #[test]
+    fn a_server_without_tls_is_a_tls_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
+                let _ = stream.read(&mut [0; 1024]);
+            }
+        });
+        let url = Url::parse(&format!("https://origin.test:{}/", address.port())).unwrap();
+        let result = Fetcher::with_test_origin(address).get_prefix(&url, 100);
+        assert_eq!(result, Err(FetchError::Tls));
+    }
+
+    #[test]
+    fn time_limits_match_the_user_story() {
+        assert_eq!(CONNECT_TIMEOUT, Duration::from_secs(10));
+        assert_eq!(FEED_TIMEOUT, Duration::from_secs(20));
+        assert_eq!(IMAGE_TIMEOUT, Duration::from_secs(10));
+    }
+
+    #[tokio::test]
+    async fn the_last_fetcher_can_be_dropped_in_async_code() {
+        drop(Fetcher::without_discovery());
     }
 }

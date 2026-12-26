@@ -746,14 +746,18 @@ pub(crate) mod tests {
 
     async fn import_then_fetch(app: &App, server: &TestServer, user: &str, opml: &str) {
         app.send(upload(user, opml.as_bytes())).await;
-        fetch_pending(app, server);
+        fetch_pending(app, server).await;
     }
 
-    fn fetch_pending(app: &App, server: &TestServer) {
-        let fetcher = server.fetcher();
+    async fn fetch_pending(app: &App, server: &TestServer) {
         let pending = feeds::pending_feeds(&app.state.lock_db()).unwrap();
         for feed in pending {
-            let outcome = ingest::fetch_feed(&fetcher, &feed.url, &Conditional::default());
+            let (fetcher, url) = (server.fetcher(), feed.url.clone());
+            let outcome = tokio::task::spawn_blocking(move || {
+                ingest::fetch_feed(&fetcher, &url, &Conditional::default())
+            })
+            .await
+            .unwrap();
             let mut conn = app.state.lock_db();
             let tx = conn.transaction().unwrap();
             let save = SaveOutcome {
@@ -808,7 +812,7 @@ pub(crate) mod tests {
             .await;
         let before = stored_title(&app, &url);
         assert_eq!(feed_display_name(&before, &url), url);
-        fetch_pending(&app, &server);
+        fetch_pending(&app, &server).await;
         assert_eq!(stored_title(&app, &url), "Example Feed");
     }
 
@@ -1222,7 +1226,7 @@ pub(crate) mod tests {
         app.send(upload("alice", named_opml(Some("Name"), &url).as_bytes()))
             .await;
         assert_eq!(level_columns(&app, &url), ("auto".to_owned(), None));
-        fetch_pending(&app, &server);
+        fetch_pending(&app, &server).await;
         let fetched = ("auto".to_owned(), Some(FETCH_TIME));
         assert_eq!(level_columns(&app, &url), fetched);
     }
