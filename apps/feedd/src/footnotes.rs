@@ -1,3 +1,4 @@
+use crate::raw_text::raw_state;
 use html5ever::serialize::{HtmlSerializer, SerializeOpts, Serializer};
 use html5ever::tendril::StrTendril;
 use html5ever::tokenizer::{
@@ -49,14 +50,14 @@ const SPOKEN_PREFIX: Text = Text {
     zh: "註腳 ",
 };
 
-enum Piece {
+pub(crate) enum Piece {
     Open(OpenTag),
     Close(LocalName),
     Text(String),
 }
 
-struct OpenTag {
-    name: LocalName,
+pub(crate) struct OpenTag {
+    pub(crate) name: LocalName,
     attributes: Vec<Attribute>,
 }
 
@@ -139,8 +140,9 @@ struct Rewriter<'a> {
     backlinks: HashSet<String>,
 }
 
-struct Emitter {
+pub(crate) struct Emitter {
     serializer: HtmlSerializer<Vec<u8>>,
+    keeps_ids: bool,
 }
 
 #[derive(Default)]
@@ -252,7 +254,7 @@ fn is_void(name: &LocalName) -> bool {
     VOID_ELEMENTS.contains(&name)
 }
 
-fn tokenize(html: &str) -> Vec<Piece> {
+pub(crate) fn tokenize(html: &str) -> Vec<Piece> {
     let tokenizer = Tokenizer::new(PieceSink::default(), TokenizerOpts::default());
     let queue = BufferQueue::default();
     queue.push_back(StrTendril::from_slice(html));
@@ -266,7 +268,7 @@ impl TokenSink for PieceSink {
 
     fn process_token(&self, token: Token, _line_number: u64) -> TokenSinkResult<()> {
         match token {
-            TagToken(tag) => self.push_tag(tag),
+            TagToken(tag) => return self.push_tag(tag),
             CharacterTokens(text) => self.push_text(&text),
             _ => {}
         }
@@ -275,11 +277,16 @@ impl TokenSink for PieceSink {
 }
 
 impl PieceSink {
-    fn push_tag(&self, tag: Tag) {
+    fn push_tag(&self, tag: Tag) -> TokenSinkResult<()> {
         let mut pieces = self.pieces.borrow_mut();
         let is_void = is_void(&tag.name);
         match tag.kind {
             TagKind::StartTag => {
+                let state = if tag.self_closing {
+                    TokenSinkResult::Continue
+                } else {
+                    raw_state(&tag.name)
+                };
                 let name = tag.name.clone();
                 pieces.push(Piece::Open(OpenTag {
                     name: tag.name,
@@ -288,10 +295,16 @@ impl PieceSink {
                 if is_void {
                     pieces.push(Piece::Close(name));
                 }
+                return state;
+            }
+            TagKind::EndTag if tag.name == local_name!("br") => {
+                pieces.push(generated_open("br", &[]));
+                pieces.push(generated_close("br"));
             }
             TagKind::EndTag if !is_void => pieces.push(Piece::Close(tag.name)),
             TagKind::EndTag => {}
         }
+        TokenSinkResult::Continue
     }
 
     fn push_text(&self, text: &str) {
@@ -412,7 +425,7 @@ impl Document {
     }
 }
 
-fn without_fragment(mut url: Url) -> Url {
+pub(crate) fn without_fragment(mut url: Url) -> Url {
     url.set_fragment(None);
     url
 }
@@ -596,7 +609,7 @@ fn button_pieces(target: &str, label: &str, wrap_in_sup: bool, lang: Lang) -> Ve
     pieces
 }
 
-fn generated_open(name: &str, attributes: &[(&str, &str)]) -> Piece {
+pub(crate) fn generated_open(name: &str, attributes: &[(&str, &str)]) -> Piece {
     let attributes = attributes
         .iter()
         .map(|(name, value)| Attribute {
@@ -610,7 +623,7 @@ fn generated_open(name: &str, attributes: &[(&str, &str)]) -> Piece {
     })
 }
 
-fn generated_close(name: &str) -> Piece {
+pub(crate) fn generated_close(name: &str) -> Piece {
     Piece::Close(LocalName::from(name))
 }
 
@@ -622,10 +635,18 @@ impl Emitter {
         };
         Self {
             serializer: HtmlSerializer::new(Vec::new(), options),
+            keeps_ids: false,
         }
     }
 
-    fn piece(&mut self, piece: &Piece) {
+    pub(crate) fn keeping_ids() -> Self {
+        Self {
+            keeps_ids: true,
+            ..Self::new()
+        }
+    }
+
+    pub(crate) fn piece(&mut self, piece: &Piece) {
         match piece {
             Piece::Open(tag) => self.open(tag),
             Piece::Close(name) => self.close(name),
@@ -637,7 +658,7 @@ impl Emitter {
         let attributes = tag
             .attributes
             .iter()
-            .filter(|attribute| attribute.name.local != local_name!("id"))
+            .filter(|attribute| self.keeps_ids || attribute.name.local != local_name!("id"))
             .map(|attribute| (&attribute.name, &*attribute.value));
         let _ = self.serializer.start_elem(html_name(&tag.name), attributes);
     }
@@ -646,11 +667,11 @@ impl Emitter {
         let _ = self.serializer.end_elem(html_name(name));
     }
 
-    fn text(&mut self, text: &str) {
+    pub(crate) fn text(&mut self, text: &str) {
         let _ = self.serializer.write_text(text);
     }
 
-    fn finish(self) -> String {
+    pub(crate) fn finish(self) -> String {
         String::from_utf8_lossy(&self.serializer.writer).into_owned()
     }
 }
