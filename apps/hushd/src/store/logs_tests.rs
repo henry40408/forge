@@ -595,6 +595,8 @@ fn the_overview_counts_the_last_24_hours_of_the_visible_devices() {
         Overview {
             queries: 4,
             blocked: 2,
+            from_cache: 0,
+            from_upstream: 0,
             blocked_names: counted(&[("a.example", 1), ("g.example", 1)]),
             devices: counted(&[("Study Desk", 3), ("10.0.0.9", 1)]),
         }
@@ -605,6 +607,8 @@ fn the_overview_counts_the_last_24_hours_of_the_visible_devices() {
         Overview {
             queries: 1,
             blocked: 1,
+            from_cache: 0,
+            from_upstream: 0,
             blocked_names: counted(&[("b.example", 1)]),
             devices: counted(&[("Bob Phone", 1)]),
         }
@@ -693,4 +697,81 @@ fn the_result_filter_applies_to_a_domain_search() {
     let found = rows(&home.conn, &home.admin_view(), &both);
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].outcome, Outcome::Blocked);
+}
+
+fn answered(entry: Entry, reason: Reason) -> Entry {
+    Entry {
+        reason: Some(reason),
+        ..entry
+    }
+}
+
+fn answers(conn: &Connection, who: &Viewable) -> (i64, i64) {
+    let overview = logs::overview(conn, who, NOW).unwrap();
+    (overview.from_cache, overview.from_upstream)
+}
+
+#[test]
+fn a_row_keeps_whether_the_cache_or_an_upstream_answered() {
+    let mut home = Home::new();
+    let entry = from_device(home.desk, "a.example");
+    home.write(&[
+        answered(entry.clone(), Reason::Cache),
+        answered(entry.clone(), Reason::Upstream),
+        answered(entry.clone(), Reason::Cache),
+        entry,
+    ]);
+    let reasons: Vec<Option<StoredReason>> =
+        rows(&home.conn, &home.admin_view(), &Filter::default())
+            .into_iter()
+            .map(|row| row.reason)
+            .collect();
+    assert_eq!(
+        reasons,
+        [
+            None,
+            Some(StoredReason::Cache),
+            Some(StoredReason::Upstream),
+            Some(StoredReason::Cache),
+        ]
+    );
+    assert_eq!(count(&home.conn, "log_reasons"), 2);
+}
+
+#[test]
+fn the_overview_counts_who_answered_the_visible_rows_of_the_last_24_hours() {
+    let mut home = Home::new();
+    let desk = from_device(home.desk, "a.example");
+    let guest = from_ip("10.0.0.9", "g.example");
+    let bob = from_device(home.bob_phone, "b.example");
+    let mut entries = vec![
+        at(answered(desk.clone(), Reason::Cache), NOW - DAY - 100),
+        at(answered(desk.clone(), Reason::Upstream), NOW - DAY - 90),
+        desk.clone(),
+        blocked(desk.clone()),
+        failed(desk.clone()),
+        answered(guest, Reason::Cache),
+        answered(desk.clone(), Reason::Cache),
+        answered(bob.clone(), Reason::Upstream),
+    ];
+    entries.extend(vec![answered(desk, Reason::Upstream); 3]);
+    entries.extend(vec![answered(bob, Reason::Cache); 4]);
+    home.write(&entries);
+    assert_eq!(answers(&home.conn, &home.admin_view()), (2, 3));
+    assert_eq!(answers(&home.conn, &home.bob_view()), (4, 1));
+}
+
+#[test]
+fn answers_are_counted_again_after_their_unused_reasons_are_deleted() {
+    let mut home = Home::new();
+    let entry = from_device(home.desk, "a.example");
+    let cached = answered(entry.clone(), Reason::Cache);
+    let asked = answered(entry.clone(), Reason::Upstream);
+    home.write(&[at(cached.clone(), 1), at(asked.clone(), 1), blocked(entry)]);
+    logs::delete_older(&home.conn, 10, 100).unwrap();
+    logs::delete_unused_texts(&home.conn).unwrap();
+    assert_eq!(count(&home.conn, "log_reasons"), 1);
+    assert_eq!(answers(&home.conn, &home.admin_view()), (0, 0));
+    home.write(&[cached.clone(), cached, asked]);
+    assert_eq!(answers(&home.conn, &home.admin_view()), (2, 1));
 }

@@ -105,7 +105,7 @@ async fn a_block_by_an_own_domain_is_logged_with_that_domain() {
 }
 
 #[tokio::test]
-async fn an_allowed_question_goes_upstream_and_is_logged_without_a_reason() {
+async fn an_allowed_question_goes_upstream_and_is_logged_as_answered_there() {
     let upstream = FakeUpstream::answering(1);
     let resolver = blocker(&upstream);
     for domain in ["fine.ads.example", "other.example"] {
@@ -115,7 +115,8 @@ async fn an_allowed_question_goes_upstream_and_is_logged_without_a_reason() {
     let entries = resolver.entries();
     assert_eq!(entries.len(), 2);
     for entry in entries {
-        assert_eq!((entry.outcome, entry.reason), (Outcome::Allowed, None));
+        let logged = (entry.outcome, entry.reason);
+        assert_eq!(logged, (Outcome::Allowed, Some(Reason::Upstream)));
     }
 }
 
@@ -142,6 +143,8 @@ async fn a_second_question_is_answered_from_the_cache() {
     assert_eq!(entries.len(), 2);
     assert_eq!(entries[1].source, source);
     assert_eq!(entries[1].outcome, Outcome::Allowed);
+    assert_eq!(entries[0].reason, Some(Reason::Upstream));
+    assert_eq!(entries[1].reason, Some(Reason::Cache));
 }
 
 #[tokio::test]
@@ -181,6 +184,9 @@ async fn resolver_arpa_is_empty_and_never_sent_upstream() {
         assert!(reply.answers.is_empty(), "{domain}");
     }
     assert!(upstream.queries_for("_dns.resolver.arpa").is_empty());
+    let entries = resolver.entries();
+    assert_eq!(entries.len(), 3);
+    assert!(entries.iter().all(|entry| entry.reason.is_none()));
 }
 
 #[tokio::test]

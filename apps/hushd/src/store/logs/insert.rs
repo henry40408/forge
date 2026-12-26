@@ -1,7 +1,8 @@
-use super::{LISTS, NO_REPLY, OWN_DOMAIN, TOO_MANY_QUESTIONS, UNREGISTERED};
+use super::{CACHE, LISTS, NO_REPLY, OWN_DOMAIN, TOO_MANY_QUESTIONS, UNREGISTERED, UPSTREAM};
 use crate::dns::resolve::Source;
 use crate::logs::{Entry, Reason};
 use rusqlite::{Connection, Statement, params};
+use std::collections::HashMap;
 
 struct Inserter<'a> {
     add_name: Statement<'a>,
@@ -9,6 +10,7 @@ struct Inserter<'a> {
     add_reason: Statement<'a>,
     find_reason: Statement<'a>,
     add_row: Statement<'a>,
+    answered_ids: HashMap<i64, i64>,
 }
 
 pub fn insert(conn: &mut Connection, entries: &[Entry], max_rows: i64) -> rusqlite::Result<()> {
@@ -40,6 +42,7 @@ impl<'a> Inserter<'a> {
                 "INSERT INTO logs (at, device_id, ip, name_id, result, reason_id)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?,
+            answered_ids: HashMap::new(),
         })
     }
 
@@ -72,6 +75,17 @@ impl<'a> Inserter<'a> {
 
     fn reason_id(&mut self, reason: &Reason) -> rusqlite::Result<i64> {
         let (kind, text) = stored_form(reason);
+        if let Some(id) = self.answered_ids.get(&kind) {
+            return Ok(*id);
+        }
+        let id = self.add_and_find_reason(kind, &text)?;
+        if matches!(reason, Reason::Cache | Reason::Upstream) {
+            self.answered_ids.insert(kind, id);
+        }
+        Ok(id)
+    }
+
+    fn add_and_find_reason(&mut self, kind: i64, text: &str) -> rusqlite::Result<i64> {
         self.add_reason.execute(params![kind, text])?;
         self.find_reason
             .query_row(params![kind, text], |row| row.get(0))
@@ -87,5 +101,7 @@ fn stored_form(reason: &Reason) -> (i64, String) {
         }
         Reason::NoReply => (NO_REPLY, String::new()),
         Reason::TooManyQuestions => (TOO_MANY_QUESTIONS, String::new()),
+        Reason::Cache => (CACHE, String::new()),
+        Reason::Upstream => (UPSTREAM, String::new()),
     }
 }
