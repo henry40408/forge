@@ -9,13 +9,15 @@ struct NavLink {
     admin_only: bool,
 }
 
+pub const OVERVIEW: Text = Text {
+    en: "Overview",
+    zh: "總覽",
+};
+
 const NAV_LINKS: &[NavLink] = &[
     NavLink {
         href: "/",
-        label: Text {
-            en: "Projects",
-            zh: "專案",
-        },
+        label: OVERVIEW,
         admin_only: false,
     },
     NavLink {

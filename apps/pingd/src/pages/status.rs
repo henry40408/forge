@@ -7,7 +7,7 @@ pub const NEW: Text = Text {
     en: "No report yet",
     zh: "還沒回報",
 };
-const NORMAL: Text = Text {
+pub const NORMAL: Text = Text {
     en: "Normal",
     zh: "正常",
 };
@@ -19,7 +19,7 @@ pub const FAILED: Text = Text {
     en: "Failed",
     zh: "失敗",
 };
-const PAUSED: Text = Text {
+pub const PAUSED: Text = Text {
     en: "Paused",
     zh: "已暫停",
 };
@@ -84,6 +84,14 @@ pub fn status_mark(tag: &str, status: Status, lang: Lang) -> String {
         _ => "",
     };
     state_mark(tag, text.get(lang), look)
+}
+
+pub fn check_state(subject: &Subject, status: Status, lang: Lang) -> String {
+    format!(
+        r#"<div class="meta">{}<div>{}</div></div>"#,
+        status_mark("div", status, lang),
+        times(subject, status, lang),
+    )
 }
 
 pub fn times(subject: &Subject, status: Status, lang: Lang) -> String {

@@ -160,7 +160,7 @@ async fn an_empty_project_says_what_a_check_is() {
     let page = app.get(ADMIN, &format!("/projects/{id}")).await;
     page.assert_shows("還沒有檢查。一個檢查監控一個排程工作。");
     page.assert_shows("新增檢查");
-    page.assert_shows("所有專案");
+    page.assert_has(r#"<p class="meta"><a href="/">總覽</a> · "#);
     page.assert_has(&format!(r#"action="/projects/{id}/new""#));
     page.assert_has(&format!(r#"href="/projects/{id}/channels""#));
     page.assert_has(&format!(r#"href="/projects/{id}/settings""#));

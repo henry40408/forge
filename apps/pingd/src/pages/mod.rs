@@ -43,6 +43,10 @@ const BACK: Text = Text {
     zh: "返回",
 };
 const SENTENCE_GAP: Text = Text { en: " ", zh: "" };
+const SHOW_CHANNELS: Text = Text {
+    en: "Show channels",
+    zh: "查看通知管道",
+};
 
 pub struct Rejected {
     pub error: Text,
@@ -101,6 +105,14 @@ fn status_note(message: Option<&str>) -> String {
 
 fn alert(message: &str) -> String {
     format!(r#"<p role="alert">{message}</p>"#)
+}
+
+fn channels_alert(message: &str, project: i64, lang: Lang) -> String {
+    alert(&format!(
+        r#"{message}{}<a href="/projects/{project}/channels">{}</a>"#,
+        SENTENCE_GAP.get(lang),
+        SHOW_CHANNELS.get(lang)
+    ))
 }
 
 fn autofocus(is_rejected: bool) -> &'static str {
