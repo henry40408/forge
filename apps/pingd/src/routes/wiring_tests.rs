@@ -111,7 +111,7 @@ async fn saving_the_settings_retries_at_once() {
     })
     .await;
     let url = answering("200 OK");
-    let fields = [("url", url.as_str()), ("token", "")];
+    let fields = [("url", url.as_str()), ("login", "none")];
     app.post(ADMIN, "/settings/ntfy", &fields).await.location();
     until("the message is sent", || app.count("deliveries") == 0).await;
     stop.send_replace(true);

@@ -2,12 +2,13 @@ use super::address::{parse_address, same_server};
 use super::{Admin, blocking, changes, form_value};
 use crate::notify::Notifier;
 use crate::pages::settings::{
-    BAD_BASE_URL, BAD_NTFY_URL, BAD_TOKEN, Invalid, Notice, Section, SettingsRejected,
-    SettingsView, TOKEN_REQUIRED, settings_page,
+    BAD_BASE_URL, BAD_NTFY_URL, BAD_PASSWORD, BAD_TOKEN, BAD_USERNAME, ENTER_PASSWORD, ENTER_TOKEN,
+    ENTER_USERNAME, Invalid, Notice, NtfyForm, PASSWORD_SERVER_CHANGED, Section, SettingsRejected,
+    SettingsView, SignIn, TOKEN_REQUIRED, TOKEN_SERVER_CHANGED, USERNAME_CHANGED, settings_page,
 };
 use crate::state::{AppState, lock_db};
 use crate::store::channels::Service;
-use crate::store::settings::{self, Settings};
+use crate::store::settings::{self, NtfyLogin, Settings};
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Query, State};
@@ -43,6 +44,7 @@ async fn show(
     let settings = load(&state).await?;
     let view = SettingsView {
         notice: notice(&settings, params.get("saved").map(String::as_str)),
+        ntfy: saved_ntfy(&settings),
         settings,
         rejected: None,
     };
@@ -50,16 +52,98 @@ async fn show(
 }
 
 fn notice(settings: &Settings, saved: Option<&str>) -> Option<Notice> {
-    let has_ntfy = settings.ntfy_url.is_some();
     match saved? {
         "address" if settings.base_url.is_some() => Some(Notice::Address),
-        "ntfy" if has_ntfy => Some(Notice::Ntfy),
-        "ntfy-token-removed" if has_ntfy && settings.ntfy_token.is_none() => {
-            Some(Notice::NtfyTokenRemoved)
-        }
+        "ntfy" if settings.ntfy_url.is_some() => Some(Notice::Ntfy),
         "pushover" if settings.pushover_token.is_some() => Some(Notice::Pushover),
         _ => None,
     }
+}
+
+fn saved_user(settings: &Settings) -> &str {
+    match &settings.ntfy_login {
+        NtfyLogin::Password { user, .. } => user,
+        _ => "",
+    }
+}
+
+fn saved_ntfy(settings: &Settings) -> NtfyForm {
+    let sign_in = SignIn::of(&settings.ntfy_login);
+    NtfyForm {
+        url: settings.ntfy_url.clone().unwrap_or_default(),
+        sign_in,
+        user: saved_user(settings).to_owned(),
+        keeps_secret: sign_in != SignIn::None,
+        is_switched: false,
+    }
+}
+
+struct Typed {
+    url: String,
+    sign_in: SignIn,
+    user: String,
+}
+
+fn typed_ntfy(settings: &Settings, typed: Typed) -> NtfyForm {
+    let Typed { url, sign_in, user } = typed;
+    let keeps_secret = kept_login(settings, sign_in, (&url, &user)).is_ok();
+    NtfyForm {
+        url,
+        sign_in,
+        user,
+        keeps_secret,
+        is_switched: false,
+    }
+}
+
+fn kept_login(
+    settings: &Settings,
+    sign_in: SignIn,
+    (url, user): (&str, &str),
+) -> Result<NtfyLogin, Invalid> {
+    let saved = &settings.ntfy_login;
+    let old_url = settings.ntfy_url.as_deref();
+    let is_moved = !old_url.is_some_and(|old| same_server(old, url));
+    match (sign_in, saved) {
+        (SignIn::None, _) => Ok(NtfyLogin::None),
+        (SignIn::Token, NtfyLogin::Token(_)) if is_moved => {
+            Err(invalid("token", TOKEN_SERVER_CHANGED))
+        }
+        (SignIn::Token, NtfyLogin::Token(_)) => Ok(saved.clone()),
+        (SignIn::Token, _) => Err(invalid("token", ENTER_TOKEN)),
+        (SignIn::Password, NtfyLogin::Password { .. }) if is_moved => {
+            Err(invalid("password", PASSWORD_SERVER_CHANGED))
+        }
+        (SignIn::Password, NtfyLogin::Password { .. }) if saved_user(settings) != user => {
+            Err(invalid("password", USERNAME_CHANGED))
+        }
+        (SignIn::Password, NtfyLogin::Password { .. }) => Ok(saved.clone()),
+        (SignIn::Password, _) => Err(invalid("password", ENTER_PASSWORD)),
+    }
+}
+
+fn typed_user(body: &[u8]) -> String {
+    form_value(body, "user").trim().to_owned()
+}
+
+fn sign_in_to_save(settings: &Settings, body: &[u8]) -> Result<SignIn, NtfyForm> {
+    let known = SignIn::parse(&form_value(body, "login"));
+    let is_switch = url::form_urlencoded::parse(body).any(|(key, _)| key == "switch");
+    if let Some(sign_in) = known.filter(|_| !is_switch) {
+        return Ok(sign_in);
+    }
+    let url = form_value(body, "url");
+    let switched_to = SignIn::parse(&form_value(body, "switch")).filter(|_| known.is_some());
+    let Some(sign_in) = switched_to else {
+        let NtfyForm { sign_in, user, .. } = saved_ntfy(settings);
+        return Err(typed_ntfy(settings, Typed { url, sign_in, user }));
+    };
+    let user = typed_user(body);
+    let form = typed_ntfy(settings, Typed { url, sign_in, user });
+    Err(NtfyForm {
+        is_switched: true,
+        ..form
+    })
 }
 
 struct Saved {
@@ -67,18 +151,8 @@ struct Saved {
     service: Option<Service>,
 }
 
-fn bad_url(error: Text) -> Invalid {
-    Invalid {
-        field: "url",
-        error,
-    }
-}
-
-fn bad_token(error: Text) -> Invalid {
-    Invalid {
-        field: "token",
-        error,
-    }
+fn invalid(field: &'static str, error: Text) -> Invalid {
+    Invalid { field, error }
 }
 
 fn typed_token(body: &[u8]) -> Result<Option<String>, Invalid> {
@@ -87,41 +161,58 @@ fn typed_token(body: &[u8]) -> Result<Option<String>, Invalid> {
         return Ok(None);
     }
     if token.len() > MAX_TOKEN || !token.bytes().all(|byte| byte.is_ascii_graphic()) {
-        return Err(bad_token(BAD_TOKEN));
+        return Err(invalid("token", BAD_TOKEN));
     }
     Ok(Some(token))
 }
 
 fn apply_address(settings: &mut Settings, body: &[u8]) -> Result<Saved, Invalid> {
     settings.base_url =
-        Some(parse_address(&form_value(body, "url")).ok_or_else(|| bad_url(BAD_BASE_URL))?);
+        Some(parse_address(&form_value(body, "url")).ok_or_else(|| invalid("url", BAD_BASE_URL))?);
     Ok(Saved {
         code: "address",
         service: None,
     })
 }
 
-fn apply_ntfy(settings: &mut Settings, body: &[u8]) -> Result<Saved, Invalid> {
-    let url = parse_address(&form_value(body, "url")).ok_or_else(|| bad_url(BAD_NTFY_URL))?;
-    let typed = typed_token(body)?;
-    let had_token = settings.ntfy_token.is_some();
-    let moved = settings
-        .ntfy_url
-        .as_deref()
-        .is_some_and(|old| !same_server(old, &url));
-    let forgotten = moved || !form_value(body, "forget").is_empty();
-    let kept = settings.ntfy_token.take().filter(|_| !forgotten);
-    settings.ntfy_token = typed.or(kept);
+fn apply_ntfy(settings: &mut Settings, body: &[u8], sign_in: SignIn) -> Result<Saved, Invalid> {
+    let url =
+        parse_address(&form_value(body, "url")).ok_or_else(|| invalid("url", BAD_NTFY_URL))?;
+    settings.ntfy_login = match sign_in {
+        SignIn::None => NtfyLogin::None,
+        SignIn::Token => token_login(settings, body, &url)?,
+        SignIn::Password => password_login(settings, body, &url)?,
+    };
     settings.ntfy_url = Some(url);
-    let removed = had_token && settings.ntfy_token.is_none();
     Ok(Saved {
-        code: if removed {
-            "ntfy-token-removed"
-        } else {
-            "ntfy"
-        },
+        code: "ntfy",
         service: Some(Service::Ntfy),
     })
+}
+
+fn token_login(settings: &Settings, body: &[u8], url: &str) -> Result<NtfyLogin, Invalid> {
+    match typed_token(body)? {
+        Some(token) => Ok(NtfyLogin::Token(token)),
+        None => kept_login(settings, SignIn::Token, (url, "")),
+    }
+}
+
+fn password_login(settings: &Settings, body: &[u8], url: &str) -> Result<NtfyLogin, Invalid> {
+    let user = typed_user(body);
+    if user.is_empty() {
+        return Err(invalid("user", ENTER_USERNAME));
+    }
+    if user.contains(':') || user.chars().any(char::is_control) {
+        return Err(invalid("user", BAD_USERNAME));
+    }
+    let password = form_value(body, "password");
+    if password.chars().any(char::is_control) {
+        return Err(invalid("password", BAD_PASSWORD));
+    }
+    if password.is_empty() {
+        return kept_login(settings, SignIn::Password, (url, &user));
+    }
+    Ok(NtfyLogin::Password { user, password })
 }
 
 fn apply_pushover(settings: &mut Settings, body: &[u8]) -> Result<Saved, Invalid> {
@@ -129,7 +220,7 @@ fn apply_pushover(settings: &mut Settings, body: &[u8]) -> Result<Saved, Invalid
         settings.pushover_token = Some(token);
     }
     if settings.pushover_token.is_none() {
-        return Err(bad_token(TOKEN_REQUIRED));
+        return Err(invalid("token", TOKEN_REQUIRED));
     }
     Ok(Saved {
         code: "pushover",
@@ -137,12 +228,14 @@ fn apply_pushover(settings: &mut Settings, body: &[u8]) -> Result<Saved, Invalid
     })
 }
 
-type Apply = fn(&mut Settings, &[u8]) -> Result<Saved, Invalid>;
+trait Apply: FnOnce(&mut Settings, &[u8]) -> Result<Saved, Invalid> + Send + 'static {}
+
+impl<F> Apply for F where F: FnOnce(&mut Settings, &[u8]) -> Result<Saved, Invalid> + Send + 'static {}
 
 async fn save(
     state: &AppState,
     body: Bytes,
-    apply: Apply,
+    apply: impl Apply,
 ) -> Result<Result<Saved, Invalid>, StatusCode> {
     let db = state.db.clone();
     let notifier = state.notifier.clone();
@@ -175,10 +268,11 @@ async fn submit(
     Admin(current): Admin,
     state: AppState,
     body: Bytes,
-    (section, apply): (Section, Apply),
+    (section, apply): (Section, impl Apply),
 ) -> Result<Response, StatusCode> {
     let typed_url = form_value(&body, "url");
-    let forget = !form_value(&body, "forget").is_empty();
+    let sign_in = SignIn::parse(&form_value(&body, "login"));
+    let user = typed_user(&body);
     let invalid = match save(&state, body, apply).await? {
         Ok(saved) => {
             let to = format!("/settings?saved={}", saved.code);
@@ -186,14 +280,22 @@ async fn submit(
         }
         Err(invalid) => invalid,
     };
+    let settings = load(&state).await?;
+    let ntfy = match sign_in.filter(|_| section == Section::Ntfy) {
+        Some(sign_in) => {
+            let url = typed_url.clone();
+            typed_ntfy(&settings, Typed { url, sign_in, user })
+        }
+        None => saved_ntfy(&settings),
+    };
     let view = SettingsView {
-        settings: load(&state).await?,
+        ntfy,
+        settings,
         notice: None,
         rejected: Some(SettingsRejected {
             section,
             invalid,
             typed_url,
-            forget,
         }),
     };
     let page = settings_page(current.viewer, &view);
@@ -213,7 +315,21 @@ async fn save_ntfy(
     State(state): State<AppState>,
     body: Bytes,
 ) -> Result<Response, StatusCode> {
-    submit(admin, state, body, (Section::Ntfy, apply_ntfy)).await
+    let settings = load(&state).await?;
+    let sign_in = match sign_in_to_save(&settings, &body) {
+        Ok(sign_in) => sign_in,
+        Err(ntfy) => {
+            let view = SettingsView {
+                ntfy,
+                settings,
+                notice: None,
+                rejected: None,
+            };
+            return Ok(settings_page(admin.0.viewer, &view).into_response());
+        }
+    };
+    let apply = move |settings: &mut Settings, body: &[u8]| apply_ntfy(settings, body, sign_in);
+    submit(admin, state, body, (Section::Ntfy, apply)).await
 }
 
 async fn save_pushover(

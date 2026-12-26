@@ -1,27 +1,33 @@
 use super::{Message, Sent, client};
 use crate::store::channels::Problem;
+use crate::store::settings::NtfyLogin;
 use reqwest::header::CONTENT_TYPE;
-use reqwest::{Client, StatusCode};
+use reqwest::{Client, RequestBuilder, StatusCode};
 use std::fmt::Write;
 
 pub struct Target<'a> {
     pub url: &'a str,
-    pub token: Option<&'a str>,
+    pub login: &'a NtfyLogin,
     pub topic: &'a str,
 }
 
 pub async fn send(client: &Client, target: &Target<'_>, message: &Message) -> Sent {
-    let mut request = client
+    let request = client
         .post(target.url)
         .header(CONTENT_TYPE, "application/json")
         .body(body(target.topic, message));
-    if let Some(token) = target.token {
-        request = request.bearer_auth(token);
-    }
-    match request.send().await {
+    match signed_in(request, target.login).send().await {
         Ok(response) if response.status() == StatusCode::OK => Sent::Delivered,
         Ok(response) => Sent::Failed(Problem::Status(response.status().as_u16())),
         Err(error) => client::failed(error),
+    }
+}
+
+fn signed_in(request: RequestBuilder, login: &NtfyLogin) -> RequestBuilder {
+    match login {
+        NtfyLogin::None => request,
+        NtfyLogin::Token(token) => request.bearer_auth(token),
+        NtfyLogin::Password { user, password } => request.basic_auth(user, Some(password)),
     }
 }
 

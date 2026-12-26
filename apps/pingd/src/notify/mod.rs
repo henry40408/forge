@@ -72,7 +72,7 @@ impl<'a> Route<'a> {
         let route = match channel.service {
             Service::Ntfy => Route::Ntfy(ntfy::Target {
                 url: settings.ntfy_url.as_deref()?,
-                token: settings.ntfy_token.as_deref(),
+                login: &settings.ntfy_login,
                 topic: &channel.target,
             }),
             Service::Pushover => Route::Pushover(pushover::Target {

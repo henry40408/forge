@@ -1,5 +1,5 @@
 use super::channels::{self, Service};
-use super::settings::{self, Settings};
+use super::settings::{self, NtfyLogin, Settings};
 use super::support_tests::*;
 use super::{checks, deliveries, projects};
 use crate::checks::Event;
@@ -44,7 +44,7 @@ fn a_letter_has_all_that_is_needed_to_send_it() {
     let (home, check, channel) = with_check();
     let saved = Settings {
         ntfy_url: Some("https://ntfy.example".to_owned()),
-        ntfy_token: Some("token".to_owned()),
+        ntfy_login: NtfyLogin::Token("token".to_owned()),
         ..Settings::default()
     };
     settings::save(&home.conn, &saved).unwrap();

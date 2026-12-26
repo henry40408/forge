@@ -22,7 +22,7 @@ const FIELDS: [(&str, &str); 14] = [
     ("on", "1"),
     ("url", "https://intruder.example"),
     ("token", "intruder"),
-    ("forget", "1"),
+    ("login", "none"),
 ];
 const CHANNEL_FIELDS: [(&str, &str); 3] = [("kind", "ntfy"), ("name", "Intruder"), ("target", "x")];
 const SETTINGS_POSTS: [&str; 3] = ["/settings/address", "/settings/ntfy", "/settings/pushover"];
@@ -170,6 +170,9 @@ async fn only_the_admin_reaches_the_notification_settings() {
         let response = app.post(USER, path, &FIELDS).await;
         assert_eq!(response.status, StatusCode::NOT_FOUND, "{path}");
     }
+    let switch = [("url", ORIGIN), ("login", "token"), ("switch", "password")];
+    let response = app.post(USER, "/settings/ntfy", &switch).await;
+    assert_eq!(response.status, StatusCode::NOT_FOUND);
     assert_eq!(app.snapshot(), before);
     app.get(USER, "/").await.assert_lacks(r#"href="/settings""#);
     app.get(ADMIN, "/").await.assert_has(r#"href="/settings""#);

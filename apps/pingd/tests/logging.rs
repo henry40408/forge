@@ -3,6 +3,9 @@ mod common;
 use common::{CHECK, NTFY_TOKEN, PUSHOVER_TOKEN, QUIET, Server, TOPIC, UNKNOWN, USER_KEY, status};
 
 const LOG_TEXT: &str = "secretTextOfTheJobLog";
+const NTFY_USER: &str = "secretNtfyUser";
+const NTFY_PASSWORD: &str = "secretNtfyPassword";
+const NTFY_BASIC: &str = "c2VjcmV0TnRmeVVzZXI6c2VjcmV0TnRmeVBhc3N3b3Jk";
 
 fn report(server: &Server, line: &str) -> String {
     let head = format!("{line} HTTP/1.1");
@@ -69,6 +72,9 @@ fn assert_nothing_private_is_logged(server: &mut Server) {
         USER_KEY.to_owned(),
         LOG_TEXT.to_owned(),
         "ping/".to_owned(),
+        NTFY_USER.to_owned(),
+        NTFY_PASSWORD.to_owned(),
+        NTFY_BASIC.to_owned(),
     ];
     for line in server.lines() {
         for secret in &secrets {
@@ -90,5 +96,19 @@ fn a_run_leaves_no_secret_in_the_process_log_with_forward_auth() {
     let mut server = Server::start_with("log-forward", &environment);
     send_every_kind_of_request(&server);
     assert_eq!(server.status_of("GET /nothing"), "HTTP/1.1 403 Forbidden");
+    assert_nothing_private_is_logged(&mut server);
+}
+
+#[test]
+fn a_run_leaves_no_ntfy_password_in_the_process_log() {
+    let mut server = Server::start("log-ntfy-password");
+    server
+        .database()
+        .execute_batch(&format!(
+            "UPDATE settings SET ntfy_token = NULL, ntfy_user = '{NTFY_USER}',
+             ntfy_password = '{NTFY_PASSWORD}'"
+        ))
+        .expect("sign in with a password");
+    send_every_kind_of_request(&server);
     assert_nothing_private_is_logged(&mut server);
 }
