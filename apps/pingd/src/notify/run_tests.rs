@@ -714,6 +714,27 @@ async fn a_refusal_of_the_old_content_does_not_mark_the_new_one() {
 }
 
 #[tokio::test]
+async fn a_message_signs_in_the_way_the_settings_say() {
+    let cases = [
+        ("ntfy_token = 'tk_secret'", Some("Bearer tk_secret")),
+        (
+            "ntfy_token = NULL, ntfy_user = 'alice', ntfy_password = 's3cret'",
+            Some("Basic YWxpY2U6czNjcmV0"),
+        ),
+        ("ntfy_token = NULL", None),
+    ];
+    for (columns, header) in cases {
+        let server = Server::start(|_| Reply::ok()).await;
+        let fixture = Fixture::with_ntfy(&server);
+        execute(&fixture.db, &format!("UPDATE settings SET {columns}"), []);
+        let channel = fixture.channel(Service::Ntfy, "phone");
+        assert_eq!(fixture.test(&channel).await.unwrap(), Tested::Delivered);
+        let request = server.requests().remove(0);
+        assert_eq!(request.header("authorization"), header, "{columns}");
+    }
+}
+
+#[tokio::test]
 async fn saving_the_settings_ends_a_wait_and_uses_only_the_new_server_and_token() {
     let old = Server::start(|_| Reply::status(500)).await;
     let new = Server::start(|_| Reply::ok()).await;

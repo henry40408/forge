@@ -1,6 +1,7 @@
 use super::ntfy::{Target, send};
 use super::{Message, Sent};
 use crate::store::channels::Problem;
+use crate::store::settings::NtfyLogin;
 use reqwest::Client;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -236,10 +237,21 @@ pub fn message() -> Message {
     }
 }
 
-async fn post(server: &Server, token: Option<&str>, message: &Message) -> Sent {
+fn token(token: &str) -> NtfyLogin {
+    NtfyLogin::Token(token.to_owned())
+}
+
+fn password(user: &str, password: &str) -> NtfyLogin {
+    NtfyLogin::Password {
+        user: user.to_owned(),
+        password: password.to_owned(),
+    }
+}
+
+async fn post(server: &Server, login: &NtfyLogin, message: &Message) -> Sent {
     let target = Target {
         url: &server.url,
-        token,
+        login,
         topic: "my_topic",
     };
     send(&client(), &target, message).await
@@ -248,7 +260,7 @@ async fn post(server: &Server, token: Option<&str>, message: &Message) -> Sent {
 #[tokio::test]
 async fn a_message_is_posted_as_json_to_the_root_of_the_server() {
     let server = Server::start(|_| Reply::ok()).await;
-    let sent = post(&server, Some("tk_secret"), &message()).await;
+    let sent = post(&server, &token("tk_secret"), &message()).await;
     assert_eq!(sent, Sent::Delivered);
     let request = server.requests().remove(0);
     assert_eq!(request.method, "POST");
@@ -261,13 +273,16 @@ async fn a_message_is_posted_as_json_to_the_root_of_the_server() {
 }
 
 #[tokio::test]
-async fn nothing_is_sent_for_a_missing_token_or_link() {
+async fn nothing_is_sent_for_a_missing_sign_in_or_link() {
     let server = Server::start(|_| Reply::ok()).await;
     let message = Message {
         link: None,
         ..message()
     };
-    assert_eq!(post(&server, None, &message).await, Sent::Delivered);
+    assert_eq!(
+        post(&server, &NtfyLogin::None, &message).await,
+        Sent::Delivered
+    );
     let request = server.requests().remove(0);
     assert_eq!(request.header("authorization"), None);
     assert!(!request.body.contains("\"click\""), "{}", request.body);
@@ -277,7 +292,7 @@ async fn nothing_is_sent_for_a_missing_token_or_link() {
 async fn any_other_status_is_a_failure_with_that_status() {
     for status in [400, 401, 403, 404, 429, 500, 502, 503] {
         let server = Server::start(move |_| Reply::status(status)).await;
-        let sent = post(&server, None, &message()).await;
+        let sent = post(&server, &NtfyLogin::None, &message()).await;
         assert_eq!(sent, Sent::Failed(Problem::Status(status)));
     }
 }
@@ -292,9 +307,46 @@ async fn a_closed_port_is_no_answer() {
     let url = format!("http://127.0.0.1:{port}");
     let target = Target {
         url: &url,
-        token: None,
+        login: &NtfyLogin::None,
         topic: "t",
     };
     let sent = send(&client(), &target, &message()).await;
     assert_eq!(sent, Sent::Failed(Problem::NoAnswer));
+}
+
+#[tokio::test]
+async fn a_username_and_password_are_sent_as_basic_auth_in_utf8() {
+    let cases = [
+        ("s3cret", "Basic YWxpY2U6czNjcmV0"),
+        ("pa:ss", "Basic YWxpY2U6cGE6c3M="),
+        ("pässwörd 密", "Basic YWxpY2U6cMOkc3N3w7ZyZCDlr4Y="),
+    ];
+    for (typed, header) in cases {
+        let server = Server::start(|_| Reply::ok()).await;
+        let sent = post(&server, &password("alice", typed), &message()).await;
+        assert_eq!(sent, Sent::Delivered);
+        let request = server.requests().remove(0);
+        assert_eq!(request.header("authorization"), Some(header), "{typed}");
+    }
+}
+
+#[tokio::test]
+async fn a_redirect_is_not_followed_so_the_sign_in_reaches_no_other_server() {
+    for login in [token("tk_secret"), password("alice", "s3cret")] {
+        let other = Server::start(|_| Reply::ok()).await;
+        let location = other.url.clone();
+        let server = Server::start(move |_| Reply {
+            location: Some(location.clone()),
+            ..Reply::status(307)
+        })
+        .await;
+        let target = Target {
+            url: &server.url,
+            login: &login,
+            topic: "t",
+        };
+        let sent = send(&super::client::build(), &target, &message()).await;
+        assert_eq!(sent, Sent::Failed(Problem::Status(307)));
+        assert_eq!(other.count(), 0);
+    }
 }

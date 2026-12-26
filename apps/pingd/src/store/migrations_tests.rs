@@ -1,3 +1,4 @@
+use super::settings::{self, NtfyLogin};
 use super::support_tests::*;
 use rusqlite::Connection;
 
@@ -15,7 +16,37 @@ fn the_database_version_is_the_number_of_migrations() {
     let version: i64 = open()
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 4);
+    assert_eq!(version, 5);
+}
+
+fn upgraded_from_v0_5_0() -> Connection {
+    let conn = db_migrate::open_in_memory(&crate::MIGRATIONS[..4]).unwrap();
+    conn.execute_batch(
+        "UPDATE settings SET ntfy_url = 'https://ntfy.example', ntfy_token = 'tk_old'",
+    )
+    .unwrap();
+    conn.execute_batch(crate::MIGRATIONS[4]).unwrap();
+    conn
+}
+
+#[test]
+fn an_upgrade_keeps_the_ntfy_address_and_token() {
+    let saved = settings::load(&upgraded_from_v0_5_0()).unwrap();
+    assert_eq!(saved.ntfy_url.as_deref(), Some("https://ntfy.example"));
+    assert_eq!(saved.ntfy_login, NtfyLogin::Token("tk_old".to_owned()));
+}
+
+#[test]
+fn half_a_sign_in_or_two_sign_ins_cannot_be_stored() {
+    let conn = upgraded_from_v0_5_0();
+    for columns in [
+        "ntfy_token = NULL, ntfy_user = 'u'",
+        "ntfy_token = NULL, ntfy_password = 'p'",
+        "ntfy_user = 'u', ntfy_password = 'p'",
+    ] {
+        let sql = format!("UPDATE settings SET {columns}");
+        assert!(conn.execute_batch(&sql).is_err(), "{columns}");
+    }
 }
 
 #[test]
