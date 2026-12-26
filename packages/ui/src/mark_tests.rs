@@ -152,6 +152,7 @@ fn the_page_shell_loads_the_pick_script_and_the_bare_shell_does_not() {
     assert_contract(&full);
     assert!(!bare_page(Lang::En, "Search", "").0.contains("pick-rows"));
     assert!(PAGE_CSP.contains("script-src 'self';"));
+    assert!(PAGE_CSP.contains("connect-src 'self';"));
 }
 
 #[test]
