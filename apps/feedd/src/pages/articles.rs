@@ -82,15 +82,15 @@ pub fn read_marker(lang: Lang) -> String {
 }
 
 pub fn article_item(item: &ItemView, followed_by: &str, lang: Lang) -> String {
-    let (class, marker) = if item.is_read {
-        (r#" class="muted""#, read_marker(lang))
+    let title = escape(display_title(item.title, lang));
+    let (class, link) = if item.is_read {
+        (r#" class="muted""#, format!("{title}{}", read_marker(lang)))
     } else {
-        ("", String::new())
+        ("", format!("<strong>{title}</strong>"))
     };
     format!(
-        r#"<li{class}><a href="/articles/{}">{}{marker}</a> <span class="meta">{}</span>{followed_by}</li>"#,
+        r#"<li{class}><a href="/articles/{}">{link}</a> <span class="meta">{}</span>{followed_by}</li>"#,
         item.id,
-        escape(display_title(item.title, lang)),
         time_element(item.published_at),
     )
 }
@@ -235,10 +235,10 @@ mod tests {
     }
 
     #[test]
-    fn unread_item_has_no_class_and_shows_title_then_time() {
+    fn unread_item_shows_a_bold_title_then_the_time() {
         assert_eq!(
             item("hello", false),
-            r#"<li><a href="/articles/7">hello</a> <span class="meta"><time datetime="2023-11-14T22:13:20Z">2023-11-14 22:13 UTC</time></span></li>"#
+            r#"<li><a href="/articles/7"><strong>hello</strong></a> <span class="meta"><time datetime="2023-11-14T22:13:20Z">2023-11-14 22:13 UTC</time></span></li>"#
         );
     }
 

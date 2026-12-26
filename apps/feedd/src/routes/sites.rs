@@ -240,12 +240,14 @@ mod tests {
         read_marks::open(&app.state.lock_db(), alice, read, 1).unwrap();
         let uri = format!("/sites/{feed}");
         let for_alice = text(app.send(get("alice", &uri)).await).await;
-        assert!(for_alice.contains(&format!(r#"<li><a href="/articles/{unread}">unread</a>"#)));
+        assert!(for_alice.contains(&format!(
+            r#"<li><a href="/articles/{unread}"><strong>unread</strong></a>"#
+        )));
         assert!(for_alice.contains(&format!(
             r#"<li class="muted"><a href="/articles/{read}">read<span class="visually-hidden">（已讀）</span></a>"#
         )));
         let for_bob = text(app.send(get("bob", &format!("/sites/{bobs_feed}"))).await).await;
-        assert!(for_bob.contains(">read</a>"));
+        assert!(for_bob.contains("><strong>read</strong></a>"));
         assert!(!for_bob.contains(r#"class="muted""#));
         assert!(!for_bob.contains("已讀"));
     }

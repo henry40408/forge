@@ -240,7 +240,7 @@ mod tests {
         ];
         let html = render(SIGNED_OUT, &page("Feed", articles, None));
         let unread = html
-            .find(r#"<li><a href="/articles/9">unread one</a>"#)
+            .find(r#"<li><a href="/articles/9"><strong>unread one</strong></a>"#)
             .unwrap();
         let read = html
             .find(r#"<li class="muted"><a href="/articles/8">read one<span"#)
