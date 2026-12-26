@@ -1,6 +1,6 @@
 use crate::query::collapse;
+use crate::raw_text::raw_kind;
 use html5ever::tendril::StrTendril;
-use html5ever::tokenizer::states::{RawKind, Rawtext, ScriptData};
 use html5ever::tokenizer::{
     BufferQueue, CharacterTokens, Tag, TagKind, TagToken, Token, TokenSink, TokenSinkResult,
     Tokenizer, TokenizerOpts,
@@ -170,14 +170,6 @@ impl TextState {
                 .map(|c| if c.is_whitespace() { ' ' } else { c });
             self.text.extend(spaced);
         }
-    }
-}
-
-fn raw_kind(name: &str) -> Option<RawKind> {
-    match name {
-        "script" => Some(ScriptData),
-        "style" | "iframe" | "noscript" => Some(Rawtext),
-        _ => None,
     }
 }
 

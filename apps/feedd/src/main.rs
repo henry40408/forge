@@ -1,3 +1,6 @@
+mod annotations;
+#[cfg(test)]
+mod annotations_tests;
 mod built_size;
 #[cfg(test)]
 mod built_size_tests;
@@ -25,6 +28,7 @@ mod pages;
 mod query;
 #[cfg(test)]
 mod query_tests;
+mod raw_text;
 mod rotation;
 mod routes;
 mod sanitize;

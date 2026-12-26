@@ -1,3 +1,4 @@
+use crate::annotations::{self, Annotated, note_id};
 use crate::footnotes::attach_popovers_to_clean;
 use crate::url_input::absolute_http_url;
 use ammonia::{Builder, UrlRelative};
@@ -13,6 +14,10 @@ const FOCUSABLE_SCROLL_TAGS: [&str; 2] = ["pre", "table"];
 const NO_ALT_PLACEHOLDER: Text = Text {
     en: "[Image unavailable]",
     zh: "〔圖片無法顯示〕",
+};
+const NOTES_HEADING: Text = Text {
+    en: "Notes",
+    zh: "註解",
 };
 const SPOKEN_LABEL_CLASS: &str = "visually-hidden";
 const ATTRIBUTE_ENTITIES: [(&str, &str); 5] = [
@@ -102,21 +107,39 @@ impl ImgAttributes {
 
 pub fn sanitize_article(article: &ArticleHtml) -> String {
     let scope = ProxyScope::new(article.article_id, article.full_text_at);
-    let cleaned = clean(article.html, article.base);
+    let cleaned = clean(article.html, article.base, article.lang);
     let rewritten = rewrite_images(&cleaned, &scope, article.lang);
     let footnoted =
         attach_popovers_to_clean(&rewritten, article.base, article.article_id, article.lang);
     restrict_to_proxy(&footnoted, scope)
 }
 
-pub fn clean(html: &str, base: Option<&Url>) -> String {
+pub fn clean(html: &str, base: Option<&Url>, lang: Lang) -> String {
     let mut builder = base_builder();
     builder
         .add_generic_attributes(&["id"])
         .url_relative(UrlRelative::Custom(Box::new(relative_resolver(
             base.cloned(),
         ))));
-    builder.clean(html).to_string()
+    match annotations::extract(html, base) {
+        Some(annotated) => clean_with_notes(&builder, &annotated, lang),
+        None => builder.clean(html).to_string(),
+    }
+}
+
+fn clean_with_notes(builder: &Builder, annotated: &Annotated, lang: Lang) -> String {
+    let body = builder.clean(&annotated.body);
+    let items: String = annotated
+        .notes
+        .iter()
+        .zip(1..)
+        .map(|(note, number)| {
+            let id = note_id(number);
+            format!(r#"<li id="{id}">{}</li>"#, builder.clean(note))
+        })
+        .collect();
+    let heading = NOTES_HEADING.get(lang);
+    format!("{body}<h2>{heading}</h2><ol>{items}</ol>")
 }
 
 pub fn scan_images(cleaned: &str) -> Vec<Url> {
@@ -384,7 +407,7 @@ mod tests {
     #[test]
     fn tabindex_does_not_change_image_numbering() {
         let input = r#"<pre><img src="https://a.example/a.png"></pre><table><tr><td><img src="https://b.example/b.png"></td></tr></table>"#;
-        let sources = scan_images(&clean(input, None));
+        let sources = scan_images(&clean(input, None, Lang::ZhHant));
         assert_eq!(sources.len(), 2);
         let html = sanitized(input, None, ARTICLE_ID, Lang::ZhHant);
         assert!(html.contains("/images/7/0"));
@@ -461,7 +484,7 @@ mod tests {
 
     #[test]
     fn relative_image_src_resolves_against_base() {
-        let cleaned = clean(r#"<img src="/a.png">"#, Some(&base()));
+        let cleaned = clean(r#"<img src="/a.png">"#, Some(&base()), Lang::ZhHant);
         let images = scan_images(&cleaned);
         assert_eq!(images.len(), 1);
         assert_eq!(images[0].as_str(), "https://example.com/a.png");
@@ -470,7 +493,7 @@ mod tests {
     #[test]
     fn scan_images_numbers_only_http_images() {
         let input = r#"<img src="https://a.example/a.png"><img src="mailto:x@example.com"><img alt="none"><img src="https://b.example/b.png" alt="b">"#;
-        let sources: Vec<String> = scan_images(&clean(input, None))
+        let sources: Vec<String> = scan_images(&clean(input, None, Lang::ZhHant))
             .into_iter()
             .map(|src| src.to_string())
             .collect();
@@ -489,6 +512,7 @@ mod tests {
         let cleaned = clean(
             r#"<p>a</p><img src="https://a.example/a.png" alt="x"><p>b</p>"#,
             None,
+            Lang::ZhHant,
         );
         let images = scan_all(&cleaned);
         assert_eq!(images.len(), 1);
@@ -500,7 +524,7 @@ mod tests {
     #[test]
     fn scan_and_rewrite_agree_on_numbering() {
         let input = r#"<img src="mailto:a@example.com"><img src="https://a.example/a.png"><img src="data:image/png;base64,AAAA"><img src="https://b.example/b.png"><img>"#;
-        let proxied = scan_images(&clean(input, None)).len();
+        let proxied = scan_images(&clean(input, None, Lang::ZhHant)).len();
         let html = sanitized(input, None, ARTICLE_ID, Lang::ZhHant);
         assert_eq!(img_tags(&html).len(), proxied);
         assert_eq!(html.matches("〔圖片無法顯示〕").count(), 3);
@@ -510,8 +534,8 @@ mod tests {
     #[test]
     fn scan_images_is_deterministic() {
         let input = r#"<p><img src="https://a.example/a.png" alt="a"></p><img src="https://b.example/b.png">"#;
-        let first = clean(input, Some(&base()));
-        let second = clean(input, Some(&base()));
+        let first = clean(input, Some(&base()), Lang::ZhHant);
+        let second = clean(input, Some(&base()), Lang::ZhHant);
         assert_eq!(first, second);
         let sources = |cleaned: &str| -> Vec<String> {
             scan_images(cleaned)
@@ -594,7 +618,7 @@ mod tests {
             r#"<img src="https://a.example/a.png" alt="{}">"#,
             escape(alt)
         );
-        let cleaned = clean(&input, None);
+        let cleaned = clean(&input, None, Lang::ZhHant);
         let after_alt = &cleaned[cleaned.find(r#"alt=""#).unwrap() + 5..];
         let value = &after_alt[..after_alt.find('"').unwrap()];
         assert_eq!(
@@ -612,7 +636,7 @@ mod tests {
     #[test]
     fn img_markup_in_text_or_attributes_is_not_an_image() {
         let input = r#"<p>&lt;img src="https://evil.example/x.png"&gt;</p><span title="&lt;img src='https://evil.example/y.png'&gt;">z</span>"#;
-        let cleaned = clean(input, None);
+        let cleaned = clean(input, None, Lang::ZhHant);
         assert!(scan_images(&cleaned).is_empty());
         assert!(!cleaned.contains("<img"));
         let html = article(input);
@@ -715,7 +739,7 @@ mod tests {
     #[test]
     fn clean_keeps_ids_for_the_footnote_pass_and_the_article_drops_them() {
         let input = r#"<p id="x">t</p>"#;
-        assert_eq!(clean(input, None), input);
+        assert_eq!(clean(input, None, Lang::ZhHant), input);
         assert_eq!(article(input), "<p>t</p>");
     }
 
@@ -827,7 +851,7 @@ mod tests {
             r#"<p>a</p><img src="https://a.example/a.png" alt="a">"#,
             r#"<ol><li><img src="https://b.example/b.png" alt="b"></li></ol>"#,
         );
-        let sources = |input: &str| scan_images(&clean(input, Some(&base())));
+        let sources = |input: &str| scan_images(&clean(input, Some(&base()), Lang::ZhHant));
         assert_eq!(sources(footnoted), sources(plain));
         assert_eq!(sources(footnoted).len(), 2);
         let html = article(footnoted);
@@ -849,7 +873,7 @@ mod tests {
             r#"<pre>  keep</pre><table><tr><td>cell</td></tr></table><img id="pic" src="/a.png" alt="a">"#,
         );
         let base = base();
-        let cleaned = clean(input, Some(&base));
+        let cleaned = clean(input, Some(&base), Lang::ZhHant);
         let expected = IDS.iter().fold(cleaned.clone(), |text, id| {
             text.replace(&format!(r#" id="{id}""#), "")
         });

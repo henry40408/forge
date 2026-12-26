@@ -17,6 +17,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use std::collections::HashMap;
 use tokio::task;
+use ui::Lang;
 use url::Url;
 
 const IMAGE_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
@@ -141,7 +142,7 @@ fn origin_referer(url: &Url) -> String {
 }
 
 fn nth_image(content: &str, base: Option<&Url>, number: usize) -> Option<Url> {
-    let cleaned = sanitize::clean(content, base);
+    let cleaned = sanitize::clean(content, base, Lang::En);
     sanitize::scan_images(&cleaned).into_iter().nth(number)
 }
 
@@ -493,6 +494,29 @@ mod tests {
         let reply = app.get_as("alice", &format!("/images/{id}/0")).await;
         assert_eq!(reply.status, StatusCode::OK);
         assert_eq!(server.requests()[0].path, "/media/rel.png");
+    }
+
+    #[tokio::test]
+    async fn image_numbers_match_the_page_when_a_note_holds_an_image() {
+        let server = png_server();
+        let app = App::new(&server);
+        let content = "<p><abbr><span>a</span><div><img src=\"/note.png\" alt=\"note\"></div></abbr></p><img src=\"/after.png\" alt=\"after\">";
+        let id = app.add_article("alice", content);
+        let base = Url::parse(&app.article_url).unwrap();
+        let page = crate::sanitize::sanitize_article(&crate::sanitize::ArticleHtml {
+            html: content,
+            base: Some(&base),
+            article_id: id,
+            full_text_at: None,
+            lang: ui::Lang::ZhHant,
+        });
+        for (number, alt) in ["after", "note"].into_iter().enumerate() {
+            let tag = format!("<img src=\"/images/{id}/{number}\" alt=\"{alt}\"");
+            assert!(page.contains(&tag), "{tag}: {page}");
+            app.get_as("alice", &format!("/images/{id}/{number}")).await;
+        }
+        let paths: Vec<String> = server.requests().into_iter().map(|r| r.path).collect();
+        assert_eq!(paths, ["/after.png", "/note.png"]);
     }
 
     #[tokio::test]

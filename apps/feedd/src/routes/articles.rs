@@ -488,7 +488,7 @@ mod tests {
         let feed = harness.feed_of(user);
         let article = harness.insert_article(feed, "post", PUBLISHED_AT, content);
         let base = Url::parse("https://example.com/post").unwrap();
-        let route_images = scan_images(&clean(content, Some(&base)));
+        let route_images = scan_images(&clean(content, Some(&base), Lang::ZhHant));
         let body = text(
             harness
                 .get_with_cookie(&format!("/articles/{article}"), &cookie)
