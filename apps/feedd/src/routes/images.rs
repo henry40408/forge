@@ -604,9 +604,10 @@ mod tests {
             assert_failure(&reply, StatusCode::BAD_GATEWAY);
         }
         assert_eq!(server.requests().len(), 3);
-        for url in &urls {
-            let error = app.state.fetcher.get_image(url, None).unwrap_err();
-            assert_eq!(error, FetchError::Blocked, "{url}");
+        for url in urls {
+            let fetcher = app.state.fetcher.clone();
+            let result = task::spawn_blocking(move || fetcher.get_image(&url, None));
+            assert_eq!(result.await.unwrap(), Err(FetchError::Blocked));
         }
     }
 

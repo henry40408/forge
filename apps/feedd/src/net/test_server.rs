@@ -1,26 +1,21 @@
 use super::fetcher::Fetcher;
 use super::guard::GuardedResolver;
 use super::nat64::Nat64Prefixes;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
-use ureq::Error;
-use ureq::config::Config;
-use ureq::http::Uri;
-use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
-use ureq::unversioned::transport::NextTimeout;
 
 const TEST_ORIGIN_HOST: &str = "origin.test";
 const ENDLESS_CHUNK: usize = 64 * 1024;
 const ENDLESS_CAP: usize = 256 * 1024 * 1024;
 const HANG_DURATION: Duration = Duration::from_secs(3);
 
-#[derive(Debug)]
 pub struct TestOriginResolver {
-    guarded: GuardedResolver<DefaultResolver>,
+    guarded: GuardedResolver,
     origin: SocketAddr,
 }
 
@@ -33,41 +28,29 @@ impl TestOriginResolver {
     }
 }
 
-impl Resolver for TestOriginResolver {
-    fn resolve(
-        &self,
-        uri: &Uri,
-        config: &Config,
-        timeout: NextTimeout,
-    ) -> Result<ResolvedSocketAddrs, Error> {
-        if uri.host() != Some(TEST_ORIGIN_HOST) {
-            return self.guarded.resolve(uri, config, timeout);
+impl Resolve for TestOriginResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        if name.as_str() != TEST_ORIGIN_HOST {
+            return self.guarded.resolve(name);
         }
-        let mut addresses = self.empty();
-        addresses.push(self.origin);
-        Ok(addresses)
+        resolved(vec![self.origin])
     }
 }
 
-#[derive(Debug)]
 pub struct FixedResolver(pub Vec<SocketAddr>);
 
-impl Resolver for FixedResolver {
-    fn resolve(
-        &self,
-        _uri: &Uri,
-        _config: &Config,
-        _timeout: NextTimeout,
-    ) -> Result<ResolvedSocketAddrs, Error> {
+impl Resolve for FixedResolver {
+    fn resolve(&self, _name: Name) -> Resolving {
         if self.0.is_empty() {
-            return Err(Error::HostNotFound);
+            return Box::pin(async { Err("no such host".into()) });
         }
-        let mut addresses = self.empty();
-        for address in &self.0 {
-            addresses.push(*address);
-        }
-        Ok(addresses)
+        resolved(self.0.clone())
     }
+}
+
+fn resolved(addresses: Vec<SocketAddr>) -> Resolving {
+    let addresses: Addrs = Box::new(addresses.into_iter());
+    Box::pin(std::future::ready(Ok(addresses)))
 }
 
 #[derive(Debug, Clone)]

@@ -1,11 +1,9 @@
 use super::nat64::{Nat64Prefixes, well_known_embedded_ipv4};
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use ureq::Error;
-use ureq::config::Config;
-use ureq::http::Uri;
-use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
-use ureq::unversioned::transport::NextTimeout;
+use std::sync::Arc;
+use url::{Host, Url};
 
 type Ipv4Range = (Ipv4Addr, u8);
 type Ipv6Range = (Ipv6Addr, u8);
@@ -85,72 +83,83 @@ impl fmt::Display for BlockedAddress {
 
 impl std::error::Error for BlockedAddress {}
 
-#[derive(Debug)]
-pub struct GuardedResolver<R> {
-    inner: R,
+pub fn check_literal_address(url: &Url, prefixes: &Nat64Prefixes) -> Result<(), BlockedAddress> {
+    let literal = match url.host() {
+        Some(Host::Ipv4(ip)) => IpAddr::V4(ip),
+        Some(Host::Ipv6(ip)) => IpAddr::V6(ip),
+        Some(Host::Domain(_)) | None => return Ok(()),
+    };
+    if is_public(literal, prefixes) {
+        return Ok(());
+    }
+    Err(BlockedAddress)
+}
+
+struct SystemResolver;
+
+impl Resolve for SystemResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        Box::pin(async move {
+            let found = tokio::net::lookup_host((name.as_str(), 0)).await?;
+            let addresses: Addrs = Box::new(found.collect::<Vec<_>>().into_iter());
+            Ok(addresses)
+        })
+    }
+}
+
+#[derive(Clone)]
+pub struct GuardedResolver {
+    inner: Arc<dyn Resolve>,
     prefixes: Nat64Prefixes,
 }
 
-impl<R: Resolver> GuardedResolver<R> {
-    pub fn new(inner: R, prefixes: Nat64Prefixes) -> Self {
-        GuardedResolver { inner, prefixes }
+impl GuardedResolver {
+    pub fn new(inner: impl Resolve + 'static, prefixes: Nat64Prefixes) -> Self {
+        GuardedResolver {
+            inner: Arc::new(inner),
+            prefixes,
+        }
     }
-}
 
-impl GuardedResolver<DefaultResolver> {
     pub fn system(prefixes: Nat64Prefixes) -> Self {
-        GuardedResolver::new(DefaultResolver::default(), prefixes)
+        GuardedResolver::new(SystemResolver, prefixes)
     }
 }
 
-impl<R: Resolver> Resolver for GuardedResolver<R> {
-    fn resolve(
-        &self,
-        uri: &Uri,
-        config: &Config,
-        timeout: NextTimeout,
-    ) -> Result<ResolvedSocketAddrs, Error> {
-        let resolved = self.inner.resolve(uri, config, timeout)?;
-        let mut kept = self.empty();
-        for address in resolved
-            .iter()
-            .filter(|address| is_public(address.ip(), &self.prefixes))
-        {
-            kept.push(*address);
-        }
-        if kept.is_empty() {
-            return Err(Error::Other(Box::new(BlockedAddress)));
-        }
-        Ok(kept)
+impl Resolve for GuardedResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let found = self.inner.resolve(name);
+        let prefixes = self.prefixes.clone();
+        Box::pin(async move {
+            let public: Vec<_> = found
+                .await?
+                .filter(|address| is_public(address.ip(), &prefixes))
+                .collect();
+            if public.is_empty() {
+                return Err(BlockedAddress.into());
+            }
+            let addresses: Addrs = Box::new(public.into_iter());
+            Ok(addresses)
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net::test_server::FixedResolver;
     use std::net::SocketAddr;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use url::{Host, Url};
 
-    #[derive(Debug)]
-    struct FixedResolver(Vec<SocketAddr>);
+    type ResolveError = Box<dyn std::error::Error + Send + Sync>;
 
-    impl Resolver for FixedResolver {
-        fn resolve(
-            &self,
-            _uri: &Uri,
-            _config: &Config,
-            _timeout: NextTimeout,
-        ) -> Result<ResolvedSocketAddrs, Error> {
-            if self.0.is_empty() {
-                return Err(Error::HostNotFound);
-            }
-            let mut addresses = self.empty();
-            for address in &self.0 {
-                addresses.push(*address);
-            }
-            Ok(addresses)
-        }
+    fn resolve_name(resolver: &GuardedResolver, name: &str) -> Result<Vec<IpAddr>, ResolveError> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let found = runtime.block_on(resolver.resolve(name.parse().unwrap()))?;
+        Ok(found.map(|address| address.ip()).collect())
     }
 
     fn ip(text: &str) -> IpAddr {
@@ -187,27 +196,21 @@ mod tests {
         Nat64Prefixes::discover(|| Ok(vec![ip("2a00:1234::c000:aa")]))
     }
 
-    fn resolve_with(addresses: &[&str]) -> Result<Vec<IpAddr>, Error> {
+    fn resolve_with(addresses: &[&str]) -> Result<Vec<IpAddr>, ResolveError> {
         resolve_with_prefixes(Nat64Prefixes::well_known_only(), addresses)
     }
 
     fn resolve_with_prefixes(
         prefixes: Nat64Prefixes,
         addresses: &[&str],
-    ) -> Result<Vec<IpAddr>, Error> {
+    ) -> Result<Vec<IpAddr>, ResolveError> {
         let inner = FixedResolver(
             addresses
                 .iter()
                 .map(|address| SocketAddr::new(ip(address), 80))
                 .collect(),
         );
-        let uri: Uri = "http://feed.test/".parse().unwrap();
-        let kept = GuardedResolver::new(inner, prefixes).resolve(
-            &uri,
-            &Config::default(),
-            NextTimeout::default(),
-        )?;
-        Ok(kept.iter().map(SocketAddr::ip).collect())
+        resolve_name(&GuardedResolver::new(inner, prefixes), "feed.test")
     }
 
     #[test]
@@ -474,10 +477,7 @@ mod tests {
     #[test]
     fn resolver_blocks_when_every_address_is_private() {
         let error = resolve_with(&["127.0.0.1", "10.1.2.3", "::1"]).unwrap_err();
-        let Error::Other(inner) = error else {
-            panic!("expected Error::Other");
-        };
-        assert!(inner.is::<BlockedAddress>());
+        assert!(error.is::<BlockedAddress>());
     }
 
     #[test]
@@ -497,10 +497,7 @@ mod tests {
             &["2a00:1234::a00:1", "2a00:1234::a9fe:a9fe"],
         )
         .unwrap_err();
-        let Error::Other(inner) = error else {
-            panic!("expected Error::Other");
-        };
-        assert!(inner.is::<BlockedAddress>());
+        assert!(error.is::<BlockedAddress>());
     }
 
     #[test]
@@ -517,25 +514,22 @@ mod tests {
             FixedResolver(vec![SocketAddr::new(ip("2a00:1234::a00:1"), 80)]),
             prefixes.clone(),
         );
-        let uri: Uri = "http://feed.test/".parse().unwrap();
-        let resolve = || resolver.resolve(&uri, &Config::default(), NextTimeout::default());
+        let resolve = || resolve_name(&resolver, "feed.test");
         assert!(resolve().is_ok());
         NAT64_PRESENT.store(true, Ordering::SeqCst);
         prefixes.refresh();
-        assert!(matches!(resolve(), Err(Error::Other(inner)) if inner.is::<BlockedAddress>()));
+        assert!(resolve().unwrap_err().is::<BlockedAddress>());
     }
 
     #[test]
     fn resolver_passes_inner_errors_through() {
-        assert!(matches!(resolve_with(&[]), Err(Error::HostNotFound)));
+        assert!(!resolve_with(&[]).unwrap_err().is::<BlockedAddress>());
     }
 
     #[test]
     fn localhost_name_is_blocked() {
-        let uri: Uri = "http://localhost:9/".parse().unwrap();
-        let error = GuardedResolver::system(Nat64Prefixes::well_known_only())
-            .resolve(&uri, &Config::default(), NextTimeout::default())
-            .unwrap_err();
-        assert!(matches!(error, Error::Other(inner) if inner.is::<BlockedAddress>()));
+        let resolver = GuardedResolver::system(Nat64Prefixes::well_known_only());
+        let error = resolve_name(&resolver, "localhost").unwrap_err();
+        assert!(error.is::<BlockedAddress>());
     }
 }

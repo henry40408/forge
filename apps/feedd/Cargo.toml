@@ -7,7 +7,9 @@ publish = false
 [dependencies]
 axum = { workspace = true, features = ["http1", "tokio", "multipart", "query"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "signal"] }
-ureq = { workspace = true }
+reqwest = { workspace = true, features = ["rustls-no-provider", "http2", "gzip"] }
+rustls = { workspace = true, features = ["aws-lc-rs", "std", "tls12"] }
+webpki-roots = { workspace = true }
 quick-xml = { workspace = true }
 ammonia = { workspace = true }
 html5ever = { workspace = true }
@@ -21,6 +23,7 @@ ui = { workspace = true }
 forge-log = { workspace = true }
 
 [dev-dependencies]
+flate2 = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tower = { workspace = true, features = ["util"] }
 ui = { workspace = true, features = ["contract"] }
