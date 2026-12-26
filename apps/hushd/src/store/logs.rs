@@ -18,6 +18,8 @@ const OWN_DOMAIN: i64 = 1;
 const LISTS: i64 = 2;
 const NO_REPLY: i64 = 3;
 const TOO_MANY_QUESTIONS: i64 = 4;
+const CACHE: i64 = 5;
+const UPSTREAM: i64 = 6;
 const OUTCOMES: [Outcome; 3] = [Outcome::Allowed, Outcome::Blocked, Outcome::Failed];
 
 pub struct Viewable {
@@ -38,6 +40,8 @@ pub enum StoredReason {
     Lists(Vec<String>),
     NoReply,
     TooManyQuestions,
+    Cache,
+    Upstream,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,6 +63,8 @@ pub struct Page {
 pub struct Overview {
     pub queries: i64,
     pub blocked: i64,
+    pub from_cache: i64,
+    pub from_upstream: i64,
     pub blocked_names: Vec<(String, i64)>,
     pub devices: Vec<(String, i64)>,
 }

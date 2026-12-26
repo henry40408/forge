@@ -687,6 +687,145 @@ fn the_first_six_cards_are_larger_under_a_strong_rule() {
     assert_declared(later_title, None, &[("font-size", "var(--text-base)")]);
 }
 
+fn places_cards(selectors: &str, property: &str) -> bool {
+    let of_the_list_or_a_card = !selectors.trim_start_matches(CARD).contains(' ');
+    property.starts_with("grid")
+        || of_the_list_or_a_card && ["display", "gap", "column-gap", "row-gap"].contains(&property)
+}
+
+fn placement_of_cards() -> Vec<(Option<String>, String, String, String)> {
+    let mut found = Vec::new();
+    for rule in rules() {
+        let selectors = rule.selectors.join(", ");
+        if !selectors.contains(".cards") {
+            continue;
+        }
+        for declaration in rule.declarations {
+            if places_cards(&selectors, &declaration.property) {
+                let entry = (
+                    rule.media.clone(),
+                    selectors.clone(),
+                    declaration.property,
+                    declaration.value,
+                );
+                found.push(entry);
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn cards_keep_the_3_3_4_layout_and_no_other_placement() {
+    let medium = Some(MEDIUM_QUERY);
+    let wide = Some(WIDE_QUERY);
+    let expected = [
+        (None, ".cards", "display", "grid"),
+        (None, ".cards", "gap", "var(--space-6)"),
+        (
+            medium,
+            ".cards",
+            "grid-template-columns",
+            "var(--card-columns)",
+        ),
+        (medium, CARD, "grid-column", "span 4"),
+        (wide, ".cards", "column-gap", "var(--space-5)"),
+        (wide, LATER_CARD, "grid-column", "span 3"),
+    ]
+    .map(|(media, selector, property, value)| {
+        (
+            media.map(str::to_owned),
+            selector.to_owned(),
+            property.to_owned(),
+            value.to_owned(),
+        )
+    });
+    assert_eq!(placement_of_cards(), expected);
+}
+
+#[test]
+fn no_rule_selects_both_numbers_and_cards() {
+    for rule in rules() {
+        let names: Vec<String> = rule
+            .selectors
+            .iter()
+            .flat_map(|selector| class_names(selector))
+            .collect();
+        let shared =
+            names.iter().any(|name| name == "numbers") && names.iter().any(|name| name == "cards");
+        assert!(!shared, "{:?}", rule.selectors);
+    }
+}
+
+#[test]
+fn numbers_are_a_plain_list_with_a_hair_rule_over_each_number() {
+    assert_declared(
+        ".numbers",
+        None,
+        &[
+            ("display", "grid"),
+            ("gap", "var(--space-6)"),
+            ("margin", "0"),
+            ("padding", "0"),
+            ("list-style", "none"),
+        ],
+    );
+    assert_declared(
+        ".numbers > li",
+        None,
+        &[
+            ("padding-top", "var(--space-3)"),
+            ("border-top", "var(--rule-hair) solid var(--color-rule)"),
+        ],
+    );
+}
+
+#[test]
+fn numbers_drop_the_page_heading_spacing_and_underline_links_only_on_hover() {
+    assert_declared(
+        ".numbers h2",
+        None,
+        &[
+            ("margin", "0"),
+            ("padding", "0"),
+            ("border", "0"),
+            ("font-size", "var(--text-lg)"),
+        ],
+    );
+    assert_declared(".numbers .meta", None, &[("margin", "var(--space-2) 0")]);
+    assert_declared(".numbers h2 a", None, &[("text-decoration", "none")]);
+    assert_declared(
+        ".numbers h2 a:hover",
+        None,
+        &[("text-decoration", "underline")],
+    );
+}
+
+#[test]
+fn numbers_share_one_row_of_four_under_strong_rules_from_the_medium_query() {
+    let medium = Some(MEDIUM_QUERY);
+    assert_declared(
+        ".numbers",
+        medium,
+        &[
+            ("grid-template-columns", "repeat(4, var(--fill-track))"),
+            ("column-gap", "var(--space-5)"),
+        ],
+    );
+    assert_declared(
+        ".numbers > li",
+        medium,
+        &[("border-top", "var(--rule-strong) solid var(--color-text)")],
+    );
+    for (media, value) in values_of(".numbers", "grid-template-columns") {
+        assert!(media.is_some(), "one column when narrow, not {value}");
+    }
+    let all = rules();
+    let narrow = position_in(&all, ".numbers > li", None);
+    let wide = position_in(&all, ".numbers > li", medium);
+    assert!(narrow < wide, "the strong rule must come last");
+}
+
 #[test]
 fn only_a_muted_card_has_a_regular_weight_title() {
     let weighted: Vec<Rule> = rules()

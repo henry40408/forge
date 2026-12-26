@@ -66,6 +66,10 @@ const SHARE_BLOCKED: Text = Text {
     en: "Share blocked",
     zh: "攔截比例",
 };
+const CACHE_HIT_RATE: Text = Text {
+    en: "Cache hit rate",
+    zh: "快取命中率",
+};
 const TOP_NAMES: Text = Text {
     en: "Most blocked domains",
     zh: "最常被攔截的網域",
@@ -164,33 +168,51 @@ fn numbers(viewer: Viewer, overview: &Overview) -> String {
     format!(
         r#"<p class="meta">{}</p>{}{}{}"#,
         period.get(lang),
-        cards(overview, lang),
+        key_figures(overview, lang),
         top(TOP_NAMES, &overview.blocked_names, lang),
         top(TOP_DEVICES, &overview.devices, lang),
     )
 }
 
-fn cards(overview: &Overview, lang: Lang) -> String {
-    let share = (100.0 * overview.blocked as f64 / overview.queries as f64).round() as i64;
+fn key_figures(overview: &Overview, lang: Lang) -> String {
     format!(
-        r#"<ul class="cards">{}{}{}</ul>"#,
-        card(
+        r#"<ul class="numbers">{}{}{}{}</ul>"#,
+        figure(
             &linked("/logs", &grouped(overview.queries)),
             QUERIES.get(lang)
         ),
-        card(
+        figure(
             &linked("/logs?result=block", &grouped(overview.blocked)),
             BLOCKED.get(lang)
         ),
-        card(&format!("{share}%"), SHARE_BLOCKED.get(lang)),
+        figure(
+            &percent(overview.blocked, overview.queries),
+            SHARE_BLOCKED.get(lang)
+        ),
+        cache_hit_rate(overview, lang),
     )
+}
+
+fn cache_hit_rate(overview: &Overview, lang: Lang) -> String {
+    let answered = overview.from_cache + overview.from_upstream;
+    if answered == 0 {
+        return String::new();
+    }
+    figure(
+        &percent(overview.from_cache, answered),
+        CACHE_HIT_RATE.get(lang),
+    )
+}
+
+fn percent(part: i64, whole: i64) -> String {
+    format!("{}%", (100.0 * part as f64 / whole as f64).round() as i64)
 }
 
 fn linked(href: &str, text: &str) -> String {
     format!(r#"<a href="{href}">{text}</a>"#)
 }
 
-fn card(number: &str, label: &str) -> String {
+fn figure(number: &str, label: &str) -> String {
     format!(r#"<li><h2>{number}</h2><p class="meta">{label}</p></li>"#)
 }
 

@@ -1,5 +1,5 @@
 use super::page::{Devices, allowed_devices};
-use super::{OUTCOMES, Overview, Viewable};
+use super::{CACHE, OUTCOMES, Overview, UPSTREAM, Viewable};
 use crate::logs::Outcome;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashMap;
@@ -8,9 +8,17 @@ const DAY_SECONDS: i64 = 86_400;
 const TOP: usize = 8;
 
 #[derive(Default)]
+struct AnsweredIds {
+    cache: Option<i64>,
+    upstream: Option<i64>,
+}
+
+#[derive(Default)]
 struct Tally {
     queries: i64,
     blocked: i64,
+    from_cache: i64,
+    from_upstream: i64,
     blocked_names: HashMap<i64, i64>,
     devices: HashMap<(i64, Option<String>), i64>,
 }
@@ -23,10 +31,13 @@ pub fn overview(conn: &Connection, who: &Viewable, now: i64) -> rusqlite::Result
     if !has_rows_from(conn, &devices, first)? {
         return Ok(Overview::default());
     }
-    let tally = tally(conn, &devices, first)?;
+    let answered = answered_ids(conn)?;
+    let tally = tally(conn, &devices, first, &answered)?;
     Ok(Overview {
         queries: tally.queries,
         blocked: tally.blocked,
+        from_cache: tally.from_cache,
+        from_upstream: tally.from_upstream,
         blocked_names: top_names(conn, tally.blocked_names)?,
         devices: top_devices(&devices, tally.devices),
     })
@@ -69,9 +80,29 @@ fn has_rows_from(conn: &Connection, devices: &Devices, first: i64) -> rusqlite::
     Ok(false)
 }
 
-fn tally(conn: &Connection, devices: &Devices, first: i64) -> rusqlite::Result<Tally> {
+fn answered_ids(conn: &Connection) -> rusqlite::Result<AnsweredIds> {
+    let mut statement = conn.prepare("SELECT id, kind FROM log_reasons WHERE kind IN (?1, ?2)")?;
+    let mut rows = statement.query([CACHE, UPSTREAM])?;
+    let mut ids = AnsweredIds::default();
+    while let Some(row) = rows.next()? {
+        let id = Some(row.get(0)?);
+        if row.get::<_, i64>(1)? == CACHE {
+            ids.cache = id;
+        } else {
+            ids.upstream = id;
+        }
+    }
+    Ok(ids)
+}
+
+fn tally(
+    conn: &Connection,
+    devices: &Devices,
+    first: i64,
+    answered: &AnsweredIds,
+) -> rusqlite::Result<Tally> {
     let mut statement =
-        conn.prepare("SELECT device_id, ip, name_id, result FROM logs WHERE id >= ?1")?;
+        conn.prepare("SELECT device_id, ip, name_id, result, reason_id FROM logs WHERE id >= ?1")?;
     let mut rows = statement.query([first])?;
     let mut tally = Tally::default();
     while let Some(row) = rows.next()? {
@@ -84,6 +115,10 @@ fn tally(conn: &Connection, devices: &Devices, first: i64) -> rusqlite::Result<T
         if row.get::<_, i64>(3)? == Outcome::Blocked as i64 {
             tally.blocked += 1;
             *tally.blocked_names.entry(row.get(2)?).or_default() += 1;
+        }
+        if let Some(reason) = row.get::<_, Option<i64>>(4)? {
+            tally.from_cache += i64::from(answered.cache == Some(reason));
+            tally.from_upstream += i64::from(answered.upstream == Some(reason));
         }
     }
     Ok(tally)

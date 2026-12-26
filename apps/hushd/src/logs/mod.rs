@@ -26,6 +26,8 @@ pub enum Reason {
     Lists(Arc<[Arc<str>]>),
     NoReply,
     TooManyQuestions,
+    Cache,
+    Upstream,
 }
 
 #[derive(Clone, Debug)]

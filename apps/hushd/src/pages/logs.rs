@@ -36,6 +36,10 @@ const ALLOWED: Text = Text {
     en: "Allowed",
     zh: "放行",
 };
+const ALLOWED_FROM_CACHE: Text = Text {
+    en: "Allowed (cache)",
+    zh: "放行（快取）",
+};
 const BLOCKED: Text = Text {
     en: "Blocked",
     zh: "攔截",
@@ -256,16 +260,24 @@ fn log_row(viewer: Viewer, row: &LogRow, back: &str) -> String {
         .row
         .reason
         .as_ref()
-        .map(|reason| format!(r#"<div class="meta">{}</div>"#, reason_text(reason, lang)))
+        .and_then(|reason| reason_text(reason, lang))
+        .map(|text| format!(r#"<div class="meta">{text}</div>"#))
         .unwrap_or_default();
     format!(
         r#"<li><div>{}{why}</div><div class="meta">{} · {} · {}{}</div>{action}</li>"#,
         escape(&row.row.name),
-        outcome_text(row.row.outcome, lang),
+        result_text(&row.row, lang),
         escape(&row.row.device),
         time_element(row.row.at),
         changed(row, lang),
     )
+}
+
+fn result_text(row: &Row, lang: Lang) -> String {
+    if row.reason == Some(StoredReason::Cache) {
+        return ALLOWED_FROM_CACHE.get(lang).to_owned();
+    }
+    outcome_text(row.outcome, lang)
 }
 
 fn outcome_text(outcome: Outcome, lang: Lang) -> String {
@@ -289,13 +301,15 @@ fn changed(row: &LogRow, lang: Lang) -> String {
     format!(" · {}", text.get(lang))
 }
 
-fn reason_text(reason: &StoredReason, lang: Lang) -> String {
-    match reason {
+fn reason_text(reason: &StoredReason, lang: Lang) -> Option<String> {
+    let text = match reason {
         StoredReason::OwnDomain(domain) => fill(OWN_DOMAIN, lang, &[&escape(domain)]),
         StoredReason::Lists(names) => escape(&names.join(LIST_SEPARATOR.get(lang))),
         StoredReason::NoReply => NO_REPLY.get(lang).to_owned(),
         StoredReason::TooManyQuestions => TOO_MANY_QUESTIONS.get(lang).to_owned(),
-    }
+        StoredReason::Cache | StoredReason::Upstream => return None,
+    };
+    Some(text)
 }
 
 fn rule_form(row: &LogRow, back: &str, lang: Lang) -> String {

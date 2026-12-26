@@ -1,7 +1,8 @@
 use crate::dns::resolve::Source;
-use crate::logs::{Entry, Outcome};
-use crate::routes::support_tests::{ADMIN, App, USER, query, unregistered};
+use crate::logs::{Entry, Outcome, Reason};
+use crate::routes::support_tests::{ADMIN, App, USER, because, query, unregistered};
 use crate::state::now;
+use ui::Lang;
 
 const IP: &str = "192.168.1.23";
 
@@ -69,4 +70,33 @@ async fn opening_the_overview_writes_the_waiting_entries_first() {
         .log
         .push(query(unregistered(IP), "fresh.example", Outcome::Blocked));
     app.get(ADMIN, "/").await.assert_shows("fresh.example");
+}
+
+fn answered(reason: Reason) -> Entry {
+    let entry = query(unregistered(IP), "a.example", Outcome::Allowed);
+    because(entry, reason)
+}
+
+async fn assert_figure(app: &App, lang: Lang, number: &str, label: &str) {
+    let page = app.get_in(ADMIN, "/", lang).await;
+    let figure = format!(r#"<li><h2>{number}</h2><p class="meta">{label}</p></li>"#);
+    assert!(page.body.contains(&figure), "no {figure} in {}", page.body);
+}
+
+#[tokio::test]
+async fn the_cache_hit_rate_is_the_rounded_share_of_answers_from_the_cache() {
+    let app = App::new();
+    app.log(&[answered(Reason::Upstream)]);
+    assert_figure(&app, Lang::ZhHant, "0%", "快取命中率").await;
+    app.log(&[answered(Reason::Cache), answered(Reason::Cache)]);
+    assert_figure(&app, Lang::ZhHant, "67%", "快取命中率").await;
+    assert_figure(&app, Lang::En, "67%", "Cache hit rate").await;
+}
+
+#[tokio::test]
+async fn the_cache_hit_rate_is_left_out_when_no_answer_counts() {
+    let app = seeded().await;
+    let page = app.get(ADMIN, "/").await;
+    page.assert_shows("攔截比例");
+    page.assert_hides("快取命中率");
 }

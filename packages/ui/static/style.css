@@ -505,6 +505,52 @@ span:has(> .icon:first-child) > :not(.icon) {
   }
 }
 
+.numbers {
+  display: grid;
+  gap: var(--space-6);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.numbers > li {
+  min-width: 0;
+  padding-top: var(--space-3);
+  border-top: var(--rule-hair) solid var(--color-rule);
+  overflow-wrap: anywhere;
+}
+
+.numbers h2 {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  font-size: var(--text-lg);
+}
+
+.numbers h2 a {
+  text-decoration: none;
+  text-underline-offset: var(--underline-offset-tight);
+}
+
+.numbers h2 a:hover {
+  text-decoration: underline;
+}
+
+.numbers .meta {
+  margin: var(--space-2) 0;
+}
+
+@media (min-width: 48rem) {
+  .numbers {
+    grid-template-columns: repeat(4, var(--fill-track));
+    column-gap: var(--space-5);
+  }
+
+  .numbers > li {
+    border-top: var(--rule-strong) solid var(--color-text);
+  }
+}
+
 .cells > li > form {
   flex-basis: 100%;
   margin-top: var(--space-2);

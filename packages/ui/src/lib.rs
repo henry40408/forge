@@ -29,6 +29,7 @@ pub const CLASSES: &[&str] = &[
     "stack",
     "split",
     "cards",
+    "numbers",
     "cells",
     "picks",
     "bar",

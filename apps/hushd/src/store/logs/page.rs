@@ -1,7 +1,7 @@
 use super::own::OwnSearch;
 use super::{
-    Filter, LISTS, NO_REPLY, OUTCOMES, OWN_DOMAIN, PAGE, Page, Row, StoredReason,
-    TOO_MANY_QUESTIONS, UNREGISTERED, Viewable,
+    CACHE, Filter, LISTS, NO_REPLY, OUTCOMES, OWN_DOMAIN, PAGE, Page, Row, StoredReason,
+    TOO_MANY_QUESTIONS, UNREGISTERED, UPSTREAM, Viewable,
 };
 use crate::logs::Outcome;
 use rusqlite::{Connection, params};
@@ -213,6 +213,8 @@ fn reason(kind: Option<i64>, text: Option<String>) -> Option<StoredReason> {
         )),
         NO_REPLY => Some(StoredReason::NoReply),
         TOO_MANY_QUESTIONS => Some(StoredReason::TooManyQuestions),
+        CACHE => Some(StoredReason::Cache),
+        UPSTREAM => Some(StoredReason::Upstream),
         _ => None,
     }
 }

@@ -57,11 +57,11 @@ struct Resolution {
 }
 
 impl Resolution {
-    fn allowed(reply: Vec<u8>) -> Self {
+    fn allowed(reply: Vec<u8>, reason: Option<Reason>) -> Self {
         Resolution {
             reply,
             outcome: Outcome::Allowed,
-            reason: None,
+            reason,
         }
     }
 
@@ -136,13 +136,13 @@ impl Dns {
     fn answer_locally(&self, query: &Query) -> Option<Resolution> {
         if is_resolver_discovery(query) {
             let reply = wire::without_records(query, wire::NOERROR);
-            return Some(Resolution::allowed(reply));
+            return Some(Resolution::allowed(reply, None));
         }
         if let Some(reason) = self.block_reason(query) {
             return Some(Resolution::blocked(query, reason));
         }
         let reply = self.cache.reply(query, Instant::now())?;
-        Some(Resolution::allowed(reply))
+        Some(Resolution::allowed(reply, Some(Reason::Cache)))
     }
 
     fn block_reason(&self, query: &Query) -> Option<Reason> {
@@ -163,7 +163,7 @@ impl Dns {
         };
         let generation = pending.cache_generation;
         self.cache.store(query, &answer, Instant::now(), generation);
-        Resolution::allowed(wire::reply(query, &answer, 0))
+        Resolution::allowed(wire::reply(query, &answer, 0), Some(Reason::Upstream))
     }
 
     fn conclude(&self, query: &Query, client: Client, resolution: Resolution) -> Vec<u8> {

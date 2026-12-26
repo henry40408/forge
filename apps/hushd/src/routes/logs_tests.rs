@@ -217,3 +217,32 @@ async fn only_the_admin_is_told_about_a_rule() {
     app.get(ADMIN, uri).await.assert_shows("other.example");
     app.get(USER, uri).await.assert_hides("other.example");
 }
+
+#[tokio::test]
+async fn only_a_row_answered_by_the_cache_says_so() {
+    let app = App::new();
+    app.log(&[
+        because(
+            query(unregistered(IP), "cached.example", Outcome::Allowed),
+            Reason::Cache,
+        ),
+        because(
+            query(unregistered(IP), "asked.example", Outcome::Allowed),
+            Reason::Upstream,
+        ),
+    ]);
+    for (lang, cached, plain) in [
+        (Lang::ZhHant, "放行（快取） · ", "放行 · "),
+        (Lang::En, "Allowed (cache) · ", "Allowed · "),
+    ] {
+        let page = app.get_in(ADMIN, "/logs", lang).await;
+        let row = |domain: &str| {
+            let start = format!("<li><div>{domain}</div>");
+            let (_, rest) = page.body.split_once(&start).expect("no line under");
+            rest.split_once("</li>").unwrap().0.to_owned()
+        };
+        assert!(row("cached.example").contains(cached), "{}", page.body);
+        assert!(row("asked.example").contains(plain), "{}", page.body);
+        assert_eq!(page.body.matches(cached).count(), 1);
+    }
+}
