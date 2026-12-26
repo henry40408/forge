@@ -1,5 +1,6 @@
 use crate::assets::{
-    local_time_href, pick_rows_href, reading_position_href, refresh_on_return_href, style_href,
+    local_time_href, pick_rows_href, reading_position_href, refresh_on_return_href,
+    replace_page_href, style_href,
 };
 use crate::lang::{Lang, Text};
 use axum::response::Html;
@@ -52,8 +53,9 @@ pub fn page(page: &Page) -> Html<String> {
     let reading_position = reading_position_href();
     let refresh_on_return = refresh_on_return_href();
     let pick_rows = pick_rows_href();
+    let replace_page = replace_page_href();
     Html(format!(
-        r#"<!doctype html><html lang="{lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>{title}</title><link rel="stylesheet" href="{style}"><script src="{local_time}" defer></script><script src="{reading_position}" defer></script><script src="{refresh_on_return}" defer></script><script src="{pick_rows}" defer></script></head><body>{header}<main>{body}</main>{footer}</body></html>"#
+        r#"<!doctype html><html lang="{lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>{title}</title><link rel="stylesheet" href="{style}"><script src="{local_time}" defer></script><script src="{reading_position}" defer></script><script src="{refresh_on_return}" defer></script><script src="{pick_rows}" defer></script><script src="{replace_page}" defer></script></head><body>{header}<main>{body}</main>{footer}</body></html>"#
     ))
 }
 
@@ -148,14 +150,16 @@ mod tests {
             refresh_on_return_href()
         );
         let pick_rows = format!(r#"<script src="{}" defer></script>"#, pick_rows_href());
+        let replace_page = format!(r#"<script src="{}" defer></script>"#, replace_page_href());
         assert!(html.contains(&link));
         assert!(html.contains(&local_time));
         assert!(html.contains(&reading_position));
         assert!(html.contains(&refresh_on_return));
         assert!(html.contains(&pick_rows));
-        assert_eq!(html.matches("<script").count(), 4);
+        assert!(html.contains(&replace_page));
+        assert_eq!(html.matches("<script").count(), 5);
         assert!(html.contains(&format!(
-            "{link}{local_time}{reading_position}{refresh_on_return}{pick_rows}</head>"
+            "{link}{local_time}{reading_position}{refresh_on_return}{pick_rows}{replace_page}</head>"
         )));
         assert!(!html.contains("<style"));
         assert!(!html.contains("style="));

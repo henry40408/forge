@@ -1,6 +1,7 @@
 use crate::CLASSES;
 use crate::assets::{
-    local_time_href, pick_rows_href, reading_position_href, refresh_on_return_href, style_href,
+    local_time_href, pick_rows_href, reading_position_href, refresh_on_return_href,
+    replace_page_href, style_href,
 };
 
 const REMEMBER_POSITION: &str = "data-remember-position";
@@ -224,11 +225,13 @@ fn script_violation(tag: &Tag) -> Option<String> {
     let reading_position = reading_position_href();
     let refresh_on_return = refresh_on_return_href();
     let pick_rows = pick_rows_href();
+    let replace_page = replace_page_href();
     if [
         &local_time,
         &reading_position,
         &refresh_on_return,
         &pick_rows,
+        &replace_page,
     ]
     .iter()
     .any(|href| *href == src)
@@ -236,7 +239,7 @@ fn script_violation(tag: &Tag) -> Option<String> {
         return None;
     }
     Some(format!(
-        "<script src=\"{src}\"> is not {local_time}, {reading_position}, {refresh_on_return} or {pick_rows}"
+        "<script src=\"{src}\"> is not {local_time}, {reading_position}, {refresh_on_return}, {pick_rows} or {replace_page}"
     ))
 }
 
@@ -415,8 +418,10 @@ mod tests {
         let reading_position = reading_position_href();
         let refresh_on_return = refresh_on_return_href();
         let pick_rows = pick_rows_href();
-        let expected =
-            format!("is not {local_time}, {reading_position}, {refresh_on_return} or {pick_rows}");
+        let replace_page = replace_page_href();
+        let expected = format!(
+            "is not {local_time}, {reading_position}, {refresh_on_return}, {pick_rows} or {replace_page}"
+        );
         for src in [
             "/x.js",
             "//ui/x.js",
@@ -432,6 +437,8 @@ mod tests {
             "/ui/refresh-on-return.js?v=0123456789abcdef",
             "/ui/pick-rows.js",
             "/ui/pick-rows.js?v=0123456789abcdef",
+            "/ui/replace-page.js",
+            "/ui/replace-page.js?v=0123456789abcdef",
             "/ui/style.css?v=0123456789abcdef",
         ] {
             rejected(&script_with(src), &expected);
@@ -441,6 +448,7 @@ mod tests {
             &reading_position,
             &refresh_on_return,
             &pick_rows,
+            &replace_page,
         ] {
             rejected(&script_with(&format!("{href}&x=1")), &expected);
             rejected(&script_with(&format!("{href}/../x.js")), &expected);
@@ -453,11 +461,12 @@ mod tests {
         assert_eq!(
             violations(&script_with("/x.js")),
             [format!(
-                "<script src=\"/x.js\"> is not {}, {}, {} or {}",
+                "<script src=\"/x.js\"> is not {}, {}, {}, {} or {}",
                 local_time_href(),
                 reading_position_href(),
                 refresh_on_return_href(),
-                pick_rows_href()
+                pick_rows_href(),
+                replace_page_href()
             )]
         );
         assert_eq!(
@@ -476,6 +485,7 @@ mod tests {
             reading_position_href(),
             refresh_on_return_href(),
             pick_rows_href(),
+            replace_page_href(),
         ] {
             accepted(&format!(r#"<script src="{href}" defer></script>"#));
             accepted(&format!(r#"<script defer src='{href}'></script><p>x</p>"#));

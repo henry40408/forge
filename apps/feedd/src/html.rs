@@ -210,7 +210,7 @@ mod tests {
         assert!(html.contains(&refresh_on_return));
         let pick_rows = format!(r#"<script src="{}" defer></script>"#, ui::pick_rows_href());
         assert!(html.contains(&pick_rows));
-        assert_eq!(html.matches("<script").count(), 4);
+        assert_eq!(html.matches("<script").count(), 5);
         assert!(!html.contains("<style"));
         assert!(!html.contains("style="));
         assert!(!html.contains("<script>"));
