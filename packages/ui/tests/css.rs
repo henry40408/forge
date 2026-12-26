@@ -1248,3 +1248,27 @@ fn an_image_icon_is_its_light_version_on_the_icon_color_and_a_letter_is_not() {
         [(None, "var(--color-surface)".to_owned())]
     );
 }
+
+#[test]
+fn a_disabled_button_is_gray_with_and_without_hover() {
+    let expected = [
+        ("border-color", "var(--color-rule)"),
+        ("background", "var(--color-bg)"),
+        ("color", "var(--color-muted)"),
+        ("cursor", "not-allowed"),
+    ];
+    for selector in ["button:disabled", "button:disabled:hover"] {
+        for (property, value) in expected {
+            assert!(
+                styles(selector, property, value),
+                "{selector} lacks {property}: {value}"
+            );
+        }
+    }
+    let rules = rules();
+    let disabled = rules
+        .iter()
+        .position(|rule| selects(rule, "button:disabled"));
+    let hover = rules.iter().position(|rule| selects(rule, "button:hover"));
+    assert!(hover < disabled);
+}
