@@ -1,3 +1,4 @@
+use super::reports::{self, LogState, Report};
 use super::settings::{self, NtfyLogin};
 use super::support_tests::*;
 use rusqlite::Connection;
@@ -16,7 +17,7 @@ fn the_database_version_is_the_number_of_migrations() {
     let version: i64 = open()
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
 }
 
 fn upgraded_from_v0_5_0() -> Connection {
@@ -46,6 +47,30 @@ fn half_a_sign_in_or_two_sign_ins_cannot_be_stored() {
     ] {
         let sql = format!("UPDATE settings SET {columns}");
         assert!(conn.execute_batch(&sql).is_err(), "{columns}");
+    }
+}
+
+#[test]
+fn an_upgrade_keeps_old_reports_without_an_exit_code() {
+    for version in [4, 5] {
+        let mut conn = db_migrate::open_in_memory(&crate::MIGRATIONS[..version]).unwrap();
+        conn.execute_batch(
+            "INSERT INTO reports (check_id, at, failed, took, log, log_state)
+             VALUES (1, 100, 1, 30, X'6c6f67', 2)",
+        )
+        .unwrap();
+        db_migrate::migrate(&mut conn, crate::MIGRATIONS).unwrap();
+        let kept = Report {
+            id: 1,
+            at: 100,
+            failed: true,
+            exit_code: None,
+            took: Some(30),
+            log: b"log".to_vec(),
+            log_state: LogState::CutOff,
+        };
+        let page = reports::page(&conn, 1, None).unwrap();
+        assert_eq!(page.reports, [kept], "{version}");
     }
 }
 

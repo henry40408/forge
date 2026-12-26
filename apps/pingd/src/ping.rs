@@ -1,6 +1,6 @@
 use crate::checks::events::ReportKind;
 use crate::state::{AppState, lock_db};
-use crate::store::checks::{self, Reported};
+use crate::store::checks::{self, Reported, Signal};
 use crate::store::reports::{self, LogState};
 use axum::Router;
 use axum::body::{Body, HttpBody};
@@ -63,8 +63,7 @@ impl Rates {
 
 struct Incoming {
     uuid: Uuid,
-    kind: ReportKind,
-    body_follows: bool,
+    signal: Signal,
 }
 
 #[derive(Clone, Copy)]
@@ -186,13 +185,14 @@ async fn handle(State(state): State<AppState>, request: Request) -> Response {
 }
 
 async fn respond(state: AppState, request: Request) -> Result<(), Refusal> {
-    let (uuid, kind) = parse(request.uri().path()).ok_or(Refusal::NotFound)?;
-    let incoming = Incoming {
-        uuid,
+    let (uuid, kind, exit_code) = parse(request.uri().path()).ok_or(Refusal::NotFound)?;
+    let body_follows = !request.body().is_end_stream();
+    let signal = Signal {
         kind,
-        body_follows: !request.body().is_end_stream(),
+        exit_code,
+        body_follows,
     };
-    let body_follows = incoming.body_follows;
+    let incoming = Incoming { uuid, signal };
     let applied = apply(state.clone(), incoming).await?;
     if !body_follows {
         return Ok(());
@@ -204,15 +204,35 @@ async fn respond(state: AppState, request: Request) -> Result<(), Refusal> {
     })?
 }
 
-fn parse(path: &str) -> Option<(Uuid, ReportKind)> {
+fn parse(path: &str) -> Option<(Uuid, ReportKind, Option<u8>)> {
     let rest = path.strip_prefix(PREFIX)?;
-    let (uuid, kind) = match rest.split_once('/') {
-        None => (rest, ReportKind::Done),
-        Some((uuid, "start")) => (uuid, ReportKind::Start),
-        Some((uuid, "fail")) => (uuid, ReportKind::Fail),
-        Some(_) => return None,
+    let (uuid, (kind, exit_code)) = match rest.split_once('/') {
+        None => (rest, (ReportKind::Done, None)),
+        Some((uuid, ending)) => (uuid, parse_ending(ending)?),
     };
-    Some((Uuid::try_parse(uuid).ok()?, kind))
+    Some((Uuid::try_parse(uuid).ok()?, kind, exit_code))
+}
+
+fn parse_ending(ending: &str) -> Option<(ReportKind, Option<u8>)> {
+    match ending {
+        "start" => Some((ReportKind::Start, None)),
+        "fail" => Some((ReportKind::Fail, None)),
+        _ => parse_exit_code(ending).map(of_exit_code),
+    }
+}
+
+fn parse_exit_code(text: &str) -> Option<u8> {
+    if !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+fn of_exit_code(code: u8) -> (ReportKind, Option<u8>) {
+    match code {
+        0 => (ReportKind::Done, None),
+        _ => (ReportKind::Fail, Some(code)),
+    }
 }
 
 async fn apply(state: AppState, incoming: Incoming) -> Result<Option<Applied>, Refusal> {
@@ -225,8 +245,7 @@ async fn apply(state: AppState, incoming: Incoming) -> Result<Option<Applied>, R
             return Ok(Err(Refusal::TooMany(seconds)));
         }
         let now = state.clock.settle(&mut conn)?;
-        let report = (incoming.kind, incoming.body_follows);
-        let reported = checks::report(&mut conn, check, report, now)?;
+        let reported = checks::report(&mut conn, check, incoming.signal, now)?;
         state.notifier.wake();
         Ok(match reported {
             None => Err(Refusal::NotFound),

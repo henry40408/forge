@@ -1,4 +1,5 @@
 use super::channels::{self, NewChannel, Service};
+use super::checks::Signal;
 use super::{Saved, checks, deliveries, projects};
 use crate::checks::events::ReportKind;
 use crate::checks::{Event, Plan, Times};
@@ -123,9 +124,12 @@ pub fn add_channel_of(
 }
 
 pub fn report(conn: &mut Connection, check: i64, kind: ReportKind, now: i64) -> checks::Reported {
-    checks::report(conn, check, (kind, false), now)
-        .unwrap()
-        .unwrap()
+    let signal = Signal {
+        kind,
+        exit_code: None,
+        body_follows: false,
+    };
+    checks::report(conn, check, signal, now).unwrap().unwrap()
 }
 
 pub fn done(conn: &mut Connection, check: i64, now: i64) -> i64 {
