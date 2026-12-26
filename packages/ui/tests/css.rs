@@ -623,6 +623,49 @@ fn a_read_only_field_is_monospace_so_that_similar_letters_differ() {
 }
 
 #[test]
+fn a_state_is_a_bold_line_after_a_filled_square() {
+    assert_declared(
+        ".state",
+        None,
+        &[
+            ("display", "flex"),
+            ("color", "var(--color-text)"),
+            ("font-size", "var(--text-base)"),
+            ("font-weight", "var(--weight-bold)"),
+        ],
+    );
+    assert_declared(
+        ".state::before",
+        None,
+        &[
+            ("width", "var(--state-size)"),
+            ("height", "var(--state-size)"),
+            ("border", "var(--rule-strong) solid currentColor"),
+            ("background", "currentColor"),
+        ],
+    );
+}
+
+#[test]
+fn a_muted_state_is_gray_and_hollow_and_an_error_state_is_the_accent() {
+    assert_declared(".state.muted", None, &[("color", "var(--color-muted)")]);
+    assert_declared(".state.muted::before", None, &[("background", "none")]);
+    assert_declared(".state.error", None, &[("color", "var(--color-accent)")]);
+}
+
+#[test]
+fn a_state_paragraph_is_larger() {
+    assert_declared(
+        "p.state",
+        None,
+        &[
+            ("margin-bottom", "var(--space-2)"),
+            ("font-size", "var(--text-xl)"),
+        ],
+    );
+}
+
+#[test]
 fn cards_are_a_plain_list_with_a_hair_rule_over_each_card() {
     assert_declared(
         ".cards",
@@ -1423,4 +1466,41 @@ fn a_disabled_button_is_gray_with_and_without_hover() {
         .position(|rule| selects(rule, "button:disabled"));
     let hover = rules.iter().position(|rule| selects(rule, "button:hover"));
     assert!(hover < disabled);
+}
+
+#[test]
+fn a_list_row_part_can_shrink_so_that_a_long_log_line_scrolls_inside_it() {
+    assert_declared(".list > li > div", None, &[("min-width", "0")]);
+}
+
+#[test]
+fn a_pick_label_has_no_margin_of_a_form_field() {
+    assert_declared(".picks label", None, &[("margin", "0")]);
+}
+
+#[test]
+fn only_a_pick_with_details_keeps_the_side_column() {
+    let wide = Some("@media (min-width: 64rem)");
+    let columns = "auto var(--fill-track) var(--aside-column)";
+    assert_declared(
+        ".picks > li:has(> .meta)",
+        wide,
+        &[("grid-template-columns", columns)],
+    );
+    assert!(!declared_in(
+        ".picks > li",
+        wide,
+        "grid-template-columns",
+        columns
+    ));
+}
+
+#[test]
+fn the_square_of_a_state_stays_on_the_first_line() {
+    assert_declared(".state", None, &[("align-items", "flex-start")]);
+    assert_declared(
+        ".state::before",
+        None,
+        &[("margin-top", "var(--state-offset)")],
+    );
 }

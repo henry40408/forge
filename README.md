@@ -6,6 +6,7 @@ A collection of small self-hosted web apps. Each app is one binary with one SQLi
 | --- | --- |
 | `feedd` | RSS and Atom reader |
 | `hushd` | DNS server that blocks ads and trackers |
+| `pingd` | Watches scheduled jobs and tells you when one fails or does not run |
 
 Every app has its own accounts, works without JavaScript, and loads nothing from external sites.
 
@@ -16,7 +17,7 @@ Pick an app below and start it with Docker or from source. Then:
 1. Open <http://localhost:8080>.
 2. Create the first user with the setup code printed in the log. This user is an admin.
 
-Both apps use port 8080 by default; change one of them to run both on one machine.
+Every app uses port 8080 by default; give each its own port to run several on one machine.
 
 ### With Docker
 
@@ -38,13 +39,13 @@ You need a recent stable Rust (tested with 1.99) and a C compiler.
 cargo build --release
 ```
 
-The programs are `target/release/feedd` and `target/release/hushd`.
+The programs are `feedd`, `hushd` and `pingd` in `target/release`.
 
 ### HTTPS and forward auth
 
 Use HTTPS for any address other than `localhost`; browsers do not keep the login cookie over plain HTTP.
 
-Set `FEEDD_TRUSTED_PROXIES` or `HUSHD_TRUSTED_PROXIES` to turn on forward auth. The app then takes the username from the `Remote-User` header, refuses connections from any other address, and turns off password login. Any program on the proxy's machine can then act as any user. When the app and the proxy run in Docker, give the proxy container a fixed IP address and do not publish the app's web port.
+Set `FEEDD_TRUSTED_PROXIES`, `HUSHD_TRUSTED_PROXIES` or `PINGD_TRUSTED_PROXIES` to turn on forward auth. The app then takes the username from the `Remote-User` header, refuses connections from any other address, and turns off password login. Any program on the proxy's machine can then act as any user. When the app and the proxy run in Docker, give the proxy container a fixed IP address and do not publish the app's web port.
 
 ### Upgrade
 
@@ -116,6 +117,40 @@ Every setting is an optional environment variable.
 - Quad9 refuses queries from France; Cloudflare comes first
 - A board without a clock battery needs a plain DNS upstream in last place, or HTTPS upstreams can fail after a power cut
 - The server itself can use hushd as its DNS if at least one upstream has an IP address
+
+## pingd
+
+- Gives each scheduled job a private address; the job reports there with `curl` when it starts, finishes or fails
+- Expects jobs at a fixed interval or by a cron schedule with a time zone
+- Notifies through ntfy and Pushover, once when a job is overdue or fails and once when it recovers
+- Keeps the last 100 reports of each job with the last 10 KB of their logs
+
+### Start pingd
+
+```sh
+docker run -d --name pingd -p 127.0.0.1:8080:8080 -v pingd:/data ghcr.io/henry40408/pingd:latest
+docker logs pingd
+```
+
+Then, as admin, open "Notifications" and set the external address, ntfy, or Pushover.
+
+### pingd settings
+
+Every setting is an optional environment variable.
+
+| Variable | Default | In Docker | Purpose |
+| --- | --- | --- | --- |
+| `PINGD_ADDR` | `127.0.0.1:8080` | `0.0.0.0:8080` | Address to listen on |
+| `PINGD_DATABASE` | `pingd.sqlite3` | `/data/pingd.sqlite3` | Path of the database file |
+| `PINGD_TRUSTED_PROXIES` | none | none | Comma-separated proxy IP addresses; turns on forward auth |
+
+### Jobs that report to pingd
+
+- Behind a proxy, exclude `/ping/` from the proxy's login and access log, then report once to test it
+- Anyone who knows a report address can report; renew it if it leaks
+- pingd does not watch itself: while it is stopped it receives no reports and sends nothing
+- An ntfy server needs a public certificate or plain HTTP
+- All users share one Pushover application and its monthly quota
 
 ## Development
 
