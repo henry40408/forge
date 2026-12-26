@@ -43,4 +43,4 @@ jobs:
         with:
           tool: nextest
       - name: nextest
-        run: cargo nextest run --locked --workspace --no-fail-fast
+        run: cargo nextest run --locked --workspace --no-fail-fast --test-threads 8
