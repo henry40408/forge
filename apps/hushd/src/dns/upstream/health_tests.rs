@@ -169,3 +169,49 @@ async fn a_failed_connection_marks_an_upstream_at_once() {
     assert!(upstreams.ask(&query("a.example.test")).await.is_none());
     assert_eq!(upstreams.health(&only.address()), Health::Down);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_is_timed_and_the_probe_is_not() {
+    let delay = millis(200);
+    let only = Fake::start(Mode::Late(delay, 1));
+    let upstreams = upstreams(vec![only.address()]);
+    wait_for_health(&upstreams, &only.address(), Health::Up).await;
+    assert_eq!(upstreams.latency(&only.address()), None);
+    assert_eq!(marker(upstreams.ask(&query("a.example.test")).await), 1);
+    let latency = upstreams.latency(&only.address()).expect("a latency");
+    assert!(latency >= delay, "{latency:?}");
+    assert!(latency < millis(1500), "{latency:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_timeout_is_not_timed() {
+    let only = Fake::start(Mode::SilentForSlowNames(1));
+    let upstreams = upstreams(vec![only.address()]);
+    wait_for_health(&upstreams, &only.address(), Health::Up).await;
+    let answer = upstreams.ask(&query("slow.example.test")).await;
+    assert!(answer.is_none());
+    assert_eq!(upstreams.health(&only.address()), Health::Up);
+    assert_eq!(upstreams.latency(&only.address()), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn times_follow_the_address_through_order_changes_until_it_is_deleted() {
+    let first = Fake::start(Mode::Answer(1));
+    let second = Fake::start(Mode::Answer(2));
+    let upstreams = upstreams(vec![first.address(), second.address()]);
+    wait_for_health(&upstreams, &first.address(), Health::Up).await;
+    wait_for_health(&upstreams, &second.address(), Health::Up).await;
+    assert_eq!(marker(upstreams.ask(&query("a.example.test")).await), 1);
+    let kept = upstreams.latency(&first.address());
+    assert!(kept.is_some());
+    assert_eq!(upstreams.latency(&second.address()), None);
+
+    upstreams.replace(vec![second.address(), first.address()]);
+    assert_eq!(upstreams.latency(&first.address()), kept);
+    assert_eq!(marker(upstreams.ask(&query("b.example.test")).await), 2);
+    assert!(upstreams.latency(&second.address()).is_some());
+
+    upstreams.replace(vec![second.address()]);
+    upstreams.replace(vec![second.address(), first.address()]);
+    assert_eq!(upstreams.latency(&first.address()), None);
+}

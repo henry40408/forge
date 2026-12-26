@@ -1,10 +1,13 @@
 use crate::dns::resolve::Transport;
 use crate::dns::upstream::Health;
 use crate::dns::upstream::address::Address;
-use crate::routes::support_tests::{ADMIN, App, Page};
+use crate::pages::upstreams::{Upstream, UpstreamsView, upstreams_page};
+use crate::routes::support_tests::{ADMIN, App, Page, visible};
 use crate::support_tests::{FakeUpstream, Question};
+use auth::Viewer;
 use axum::http::StatusCode;
 use std::time::{Duration, Instant};
+use ui::Lang;
 
 const HEALTH_WAIT: Duration = Duration::from_secs(10);
 
@@ -202,4 +205,84 @@ async fn changing_the_upstreams_empties_the_cache() {
     added(&app, "127.0.0.1:5999").await;
     resolve(&app, "kept.example").await;
     assert_eq!(upstream.queries_for("kept.example").len(), 2);
+}
+
+fn shown(lang: Lang, health: Health, latency: Option<Duration>) -> String {
+    let viewer = Viewer {
+        can_log_out: false,
+        is_admin: true,
+        lang,
+    };
+    let upstream = Upstream {
+        id: 1,
+        address: Address::parse("127.0.0.1:5901").unwrap(),
+        health,
+        latency,
+    };
+    let view = UpstreamsView {
+        upstreams: vec![upstream],
+        notice: None,
+        rejected: None,
+    };
+    let body = upstreams_page(viewer, &view).0;
+    ui::assert_contract(&body);
+    if lang == Lang::En {
+        ui::assert_no_chinese(&body);
+    }
+    visible(&body)
+}
+
+#[test]
+fn the_latency_is_shown_in_whole_milliseconds() {
+    let cases = [
+        (12_400, "· 延遲 12 毫秒", "· Latency 12 ms"),
+        (12_500, "· 延遲 13 毫秒", "· Latency 13 ms"),
+        (1_000, "· 延遲 1 毫秒", "· Latency 1 ms"),
+        (999, "· 延遲不到 1 毫秒", "· Latency under 1 ms"),
+    ];
+    for (micros, chinese, english) in cases {
+        let latency = Some(Duration::from_micros(micros));
+        let text = shown(Lang::ZhHant, Health::Up, latency);
+        assert!(text.contains(&format!("正常 {chinese}")), "{text}");
+        let text = shown(Lang::En, Health::Up, latency);
+        assert!(text.contains(&format!("OK {english}")), "{text}");
+    }
+}
+
+#[test]
+fn no_latency_is_shown_without_one_or_unless_the_upstream_is_up() {
+    let some = Some(Duration::from_millis(12));
+    let cases = [
+        (Health::Up, None),
+        (Health::Down, some),
+        (Health::Unchecked, some),
+    ];
+    for (health, latency) in cases {
+        let text = shown(Lang::ZhHant, health, latency);
+        assert!(!text.contains("· 延遲"), "{text}");
+        let text = shown(Lang::En, health, latency);
+        assert!(!text.contains("· Latency"), "{text}");
+    }
+}
+
+#[test]
+fn the_page_says_what_the_latency_is() {
+    let text = shown(Lang::ZhHant, Health::Up, None);
+    assert!(text.contains("延遲是最近 100 次回覆的中位數；還沒有用到的上游不顯示。"));
+    let text = shown(Lang::En, Health::Up, None);
+    assert!(text.contains(
+        "Latency is the median of the last 100 replies. Upstreams not used yet show none."
+    ));
+}
+
+#[tokio::test]
+async fn the_latency_of_a_used_upstream_is_on_the_page() {
+    let app = App::new();
+    let upstream = FakeUpstream::answering(1);
+    let address = upstream.address.to_string();
+    added(&app, &address).await;
+    wait_for(&app, &address, Health::Up).await;
+    app.get(ADMIN, "/upstreams").await.assert_hides("· 延遲");
+    resolve(&app, "timed.example").await;
+    app.get(ADMIN, "/upstreams").await.assert_shows("· 延遲");
 }

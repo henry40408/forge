@@ -46,6 +46,7 @@ fn load_view(conn: &Connection, state: &AppState) -> rusqlite::Result<UpstreamsV
         .map(|row| Upstream {
             id: row.id,
             health: state.dns.upstreams.health(&row.address),
+            latency: state.dns.upstreams.latency(&row.address),
             address: row.address,
         })
         .collect();

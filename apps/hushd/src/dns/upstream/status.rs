@@ -1,8 +1,11 @@
 use super::Health;
+use std::collections::VecDeque;
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 use tokio::sync::Notify;
 
 const SILENCES_BEFORE_PROBE: u32 = 3;
+pub const LATENCY_SAMPLES: usize = 100;
 
 pub(super) struct Status {
     state: Mutex<State>,
@@ -13,6 +16,21 @@ pub(super) struct Status {
 struct State {
     health: Health,
     silences: u32,
+    times: VecDeque<Duration>,
+}
+
+impl State {
+    fn set_health(&mut self, health: Health) {
+        self.health = health;
+        self.silences = 0;
+    }
+
+    fn record(&mut self, took: Duration) {
+        if self.times.len() == LATENCY_SAMPLES {
+            self.times.pop_front();
+        }
+        self.times.push_back(took);
+    }
 }
 
 impl Status {
@@ -21,6 +39,7 @@ impl Status {
             state: Mutex::new(State {
                 health: Health::Unchecked,
                 silences: 0,
+                times: VecDeque::new(),
             }),
             suspected: Notify::new(),
             connect_failed: Notify::new(),
@@ -35,11 +54,22 @@ impl Status {
         self.health() == Health::Down
     }
 
-    pub fn replied(&self) {
-        *self.state() = State {
-            health: Health::Up,
-            silences: 0,
-        };
+    pub fn latency(&self) -> Option<Duration> {
+        let mut times: Vec<Duration> = self.state().times.iter().copied().collect();
+        times.sort_unstable();
+        let upper = *times.get(times.len() / 2)?;
+        let lower = times[(times.len() - 1) / 2];
+        Some((lower + upper) / 2)
+    }
+
+    pub fn probe_replied(&self) {
+        self.state().set_health(Health::Up);
+    }
+
+    pub fn answered(&self, took: Duration) {
+        let mut state = self.state();
+        state.record(took);
+        state.set_health(Health::Up);
     }
 
     pub fn silent(&self) {
@@ -53,10 +83,7 @@ impl Status {
     pub fn down(&self) -> bool {
         let mut state = self.state();
         let was_down = state.health == Health::Down;
-        *state = State {
-            health: Health::Down,
-            silences: 0,
-        };
+        state.set_health(Health::Down);
         !was_down
     }
 
