@@ -1,10 +1,11 @@
 use super::{alert, fill, named, status};
-use crate::dns::upstream::Health;
 use crate::dns::upstream::address::{Address, Kind};
+use crate::dns::upstream::{Health, LATENCY_SAMPLES};
 use crate::html;
 use crate::store::upstreams::MAX_UPSTREAMS;
 use auth::Viewer;
 use axum::response::Html;
+use std::time::Duration;
 use ui::{Lang, Text, escape};
 
 const TITLE: Text = Text {
@@ -14,6 +15,18 @@ const TITLE: Text = Text {
 const INTRO: Text = Text {
     en: "Upstream DNS servers look up the domains that are not blocked. If one does not respond, the next one is used.",
     zh: "沒有被攔截的網域，由上游 DNS 查詢。前面的沒有回應時，改用下一個。",
+};
+const LATENCY_NOTE: Text = Text {
+    en: "Latency is the median of the last {} replies. Upstreams not used yet show none.",
+    zh: "延遲是最近 {} 次回覆的中位數；還沒有用到的上游不顯示。",
+};
+const LATENCY: Text = Text {
+    en: "Latency {} ms",
+    zh: "延遲 {} 毫秒",
+};
+const LATENCY_UNDER_ONE: Text = Text {
+    en: "Latency under 1 ms",
+    zh: "延遲不到 1 毫秒",
 };
 const PRIORITY: Text = Text {
     en: "Priority {}",
@@ -123,6 +136,7 @@ pub struct Upstream {
     pub id: i64,
     pub address: Address,
     pub health: Health,
+    pub latency: Option<Duration>,
 }
 
 pub struct UpstreamsView {
@@ -140,8 +154,9 @@ pub fn upstreams_page(viewer: Viewer, view: &UpstreamsView) -> Html<String> {
         .map(|notice| status(&notice_text(notice, lang)))
         .unwrap_or_default();
     let body = format!(
-        r#"<h1>{title}</h1>{notice}<p>{}</p>{}<ul class="list cells">{}</ul><h2>{}</h2>{}"#,
+        r#"<h1>{title}</h1>{notice}<p>{}</p><p class="meta">{}</p>{}<ul class="list cells">{}</ul><h2>{}</h2>{}"#,
         INTRO.get(lang),
+        fill(LATENCY_NOTE, lang, &[&LATENCY_SAMPLES.to_string()]),
         warning(&view.upstreams, lang),
         rows(&view.upstreams, lang),
         ADD_HEADING.get(lang),
@@ -205,11 +220,12 @@ fn row(upstream: &Upstream, index: usize, count: usize, lang: Lang) -> String {
     };
     let hidden_address = named(lang, &address);
     format!(
-        r#"<li><div>{}</div><div class="meta">{} · {} · {}</div><form method="post" action="/upstreams/{id}/move"><div class="group">{}{}<button type="submit" formaction="/upstreams/{id}/delete">{}{hidden_address}</button></div></form></li>"#,
+        r#"<li><div>{}</div><div class="meta">{} · {} · {}{}</div><form method="post" action="/upstreams/{id}/move"><div class="group">{}{}<button type="submit" formaction="/upstreams/{id}/delete">{}{hidden_address}</button></div></form></li>"#,
         escape(&address),
         fill(PRIORITY, lang, &[&(index + 1).to_string()]),
         kind_text(upstream.address.kind(), lang),
         health.get(lang),
+        latency_part(upstream, lang),
         move_button(
             "up",
             &format!("{}{hidden_address}", MOVE_UP.get(lang)),
@@ -223,6 +239,21 @@ fn row(upstream: &Upstream, index: usize, count: usize, lang: Lang) -> String {
         DELETE.get(lang),
         id = upstream.id,
     )
+}
+
+fn latency_part(upstream: &Upstream, lang: Lang) -> String {
+    match (upstream.health, upstream.latency) {
+        (Health::Up, Some(took)) => format!(" · {}", latency_text(took, lang)),
+        _ => String::new(),
+    }
+}
+
+fn latency_text(took: Duration, lang: Lang) -> String {
+    if took < Duration::from_millis(1) {
+        return LATENCY_UNDER_ONE.get(lang).to_owned();
+    }
+    let rounded = (took + Duration::from_micros(500)).as_millis();
+    fill(LATENCY, lang, &[&rounded.to_string()])
 }
 
 fn move_button(direction: &str, label: &str, disabled: bool) -> String {

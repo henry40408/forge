@@ -67,9 +67,10 @@ impl Upstream {
     }
 
     pub async fn ask(&self, query: &Query, deadline: Instant) -> Option<Answer> {
+        let asked = Instant::now();
         match self.transport().ask(query, deadline).await {
             Ok(answer) => {
-                self.status.replied();
+                self.status.answered(asked.elapsed());
                 Some(answer)
             }
             Err(Failure::NoReply) => {
@@ -88,7 +89,7 @@ impl Upstream {
         let query = wire::probe_query(transport::random_id());
         let deadline = Instant::now() + self.settings.probe;
         let Err(failure) = fresh.ask(&query, deadline).await else {
-            return self.status.replied();
+            return self.status.probe_replied();
         };
         self.status.down();
         if failure == Failure::Unreachable {

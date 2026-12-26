@@ -26,13 +26,17 @@ mod order_tests;
 #[cfg(test)]
 mod plain_tests;
 #[cfg(test)]
+mod status_tests;
+#[cfg(test)]
 mod tls_fake_tests;
 
 use super::wire::{Answer, Query};
 use address::Address;
 use server::Upstream;
 use settings::Settings;
+pub use status::LATENCY_SAMPLES;
 use std::sync::{Arc, PoisonError, RwLock};
+use std::time::Duration;
 use tokio::runtime::Handle;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,6 +101,14 @@ impl Upstreams {
             .iter()
             .find(|server| &server.address == address)
             .map_or(Health::Unchecked, |server| server.status.health())
+    }
+
+    pub fn latency(&self, address: &Address) -> Option<Duration> {
+        self.servers()
+            .iter()
+            .find(|server| &server.address == address)?
+            .status
+            .latency()
     }
 
     fn servers(&self) -> Vec<Arc<Upstream>> {
