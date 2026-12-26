@@ -292,11 +292,11 @@ async fn account_page_is_english_with_one_device() {
             "New password",
             "Confirm new password",
             "At least 8 characters. It cannot contain your username or be a common password.",
-            "Changing it signs out all other devices.",
-            "Signed-in devices",
-            "Unknown device",
-            "This device",
-            "No other devices are signed in.",
+            "Changing it signs out all other browsers.",
+            "Signed-in browsers",
+            "Unknown browser",
+            "This browser",
+            "No other browsers are signed in.",
         ],
     );
 }
@@ -310,12 +310,12 @@ async fn account_page_lists_other_devices_in_english() {
     assert_english(
         &reply.body,
         &[
-            "Unknown device",
-            "This device",
+            "Unknown browser",
+            "This browser",
             "Firefox · macOS",
             "Sign out",
             ": Firefox · macOS",
-            "Sign out all other devices",
+            "Sign out all other browsers",
         ],
     );
 }
@@ -325,10 +325,10 @@ async fn account_done_messages_are_english() {
     let rows = [
         (
             "password",
-            "Password changed. All other devices are signed out.",
+            "Password changed. All other browsers are signed out.",
         ),
-        ("device", "1 device signed out."),
-        ("others", "All other devices are signed out."),
+        ("device", "1 browser signed out."),
+        ("others", "All other browsers are signed out."),
     ];
     let app = app_with_alice();
     let cookie = app.session_cookie_for("alice");

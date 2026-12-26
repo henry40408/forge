@@ -10,8 +10,8 @@ const TITLE: Text = Text {
     zh: "帳號",
 };
 const UNKNOWN_DEVICE: Text = Text {
-    en: "Unknown device",
-    zh: "未知裝置",
+    en: "Unknown browser",
+    zh: "未知瀏覽器",
 };
 const CURRENT_PASSWORD: Text = Text {
     en: "Current password",
@@ -26,28 +26,28 @@ const PASSWORD_HELP: Text = Text {
     zh: "至少 8 個字元，不能包含使用者名稱，也不能是常見密碼。",
 };
 const CHANGING_SIGNS_OUT: Text = Text {
-    en: "Changing it signs out all other devices.",
-    zh: "更改後，其他裝置會全部登出。",
+    en: "Changing it signs out all other browsers.",
+    zh: "更改後，其他瀏覽器會全部登出。",
 };
 const SIGNED_IN_DEVICES: Text = Text {
-    en: "Signed-in devices",
-    zh: "登入中的裝置",
+    en: "Signed-in browsers",
+    zh: "登入中的瀏覽器",
 };
 const THIS_DEVICE: Text = Text {
-    en: "This device",
-    zh: "這個裝置",
+    en: "This browser",
+    zh: "這個瀏覽器",
 };
 const SIGN_OUT: Text = Text {
     en: "Sign out",
     zh: "登出",
 };
 const NO_OTHER_DEVICES: Text = Text {
-    en: "No other devices are signed in.",
-    zh: "沒有其他登入中的裝置。",
+    en: "No other browsers are signed in.",
+    zh: "沒有其他登入中的瀏覽器。",
 };
 const SIGN_OUT_OTHERS: Text = Text {
-    en: "Sign out all other devices",
-    zh: "登出其他所有裝置",
+    en: "Sign out all other browsers",
+    zh: "登出其他所有瀏覽器",
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,16 +78,16 @@ impl Done {
     fn message(self) -> Text {
         match self {
             Self::Password => Text {
-                en: "Password changed. All other devices are signed out.",
-                zh: "密碼已更改，其他裝置都已登出。",
+                en: "Password changed. All other browsers are signed out.",
+                zh: "密碼已更改，其他瀏覽器都已登出。",
             },
             Self::Device => Text {
-                en: "1 device signed out.",
-                zh: "已登出 1 個裝置。",
+                en: "1 browser signed out.",
+                zh: "已登出 1 個瀏覽器。",
             },
             Self::Others => Text {
-                en: "All other devices are signed out.",
-                zh: "其他裝置都已登出。",
+                en: "All other browsers are signed out.",
+                zh: "其他瀏覽器都已登出。",
             },
         }
     }
@@ -332,12 +332,12 @@ mod tests {
 
     fn expected_row(device: &DeviceSession) -> String {
         let label = if device.device.is_empty() {
-            "未知裝置".to_owned()
+            "未知瀏覽器".to_owned()
         } else {
             ui::escape(&device.device)
         };
         let marker = if device.current {
-            r#"<span class="meta">這個裝置</span>"#
+            r#"<span class="meta">這個瀏覽器</span>"#
         } else {
             ""
         };
@@ -383,7 +383,7 @@ mod tests {
         let html = rendered(&view(&mockup_devices()));
         assert_eq!(html.matches(r#"<section class="split">"#).count(), 2);
         let password = html.find("<h2>更改密碼</h2>").unwrap();
-        let devices = html.find("<h2>登入中的裝置</h2>").unwrap();
+        let devices = html.find("<h2>登入中的瀏覽器</h2>").unwrap();
         assert!(password < devices);
     }
 
@@ -403,7 +403,7 @@ mod tests {
             assert!(html.contains(&labelled), "{label}");
         }
         assert!(html.contains(r#"<button type="submit">更改密碼</button>"#));
-        assert!(html.contains("更改後，其他裝置會全部登出。"));
+        assert!(html.contains("更改後，其他瀏覽器會全部登出。"));
     }
 
     #[test]
@@ -486,9 +486,9 @@ mod tests {
     fn each_status_is_one_fixed_line_under_the_heading() {
         let devices = lone_device();
         let cases = [
-            (Done::Password, "密碼已更改，其他裝置都已登出。"),
-            (Done::Device, "已登出 1 個裝置。"),
-            (Done::Others, "其他裝置都已登出。"),
+            (Done::Password, "密碼已更改，其他瀏覽器都已登出。"),
+            (Done::Device, "已登出 1 個瀏覽器。"),
+            (Done::Others, "其他瀏覽器都已登出。"),
         ];
         for (done, text) in cases {
             let html = rendered(&AccountView {
@@ -522,7 +522,7 @@ mod tests {
         let found = rows(&html);
         for (row, device) in found.iter().zip(&devices) {
             let label = if device.device.is_empty() {
-                "未知裝置"
+                "未知瀏覽器"
             } else {
                 device.device.as_str()
             };
@@ -536,12 +536,12 @@ mod tests {
     #[test]
     fn only_the_current_row_is_marked_and_posts_to_logout() {
         let html = rendered(&view(&mockup_devices()));
-        assert_eq!(html.matches("這個裝置").count(), 1);
+        assert_eq!(html.matches("這個瀏覽器").count(), 1);
         let found = rows(&html);
-        assert!(found[0].contains(r#"<span class="meta">這個裝置</span>"#));
+        assert!(found[0].contains(r#"<span class="meta">這個瀏覽器</span>"#));
         assert!(found[0].contains(r#"action="/logout""#));
         for row in &found[1..] {
-            assert!(!row.contains("這個裝置"));
+            assert!(!row.contains("這個瀏覽器"));
             assert!(!row.contains(r#"action="/logout""#));
         }
     }
@@ -568,7 +568,7 @@ mod tests {
                 "：Firefox · macOS",
                 "：Safari · iOS",
                 "：Chrome · Windows",
-                "：未知裝置",
+                "：未知瀏覽器",
             ]
         );
     }
@@ -583,7 +583,7 @@ mod tests {
             device("b2", "", NOW - 100, NOW - 50),
         ];
         let html = rendered(&view(&devices));
-        assert_eq!(html.matches("<strong>未知裝置</strong>").count(), 2);
+        assert_eq!(html.matches("<strong>未知瀏覽器</strong>").count(), 2);
         assert!(!html.contains("<strong></strong>"));
     }
 
@@ -606,20 +606,20 @@ mod tests {
     #[test]
     fn a_lone_current_device_shows_the_notice_after_the_list_and_no_other_button() {
         let html = rendered(&view(&lone_device()));
-        let notice_at = html.find("沒有其他登入中的裝置。").unwrap();
+        let notice_at = html.find("沒有其他登入中的瀏覽器。").unwrap();
         assert!(notice_at > html.find("</ul>").unwrap());
-        assert!(!html.contains("登出其他所有裝置"));
+        assert!(!html.contains("登出其他所有瀏覽器"));
         assert!(!html.contains("logout-others"));
     }
 
     #[test]
     fn other_devices_bring_the_logout_others_button_after_the_list_and_no_notice() {
         let html = rendered(&view(&mockup_devices()));
-        let form = r#"<form method="post" action="/account/sessions/logout-others"><button type="submit">登出其他所有裝置</button></form>"#;
+        let form = r#"<form method="post" action="/account/sessions/logout-others"><button type="submit">登出其他所有瀏覽器</button></form>"#;
         let form_at = html.find(form).expect("logout-others form is missing");
         assert!(form_at > html.find("</ul>").unwrap());
         assert_eq!(html.matches("logout-others").count(), 1);
-        assert!(!html.contains("沒有其他登入中的裝置。"));
+        assert!(!html.contains("沒有其他登入中的瀏覽器。"));
     }
 
     #[test]
